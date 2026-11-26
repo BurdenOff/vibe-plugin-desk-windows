@@ -13,7 +13,6 @@
     ".github/workflows/ci-workflows--common-security-scan.yml": "67272ecc1daa8d2fdb3b7909796aca57aa8c0d0cf6c7c7031967533e115dfca6",
     ".github/workflows/ci-workflows--node-lib-release.yml": "ff9cb2f59bcbd681a9844361fe20bdc75c5ad3cf4ae39be162bb100e2f777f72",
     ".github/workflows/ci-workflows--plugin-pr-check.yml": "30d8b149ee914272318b30bb8ab356d3613ee93f66bb07a133d00bba1c8ffef4",
-    ".github/workflows/pr-check.yml": "41bd3baa808457ddb285c6f79b1ba41117b1b33155360d5ec76758b6ef96189a",
-    ".github/workflows/release.yml": "10af9a58dcae9dc6c46acb4accb884a8c07b367394f653af054c7917d2109f4f"
+    ".github/workflows/pr-check.yml": "41bd3baa808457ddb285c6f79b1ba41117b1b33155360d5ec76758b6ef96189a"
   }
 }

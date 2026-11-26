@@ -28,9 +28,15 @@
 // left corner of the virtual screen. The process is per-monitor DPI aware,
 // so they are physical pixels.
 //
-// Input goes through SendInput, so it is subject to UIPI: windows of
-// elevated (administrator) processes and the secure desktop (UAC, lock
-// screen) cannot be driven. That is refused with DESK_OFFLINE, not ignored.
+// A click (left, single) or a scroll on a ref goes through a UI Automation
+// control pattern first (Invoke, Toggle or SelectionItem; Scroll), and
+// `type` on a ref focuses the element through UI Automation. The reply says
+// "via":"uia" or "via":"input". Everything else, and every case where the
+// element has no fitting pattern, goes through SendInput, which is subject
+// to UIPI: windows of elevated (administrator) processes and the secure
+// desktop (UAC, lock screen) cannot be driven. That is refused with
+// DESK_OFFLINE, not ignored. Text itself is always typed as keystrokes:
+// ValuePattern.SetValue would replace the whole value, not type at the caret.
 
 using System;
 using System.Collections;
@@ -259,7 +265,7 @@ namespace VibeDeskWindows
         private const int MaxName = 120;
         private const int MaxValue = 200;
         private const int MaxWindows = 50;
-        /// <summary>Top-level windows walked for a snapshot or for secret fields, front to back.</summary>
+        /// <summary>Top-level windows walked for a snapshot, front to back. Masking walks them all.</summary>
         private const int MaxWalkedWindows = 40;
         private const int TypeChunk = 64;
         private const int MaxNotches = 100;
@@ -769,16 +775,15 @@ namespace VibeDeskWindows
                 new OrCondition(
                     new PropertyCondition(AutomationElement.IsPasswordProperty, true),
                     new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Edit)));
-            int walked = 0;
+            // Every window that can be on screen is walked: there is no cap
+            // here, because a secret field in a window past a cap would leave
+            // the machine unmasked (spec 10 section 5.8). Only the snapshot
+            // listing is capped.
             foreach (WindowInfo window in TopLevelWindows())
             {
                 if (window.Minimized)
                 {
                     continue;
-                }
-                if (walked++ >= MaxWalkedWindows)
-                {
-                    break;
                 }
                 AutomationElementCollection found;
                 try
@@ -1165,12 +1170,192 @@ namespace VibeDeskWindows
             }
         }
 
+        // ------------------------------------------------------------------
+        // UI Automation control patterns
+        //
+        // A ref target is acted on through UI Automation first: the control
+        // pattern reaches the element itself, so it works when the window
+        // cannot be brought to the front or another window covers it. Only
+        // when the element has no pattern that fits, or the pattern refuses,
+        // does the action fall back to SendInput at the element's point.
+
+        /// <summary>How long a pattern call may block before the helper moves on.</summary>
+        private const int PatternWaitMs = 3000;
+
+        /// <summary>
+        /// Runs one pattern call. Some providers do not return from Invoke
+        /// until a modal dialog the call opened is closed, so the call runs on
+        /// a background thread; when it has not returned in time it was
+        /// delivered and the application is busy, which is not an error.
+        /// Returns false when the pattern refused, so the caller falls back.
+        /// </summary>
+        private static bool RunPattern(ThreadStart call)
+        {
+            Exception failure = null;
+            Thread worker = new Thread(delegate ()
+            {
+                try
+                {
+                    call();
+                }
+                catch (Exception ex)
+                {
+                    failure = ex;
+                }
+            });
+            worker.IsBackground = true;
+            worker.Start();
+            if (!worker.Join(PatternWaitMs))
+            {
+                return true;
+            }
+            if (failure == null)
+            {
+                return true;
+            }
+            if (failure is ElementNotAvailableException)
+            {
+                throw new OpException("TARGET_NOT_FOUND", "the element went away; take a new snapshot");
+            }
+            if (failure is InvalidOperationException || failure is COMException
+                || failure is UnauthorizedAccessException || failure is ArgumentException)
+            {
+                // Disabled, refused by the provider, or blocked by UIPI: the
+                // SendInput fallback reports the real reason.
+                return false;
+            }
+            throw new OpException("DESK_OFFLINE", "UI Automation failed: " + Clip(failure.Message, 120));
+        }
+
+        /// <summary>A pattern of the element, or null when it has none (or went away).</summary>
+        private static object PatternOf(AutomationElement element, AutomationPattern which)
+        {
+            object pattern;
+            try
+            {
+                return element.TryGetCurrentPattern(which, out pattern) ? pattern : null;
+            }
+            catch (ElementNotAvailableException)
+            {
+                throw new OpException("TARGET_NOT_FOUND", "the element went away; take a new snapshot");
+            }
+        }
+
+        /// <summary>A left single click through Invoke, Toggle or SelectionItem. False: use SendInput.</summary>
+        private static bool TryClickPattern(AutomationElement element)
+        {
+            InvokePattern invoke = PatternOf(element, InvokePattern.Pattern) as InvokePattern;
+            if (invoke != null)
+            {
+                return RunPattern(delegate () { invoke.Invoke(); });
+            }
+            TogglePattern toggle = PatternOf(element, TogglePattern.Pattern) as TogglePattern;
+            if (toggle != null)
+            {
+                return RunPattern(delegate () { toggle.Toggle(); });
+            }
+            SelectionItemPattern item = PatternOf(element, SelectionItemPattern.Pattern) as SelectionItemPattern;
+            if (item != null)
+            {
+                return RunPattern(delegate () { item.Select(); });
+            }
+            return false;
+        }
+
+        /// <summary>
+        /// Scrolls the element, or the nearest ancestor that can scroll the
+        /// asked directions, through ScrollPattern: one wheel notch is the
+        /// system's wheel lines as small increments, or a page. False: use
+        /// the wheel.
+        /// </summary>
+        private static bool TryScrollPattern(AutomationElement element, int notchesX, int notchesY)
+        {
+            ScrollPattern scroll = null;
+            AutomationElement current = element;
+            for (int depth = 0; depth < 6 && current != null && scroll == null; depth++)
+            {
+                ScrollPattern candidate = PatternOf(current, ScrollPattern.Pattern) as ScrollPattern;
+                if (candidate != null
+                    && (notchesY == 0 || candidate.Current.VerticallyScrollable)
+                    && (notchesX == 0 || candidate.Current.HorizontallyScrollable))
+                {
+                    scroll = candidate;
+                    break;
+                }
+                try
+                {
+                    current = TreeWalker.ControlViewWalker.GetParent(current);
+                }
+                catch (ElementNotAvailableException)
+                {
+                    current = null;
+                }
+                if (current != null && current == AutomationElement.RootElement)
+                {
+                    current = null;
+                }
+            }
+            if (scroll == null)
+            {
+                return false;
+            }
+            int lines = SystemInformation.MouseWheelScrollLines;
+            bool page = lines < 0;
+            int steps = page ? 1 : Math.Max(1, lines);
+            ScrollAmount forward = page ? ScrollAmount.LargeIncrement : ScrollAmount.SmallIncrement;
+            ScrollAmount back = page ? ScrollAmount.LargeDecrement : ScrollAmount.SmallDecrement;
+            bool first = true;
+            for (int axis = 0; axis < 2; axis++)
+            {
+                int notches = axis == 0 ? notchesY : notchesX;
+                ScrollAmount amount = notches > 0 ? forward : back;
+                for (int i = 0; i < Math.Abs(notches) * steps; i++)
+                {
+                    ScrollPattern target = scroll;
+                    bool vertical = axis == 0;
+                    bool done = RunPattern(delegate ()
+                    {
+                        if (vertical)
+                        {
+                            target.ScrollVertical(amount);
+                        }
+                        else
+                        {
+                            target.ScrollHorizontal(amount);
+                        }
+                    });
+                    if (!done)
+                    {
+                        if (first)
+                        {
+                            return false; // refused outright: use the wheel
+                        }
+                        break; // reached the end of this axis
+                    }
+                    first = false;
+                }
+            }
+            return true;
+        }
+
+        private static Dictionary<string, object> Via(string how)
+        {
+            Dictionary<string, object> reply = new Dictionary<string, object>();
+            reply["via"] = how;
+            return reply;
+        }
+
         private static Dictionary<string, object> OpClick(Dictionary<string, object> request)
         {
             TargetPoint point = Resolve(GetMap(request, "target"));
-            RequireUncovered(point);
             bool right = GetString(request, "button") == "right";
             int count = GetInt(request, "count", 1) == 2 ? 2 : 1;
+            // A right or double click has no control pattern: it is input.
+            if (point.Element != null && !right && count == 1 && TryClickPattern(point.Element))
+            {
+                return Via("uia");
+            }
+            RequireUncovered(point);
             MovePointer(point.X, point.Y);
             List<Native.INPUT> inputs = new List<Native.INPUT>();
             for (int i = 0; i < count; i++)
@@ -1179,7 +1364,7 @@ namespace VibeDeskWindows
                 inputs.Add(Mouse(right ? Native.MOUSEEVENTF_RIGHTUP : Native.MOUSEEVENTF_LEFTUP, 0));
             }
             Send(inputs);
-            return new Dictionary<string, object>();
+            return Via("input");
         }
 
         private static Dictionary<string, object> OpType(Dictionary<string, object> request)
@@ -1359,14 +1544,19 @@ namespace VibeDeskWindows
         private static Dictionary<string, object> OpScroll(Dictionary<string, object> request)
         {
             Dictionary<string, object> target = GetMap(request, "target");
+            int notchesX = Math.Max(-MaxNotches, Math.Min(MaxNotches, GetInt(request, "notchesX", 0)));
+            int notchesY = Math.Max(-MaxNotches, Math.Min(MaxNotches, GetInt(request, "notchesY", 0)));
             if (target != null)
             {
                 TargetPoint point = Resolve(target);
+                if (point.Element != null && (notchesX != 0 || notchesY != 0)
+                    && TryScrollPattern(point.Element, notchesX, notchesY))
+                {
+                    return Via("uia");
+                }
                 RequireUncovered(point);
                 MovePointer(point.X, point.Y);
             }
-            int notchesX = Math.Max(-MaxNotches, Math.Min(MaxNotches, GetInt(request, "notchesX", 0)));
-            int notchesY = Math.Max(-MaxNotches, Math.Min(MaxNotches, GetInt(request, "notchesY", 0)));
             List<Native.INPUT> inputs = new List<Native.INPUT>();
             // A positive wheel delta scrolls up, so "down" is negative.
             for (int i = 0; i < Math.Abs(notchesY); i++)
@@ -1378,7 +1568,7 @@ namespace VibeDeskWindows
                 inputs.Add(Mouse(Native.MOUSEEVENTF_HWHEEL, notchesX > 0 ? Native.WHEEL_DELTA : -Native.WHEEL_DELTA));
             }
             Send(inputs);
-            return new Dictionary<string, object>();
+            return Via("input");
         }
 
         private static Dictionary<string, object> OpFocusWindow(Dictionary<string, object> request)

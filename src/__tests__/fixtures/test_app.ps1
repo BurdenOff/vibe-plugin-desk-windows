@@ -4,7 +4,10 @@
   each desk action did:
 
     ready        the window is shown (with its screen bounds)
-    clicked      the button was clicked (button: left | right)
+    clicked      a mouse button was released over the button (button: left | right)
+    pressed      the button was activated, by the mouse or by UI Automation
+    scrolled     the list's first visible item changed (top), by the wheel or
+                 by UI Automation
     text         the Name field changed (text)
     secret       the Password field changed (length only)
     checked      the Agree box changed (checked)
@@ -43,6 +46,7 @@ $button.Add_MouseUp({
     param($source, $e)
     Send-Event @{ event = 'clicked'; button = $e.Button.ToString().ToLowerInvariant() }
   })
+$button.Add_Click({ Send-Event @{ event = 'pressed' } })
 
 $name = New-Object System.Windows.Forms.TextBox
 $name.AccessibleName = 'Name'
@@ -72,6 +76,18 @@ $list.Add_MouseWheel({
     param($source, $e)
     Send-Event @{ event = 'wheel'; delta = $e.Delta }
   })
+
+# A ListBox raises no scroll event: poll its first visible item instead.
+$script:lastTop = 0
+$poll = New-Object System.Windows.Forms.Timer
+$poll.Interval = 50
+$poll.Add_Tick({
+    if ($list.TopIndex -ne $script:lastTop) {
+      $script:lastTop = $list.TopIndex
+      Send-Event @{ event = 'scrolled'; top = $list.TopIndex }
+    }
+  })
+$poll.Start()
 
 $form.Controls.AddRange(@($label, $button, $name, $secret, $agree, $list))
 $form.Add_Shown({

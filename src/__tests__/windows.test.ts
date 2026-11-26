@@ -59,10 +59,15 @@ interface Snapshot {
 }
 type AppEvent = { event: string } & Record<string, unknown>;
 
-/** The Windows Forms window, with every event it printed. */
+/** A Windows Forms fixture script, with every event it printed. */
 class TestApp {
   readonly events: AppEvent[] = [];
   private child: ChildProcess | null = null;
+
+  constructor(
+    private readonly script = "test_app.ps1",
+    private readonly args: string[] = [],
+  ) {}
 
   async start(): Promise<void> {
     const env = deskEnv(process.env);
@@ -75,7 +80,8 @@ class TestApp {
         "-ExecutionPolicy",
         "Bypass",
         "-File",
-        join(import.meta.dir, "fixtures", "test_app.ps1"),
+        join(import.meta.dir, "fixtures", this.script),
+        ...this.args,
       ],
       { env, stdio: ["ignore", "pipe", "inherit"] },
     );
@@ -264,16 +270,29 @@ describe.skipIf(!RUN)("the common desk API on a real Windows desktop", () => {
     expect(element(snap, "Hello from the desk test", "text").role).toBe("text");
   }, 60_000);
 
-  test("click on a ref and on a point, left and right", async () => {
+  test("click on a ref goes through UI Automation; a point is clicked with the mouse", async () => {
     const snap = await snapshot();
     const button = element(snap, "Press me", "button");
     app.clear();
     expect(
       (await act({ type: "click", target: { by: "ref", ref: button.ref } })).ok,
     ).toBe(true);
+    await app.waitFor((e) => e.event === "pressed");
+    // InvokePattern activates the button without a mouse button event.
+    await Bun.sleep(500);
+    expect(app.events.some((e) => e.event === "clicked")).toBe(false);
+    expect(
+      (
+        await act({
+          type: "click",
+          target: { by: "point", ...center(button.bounds) },
+        })
+      ).ok,
+    ).toBe(true);
     expect((await app.waitFor((e) => e.event === "clicked")).button).toBe(
       "left",
     );
+    await app.waitFor((e) => e.event === "pressed");
     expect(
       (
         await act({
@@ -360,7 +379,7 @@ describe.skipIf(!RUN)("the common desk API on a real Windows desktop", () => {
     expect(element(await snapshot(), "Agree", "check box").checked).toBe(true);
   }, 60_000);
 
-  test("scroll over a ref turns the wheel down", async () => {
+  test("scroll on a ref scrolls the list down through UI Automation", async () => {
     const snap = await snapshot();
     const list = element(snap, "Items", "list");
     app.clear();
@@ -374,9 +393,48 @@ describe.skipIf(!RUN)("the common desk API on a real Windows desktop", () => {
         })
       ).ok,
     ).toBe(true);
+    const scrolled = await app.waitFor((e) => e.event === "scrolled");
+    expect(Number(scrolled["top"])).toBeGreaterThan(0);
+    // ScrollPattern scrolls the list without turning the mouse wheel.
+    expect(app.events.some((e) => e.event === "wheel")).toBe(false);
+  }, 60_000);
+
+  test("scroll at a point turns the mouse wheel", async () => {
+    const snap = await snapshot();
+    const list = element(snap, "Items", "list");
+    app.clear();
+    expect(
+      (
+        await act({
+          type: "scroll",
+          target: { by: "point", ...center(list.bounds) },
+          dx: 0,
+          dy: 300,
+        })
+      ).ok,
+    ).toBe(true);
     const wheel = await app.waitFor((e) => e.event === "wheel");
     expect(Number(wheel["delta"])).toBeLessThan(0);
   }, 60_000);
+
+  test("secret fields are masked even behind more windows than a snapshot walks", async () => {
+    const field = element(await snapshot(), "Password", "edit");
+    const clutter = new TestApp("clutter.ps1", ["-Count", "60"]);
+    try {
+      await clutter.start();
+      // The snapshot stops at its window cap; masking does not.
+      expect((await snapshot()).truncated).toBe(true);
+      const shot = await act({ type: "screenshot" });
+      expect(shot.ok).toBe(true);
+      expect(shot.text).toBeUndefined();
+      const masked = center(field.bounds);
+      expect(pixelAt(shot.screenshotPng!, masked.x, masked.y)).toEqual([
+        0, 0, 0,
+      ]);
+    } finally {
+      clutter.stop();
+    }
+  }, 90_000);
 
   test("focus_window brings a window to the front by process and title", async () => {
     const result = await act({

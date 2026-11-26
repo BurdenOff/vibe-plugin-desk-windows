@@ -11,13 +11,15 @@ This plugin hands a person's own machine to a Steward. It is **not published and
 Until then:
 
 - `package.json` is `"private": true`, so `npm publish` refuses it. A unit test keeps it that way.
+- There is no release workflow. The vendored release workflow refuses a private package, so with it every push to `main` would end in a failed Release run. A unit test keeps `release.yml` and `npm-unpublish.yml` out while the package is private.
 - It is not in the agent's plugin catalog, and not in the desk meta's provider list.
 
-When BOFF-16561 ships, the release that lifts the gate does three things together:
+When BOFF-16561 ships, the release that lifts the gate does four things together:
 
-1. Remove `private` from `package.json`.
-2. Catalogue the package in the agent as `trusted: false` with a pinned `integrity`.
-3. Add it to the desk meta's `DESK_PROVIDERS` as opt-in, with no `defaultOn`.
+1. Remove `private` from `package.json`, and the release-gate unit tests that pin it.
+2. Vendor the release caller again with `scripts/vendor.ts` in `algoshred/ci-workflows` (`--template plugin/pr-check.yml --template plugin/release.yml`), which also records `release.yml` in `.github/ci-workflows-vendor.json`.
+3. Catalogue the package in the agent as `trusted: false` with a pinned `integrity`.
+4. Add it to the desk meta's `DESK_PROVIDERS` as opt-in, with no `defaultOn`.
 
 ## How it works
 
@@ -26,7 +28,8 @@ The plugin starts **one helper process** per desk and keeps it for as long as th
 The helper:
 
 - reads the screen through **UI Automation**;
-- sends input with **`SendInput`**, as a person's mouse and keyboard would;
+- acts on a ref through **UI Automation** first: a left click uses the element's Invoke, Toggle or SelectionItem pattern, a scroll its Scroll pattern (or a scrollable ancestor's), and `type` focuses the element through UI Automation. This works when the window cannot come to the front or another window covers the element;
+- falls back to **`SendInput`**, as a person's mouse and keyboard would, for points and windows, right and double clicks, keys, the text of `type` (UI Automation can only replace a whole value, not type at the caret), and any element without a fitting pattern;
 - takes screenshots with the **GDI+ screen capture API** (`Graphics.CopyFromScreen`).
 
 Starting PowerShell costs one to three seconds, so it happens once. A helper that stops answering, for example behind a hung application, is stopped and started again on the next action.

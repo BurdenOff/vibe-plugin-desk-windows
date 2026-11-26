@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 
 import type { WindowsDeskBackend } from "../backend.js";
@@ -31,6 +31,15 @@ describe("release gate (BOFF-16561)", () => {
     // publish; lift it only together with the signing rollout.
     expect(packageJson.private).toBe(true);
     expect(packageJson.name).toBe("@vibecontrols/vibe-plugin-desk-windows");
+  });
+
+  test("no release workflow runs while the package is private", () => {
+    // The vendored release workflow fails on a private package, so every
+    // push to main would end in a red Release run. It comes back with the
+    // signing rollout (README, "Release gate").
+    const workflows = join(import.meta.dir, "..", "..", ".github", "workflows");
+    expect(existsSync(join(workflows, "release.yml"))).toBe(false);
+    expect(existsSync(join(workflows, "npm-unpublish.yml"))).toBe(false);
   });
 });
 
