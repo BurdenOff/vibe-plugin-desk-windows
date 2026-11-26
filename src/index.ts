@@ -1,0 +1,224 @@
+/**
+ * @vibecontrols/vibe-plugin-desk-windows
+ *
+ * The Windows desktop provider for BotManor Stewards desks (BOFF-16566;
+ * BotManor spec `10-STEWARDS-TECH-SPEC.md` §7, plan §5.5). It registers a
+ * Windows `DeskBackend` under the `desk` provider type, so a Steward can use
+ * a person's own Windows PC through the VibeControls agent's command
+ * channel, with no public tunnel. Install it next to
+ * `@vibecontrols/vibe-plugin-desk`, which routes actions to it and enforces
+ * fencing, idempotency, workspace-folder confinement, timeouts, local
+ * consent and the kill switch.
+ *
+ * Release gate: this plugin hands a person's own machine to a Steward, so
+ * it is not published and not offered until plugin signing ships
+ * (BOFF-16561; spec §8 T7). `package.json` is `private` until then, which
+ * makes `npm publish` refuse it, and it is in neither the agent's plugin
+ * catalog nor the desk meta's provider list.
+ *
+ * At start the plugin launches its helper (Windows PowerShell running
+ * UI Automation). On another platform, or when the helper cannot start (no
+ * interactive desktop, PowerShell missing or blocked), it refuses to start
+ * with a clear error and registers nothing.
+ *
+ * Configuration (`vibe config set <key> <value>`):
+ *   desk-windows.powershell   Windows PowerShell 5.1 for the helper
+ *                             (default: %SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe)
+ */
+import { existsSync, readFileSync } from "node:fs";
+import { dirname, join as joinPath, win32 } from "node:path";
+import { fileURLToPath } from "node:url";
+
+import type {
+  HostServices,
+  PluginStopContext,
+  ProfileContext,
+  VibePlugin,
+  VibePluginFactory,
+} from "@vibecontrols/plugin-sdk/contract";
+import { createLifecycleHooks } from "@vibecontrols/plugin-sdk/lifecycle";
+import { BoundLogger } from "@vibecontrols/plugin-sdk/log";
+
+import { type HelperStarter, WindowsDeskBackend } from "./backend.js";
+import type { HelperInfo } from "./helper.js";
+
+const PLUGIN_NAME = "desk-windows";
+const PLUGIN_PACKAGE_NAME = "@vibecontrols/vibe-plugin-desk-windows";
+const PLUGIN_VERSION = getPluginVersion();
+
+/** The provider type the `vibe-plugin-desk` meta routes to. */
+export const DESK_PROVIDER_TYPE = "desk";
+
+export const DESK_WINDOWS_CONFIG = {
+  powershell: "desk-windows.powershell",
+} as const;
+
+function getPluginVersion(): string {
+  try {
+    let dir = dirname(fileURLToPath(import.meta.url));
+    for (let i = 0; i < 10 && dir && dir !== dirname(dir); i++) {
+      const pkgPath = joinPath(dir, "package.json");
+      if (existsSync(pkgPath)) {
+        try {
+          const pkg = JSON.parse(readFileSync(pkgPath, "utf8")) as {
+            name?: string;
+            version?: string;
+          };
+          if (
+            pkg.name === PLUGIN_PACKAGE_NAME &&
+            typeof pkg.version === "string"
+          ) {
+            return pkg.version;
+          }
+        } catch {
+          /* malformed package.json: keep walking up */
+        }
+      }
+      dir = dirname(dir);
+    }
+  } catch {
+    /* fall through */
+  }
+  return "0.0.0";
+}
+
+/** The plugin refuses to start anywhere but Windows. */
+export class NotWindowsError extends Error {
+  constructor(platform: string) {
+    super(`desk-windows runs only on Windows (this is ${platform})`);
+    this.name = "NotWindowsError";
+  }
+}
+
+/**
+ * The configured PowerShell, only when it is an absolute Windows path to a
+ * `powershell.exe`; anything else falls back to the default.
+ */
+export function parsePowerShell(value: string | undefined): string | undefined {
+  if (!value) return undefined;
+  if (!win32.isAbsolute(value) || value.includes('"')) return undefined;
+  return /(^|\\)powershell\.exe$/i.test(value) ? value : undefined;
+}
+
+export interface DeskWindowsPluginOptions {
+  /** Replaces the helper starter. Tests only. */
+  start?: HelperStarter;
+  /** Replaces the helper command. Tests only. */
+  helperCommand?: readonly string[];
+  /** Environment the helper and shell commands start from. Tests only. */
+  env?: NodeJS.ProcessEnv;
+  /** Replaces `process.platform`. Tests only. */
+  platform?: NodeJS.Platform;
+}
+
+function describeScreen(info: HelperInfo): string {
+  const accessibility = info.uia
+    ? "UI Automation on"
+    : `UI Automation off: ${info.uiaError ?? "unavailable"}`;
+  return `${info.width}x${info.height} at (${info.left}, ${info.top}), ${accessibility}`;
+}
+
+export function createDeskWindowsPlugin(
+  options: DeskWindowsPluginOptions = {},
+): VibePluginFactory {
+  return (ctx: ProfileContext): VibePlugin => {
+    const log = new BoundLogger(ctx.logger, PLUGIN_NAME);
+    let backend: WindowsDeskBackend | null = null;
+
+    const lifecycle = createLifecycleHooks({
+      name: PLUGIN_NAME,
+      telemetryEventName: "desk-windows.ready",
+      onInit: async (host: HostServices) => {
+        const platform = options.platform ?? process.platform;
+        if (platform !== "win32") {
+          const err = new NotWindowsError(platform);
+          log.error(err.message);
+          throw err;
+        }
+        const configured = (
+          await host.getConfig?.(DESK_WINDOWS_CONFIG.powershell)
+        )?.trim();
+        const powershell = parsePowerShell(configured);
+        if (configured && !powershell) {
+          log.warn(
+            `${DESK_WINDOWS_CONFIG.powershell} is not an absolute path to powershell.exe; using the default`,
+          );
+        }
+        const candidate = new WindowsDeskBackend({
+          ...(powershell ? { powershell } : {}),
+          ...(options.env ? { env: options.env } : {}),
+          ...(options.start ? { start: options.start } : {}),
+          ...(options.helperCommand
+            ? { helperCommand: options.helperCommand }
+            : {}),
+        });
+        let info: HelperInfo;
+        try {
+          info = await candidate.connect();
+        } catch (err) {
+          await candidate.close();
+          const reason = err instanceof Error ? err.message : String(err);
+          log.error(`Windows desk not started: ${reason}`);
+          throw new Error(`desk-windows cannot start: ${reason}`, {
+            cause: err,
+          });
+        }
+        backend = candidate;
+        host.serviceRegistry?.registerProvider?.(
+          DESK_PROVIDER_TYPE,
+          candidate,
+          PLUGIN_NAME,
+        );
+        log.info(`Windows desk registered (${describeScreen(info)})`);
+        if (!info.uia) {
+          log.warn(
+            "snapshots and refs are unavailable without UI Automation; screenshots are returned unmasked with a warning",
+          );
+        }
+      },
+      onShutdown: async (context?: PluginStopContext) => {
+        const current = backend;
+        backend = null;
+        await current?.close();
+        log.info(`Windows desk stopped (${context?.reason ?? "shutdown"})`);
+      },
+    });
+
+    return {
+      name: PLUGIN_NAME,
+      version: PLUGIN_VERSION,
+      description:
+        "Steward desk provider: a Windows desktop driven through the desk API with UI Automation",
+      tags: ["backend", "provider"],
+      capabilities: {
+        telemetry: true,
+      },
+      onServerStart: lifecycle.onServerStart,
+      onServerStop: lifecycle.onServerStop,
+    };
+  };
+}
+
+export const createPlugin: VibePluginFactory = createDeskWindowsPlugin();
+
+export default createPlugin;
+
+export {
+  UNMASKED_WARNING,
+  WINDOWS_ACTIONS,
+  WINDOWS_LIMITS,
+  WindowsDeskBackend,
+} from "./backend.js";
+export {
+  defaultPowerShell,
+  deskEnv,
+  helperCommand,
+  PASSED_ENV,
+} from "./env.js";
+export {
+  HelperError,
+  type HelperInfo,
+  WindowsHelper,
+  WindowsUnavailableError,
+} from "./helper.js";
+export { type KeyStroke, parseKeys } from "./keys.js";

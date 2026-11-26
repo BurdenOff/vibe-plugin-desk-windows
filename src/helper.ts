@@ -1,0 +1,395 @@
+/**
+ * The persistent UI Automation session: ONE helper process per desk
+ * (`helper/desk_windows_helper.ps1`, which compiles and runs
+ * `helper/DeskWindowsHelper.cs` inside Windows PowerShell), started once and
+ * spoken to over stdin and stdout with one JSON object per line.
+ *
+ * Starting PowerShell and loading UI Automation costs one to three seconds,
+ * so the helper is kept between actions: it holds the UI Automation client,
+ * the element refs of the last snapshot and the screen geometry.
+ *
+ * Protocol:
+ *   helper -> `{"ready":true,"width":W,"height":H,"left":L,"top":T,"uia":true}`
+ *             or `{"fatal":"why"}` once at start;
+ *   agent  -> `{"id":1,"op":"click",...}`;
+ *   helper -> `{"id":1,"ok":true,...}` or
+ *             `{"id":1,"ok":false,"code":"TARGET_NOT_FOUND","message":"..."}`.
+ *
+ * Requests run one at a time, in order. A request whose signal aborts is
+ * answered at once with an error; if the helper has not answered it within
+ * `abortGraceMs` either, the helper is presumed stuck (a hung application
+ * can block a UI Automation call) and is killed, and the backend starts a
+ * fresh one on the next action.
+ */
+import { spawn, type ChildProcess } from "node:child_process";
+import { existsSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
+
+/** Error codes the helper may answer with. Anything else reads as DESK_OFFLINE. */
+export type HelperErrorCode = "TARGET_NOT_FOUND" | "DESK_OFFLINE";
+
+/** A failed request, with the code the desk result should carry. */
+export class HelperError extends Error {
+  constructor(
+    readonly code: HelperErrorCode,
+    message: string,
+  ) {
+    super(message);
+    this.name = "HelperError";
+  }
+}
+
+/** The helper could not start: not Windows, no PowerShell, no desktop session. */
+export class WindowsUnavailableError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "WindowsUnavailableError";
+  }
+}
+
+export interface HelperInfo {
+  /** Size of the virtual screen (every monitor), in physical pixels. */
+  width: number;
+  height: number;
+  /** Top-left corner of the virtual screen; screenshots start here. */
+  left: number;
+  top: number;
+  /** True when snapshots, refs and secret masking are available. */
+  uia: boolean;
+  /** Why UI Automation is unavailable, when it is. */
+  uiaError?: string;
+}
+
+export type HelperReply = Record<string, unknown>;
+
+export interface HelperOptions {
+  /** The command that starts the helper, e.g. [powershell.exe, "-NoProfile", ..., "-File", script]. */
+  command: readonly string[];
+  /** Environment of the helper process. */
+  env: Record<string, string>;
+  /** How long the helper may take to compile, load UI Automation and say it is ready. */
+  startTimeoutMs?: number;
+  /** After an abort, how long to wait for the late answer before killing the helper. */
+  abortGraceMs?: number;
+}
+
+export const HELPER_LIMITS = {
+  /** Windows PowerShell compiles the helper at start: allow for a cold disk. */
+  startTimeoutMs: 30_000,
+  abortGraceMs: 2_000,
+  /** Longest stderr kept for an error message. */
+  maxStderr: 2_000,
+  /** Longest reply line accepted (a 4K screenshot is about 12 MB of base64). */
+  maxLineBytes: 64 * 1024 * 1024,
+} as const;
+
+const HELPER_FILES = {
+  script: "desk_windows_helper.ps1",
+  source: "DeskWindowsHelper.cs",
+} as const;
+
+/** Where the packaged helper script is, from `src/` and from `dist/`. */
+export function helperScriptPath(
+  from: string = dirname(fileURLToPath(import.meta.url)),
+): string {
+  const candidates = [
+    join(from, "..", "helper", HELPER_FILES.script),
+    join(from, "helper", HELPER_FILES.script),
+  ];
+  return candidates.find((p) => existsSync(p)) ?? candidates[0]!;
+}
+
+interface Pending {
+  resolve: (reply: HelperReply) => void;
+  reject: (err: Error) => void;
+  settled: boolean;
+}
+
+const isRecord = (value: unknown): value is Record<string, unknown> =>
+  typeof value === "object" && value !== null && !Array.isArray(value);
+
+export class WindowsHelper {
+  private child: ChildProcess | null = null;
+  private nextId = 1;
+  private readonly pending = new Map<number, Pending>();
+  private buffered: Buffer[] = [];
+  private bufferedBytes = 0;
+  private stderr = "";
+  private exited = false;
+  private infoValue: HelperInfo | null = null;
+  private onReady: ((line: Record<string, unknown>) => void) | null = null;
+
+  private constructor(private readonly options: HelperOptions) {}
+
+  /** Start the helper and wait until UI Automation is loaded. */
+  static async start(options: HelperOptions): Promise<WindowsHelper> {
+    const helper = new WindowsHelper(options);
+    await helper.launch();
+    return helper;
+  }
+
+  get info(): HelperInfo {
+    if (!this.infoValue) throw new Error("the helper has not started");
+    return this.infoValue;
+  }
+
+  /** False once the process exited or was stopped. */
+  get alive(): boolean {
+    return !this.exited;
+  }
+
+  private launch(): Promise<void> {
+    const [command, ...args] = this.options.command;
+    if (!command) {
+      return Promise.reject(new WindowsUnavailableError("no helper command"));
+    }
+    const startTimeoutMs =
+      this.options.startTimeoutMs ?? HELPER_LIMITS.startTimeoutMs;
+    return new Promise<void>((resolve, reject) => {
+      let done = false;
+      const finish = (err?: Error) => {
+        if (done) return;
+        done = true;
+        clearTimeout(timer);
+        this.onReady = null;
+        if (err) {
+          this.kill();
+          reject(err);
+        } else {
+          resolve();
+        }
+      };
+      const timer = setTimeout(
+        () =>
+          finish(
+            new WindowsUnavailableError(
+              `the Windows desk helper did not start within ${startTimeoutMs}ms`,
+            ),
+          ),
+        startTimeoutMs,
+      );
+
+      this.onReady = (line) => {
+        if (typeof line["fatal"] === "string") {
+          finish(new WindowsUnavailableError(line["fatal"]));
+          return;
+        }
+        if (line["ready"] !== true) {
+          finish(
+            new WindowsUnavailableError(
+              "the Windows desk helper sent no ready line",
+            ),
+          );
+          return;
+        }
+        this.infoValue = {
+          width: Number(line["width"]),
+          height: Number(line["height"]),
+          left: Number(line["left"] ?? 0),
+          top: Number(line["top"] ?? 0),
+          uia: line["uia"] === true,
+          ...(typeof line["uiaError"] === "string"
+            ? { uiaError: line["uiaError"] }
+            : {}),
+        };
+        finish();
+      };
+
+      let child: ChildProcess;
+      try {
+        child = spawn(command, args, {
+          env: this.options.env,
+          stdio: ["pipe", "pipe", "pipe"],
+          windowsHide: true,
+        });
+      } catch (err) {
+        finish(
+          new WindowsUnavailableError(
+            `cannot start the Windows desk helper: ${err instanceof Error ? err.message : String(err)}`,
+          ),
+        );
+        return;
+      }
+      this.child = child;
+      child.stdout?.on("data", (chunk: Buffer) => this.onData(chunk));
+      child.stderr?.on("data", (chunk: Buffer) => {
+        this.stderr = (this.stderr + chunk.toString("utf8")).slice(
+          -HELPER_LIMITS.maxStderr,
+        );
+      });
+      child.stdin?.on("error", () => {
+        /* reported through the exit handler */
+      });
+      child.on("error", (err) => {
+        this.exited = true;
+        finish(
+          new WindowsUnavailableError(
+            `cannot start the Windows desk helper (${command}): ${err.message}`,
+          ),
+        );
+        this.failAll("the Windows desk helper failed");
+      });
+      child.on("exit", (code, signal) => {
+        this.exited = true;
+        const reason = this.stderr.trim().split("\n").pop()?.trim();
+        finish(
+          new WindowsUnavailableError(
+            `the Windows desk helper exited (${signal ?? `code ${code}`})${reason ? `: ${reason.slice(0, 300)}` : ""}`,
+          ),
+        );
+        this.failAll(
+          "the Windows desk helper stopped; it restarts on the next action",
+        );
+      });
+    });
+  }
+
+  private onData(chunk: Buffer): void {
+    let start = 0;
+    let newline = chunk.indexOf(10);
+    while (newline !== -1) {
+      this.buffered.push(chunk.subarray(start, newline));
+      const line = Buffer.concat(this.buffered).toString("utf8");
+      this.buffered = [];
+      this.bufferedBytes = 0;
+      this.onLine(line);
+      start = newline + 1;
+      newline = chunk.indexOf(10, start);
+    }
+    if (start < chunk.length) {
+      this.buffered.push(chunk.subarray(start));
+      this.bufferedBytes += chunk.length - start;
+      if (this.bufferedBytes > HELPER_LIMITS.maxLineBytes) {
+        this.buffered = [];
+        this.bufferedBytes = 0;
+        this.failAll("the Windows desk helper sent an oversized reply");
+        this.kill();
+      }
+    }
+  }
+
+  private onLine(line: string): void {
+    if (!line.trim()) return;
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(line);
+    } catch {
+      return; // not protocol output (a PowerShell banner, say); ignored
+    }
+    if (!isRecord(parsed)) return;
+    if (this.onReady) {
+      this.onReady(parsed);
+      return;
+    }
+    const id = parsed["id"];
+    if (typeof id !== "number") return;
+    const entry = this.pending.get(id);
+    if (!entry) return;
+    this.pending.delete(id);
+    if (entry.settled) return;
+    entry.settled = true;
+    if (parsed["ok"] === true) {
+      const reply: HelperReply = { ...parsed };
+      delete reply["id"];
+      delete reply["ok"];
+      entry.resolve(reply);
+      return;
+    }
+    const code =
+      parsed["code"] === "TARGET_NOT_FOUND"
+        ? "TARGET_NOT_FOUND"
+        : "DESK_OFFLINE";
+    const message =
+      typeof parsed["message"] === "string"
+        ? parsed["message"].slice(0, 500)
+        : "the Windows desk helper refused the request";
+    entry.reject(new HelperError(code, message));
+  }
+
+  private failAll(message: string): void {
+    for (const [id, entry] of this.pending) {
+      this.pending.delete(id);
+      if (!entry.settled) {
+        entry.settled = true;
+        entry.reject(new HelperError("DESK_OFFLINE", message));
+      }
+    }
+  }
+
+  /** Send one request. Rejects with HelperError on a refusal or a dead helper. */
+  request(
+    op: string,
+    args: Record<string, unknown> = {},
+    signal?: AbortSignal,
+  ): Promise<HelperReply> {
+    const child = this.child;
+    if (this.exited || !child?.stdin) {
+      return Promise.reject(
+        new HelperError(
+          "DESK_OFFLINE",
+          "the Windows desk helper is not running",
+        ),
+      );
+    }
+    if (signal?.aborted) {
+      return Promise.reject(
+        new HelperError("DESK_OFFLINE", "the action was aborted"),
+      );
+    }
+    const id = this.nextId++;
+    return new Promise<HelperReply>((resolve, reject) => {
+      let onAbort: (() => void) | undefined;
+      const detach = () => {
+        if (onAbort) signal?.removeEventListener("abort", onAbort);
+      };
+      const entry: Pending = {
+        resolve: (reply) => {
+          detach();
+          resolve(reply);
+        },
+        reject: (err) => {
+          detach();
+          reject(err);
+        },
+        settled: false,
+      };
+      this.pending.set(id, entry);
+      if (signal) {
+        onAbort = () => {
+          if (entry.settled) return;
+          entry.settled = true;
+          reject(new HelperError("DESK_OFFLINE", "the action was aborted"));
+          // A helper that never answers is stuck behind a hung application.
+          const timer = setTimeout(() => {
+            if (this.pending.has(id)) {
+              this.failAll("the Windows desk helper stopped answering");
+              this.kill();
+            }
+          }, this.options.abortGraceMs ?? HELPER_LIMITS.abortGraceMs);
+          timer.unref?.();
+        };
+        signal.addEventListener("abort", onAbort, { once: true });
+      }
+      child.stdin?.write(`${JSON.stringify({ ...args, op, id })}\n`);
+    });
+  }
+
+  /** Stop the helper. Pending requests fail with DESK_OFFLINE. */
+  kill(): void {
+    this.exited = true;
+    this.failAll("the Windows desk helper was stopped");
+    const child = this.child;
+    if (child && child.exitCode === null && child.signalCode === null) {
+      child.stdin?.end();
+      // On Windows any signal terminates the process (TerminateProcess).
+      child.kill("SIGTERM");
+      const timer = setTimeout(() => {
+        if (child.exitCode === null && child.signalCode === null) {
+          child.kill("SIGKILL");
+        }
+      }, 1_000);
+      timer.unref?.();
+    }
+  }
+}
