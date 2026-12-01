@@ -1,2 +1,109 @@
-# vibe-plugin-desk-windows
-Windows desk provider for BotManor Stewards: UI Automation input and screen capture behind the VibeControls desk API
+# @vibecontrols/vibe-plugin-desk-windows
+
+The Windows provider for BotManor Stewards desks. It lets a Steward use a person's own Windows PC through the VibeControls agent, behind the common desk API of [`@vibecontrols/vibe-plugin-desk`](https://github.com/Algoshred/vibe-plugin-desk). Actions reach the PC over the agent's command channel, so no public tunnel is needed.
+
+Install it next to the desk meta plugin. The meta routes actions here and enforces fencing, idempotency, timeouts, the workspace folder, local consent and the kill switch. This plugin drives the desktop.
+
+## Release gate
+
+This plugin hands a person's own machine to a Steward. It is **not published and not offered** until plugin signing ships ([BOFF-16561](https://linear.app/burdenoff/issue/BOFF-16561), BotManor spec 10 §8 T7: signed releases with a pinned trust root, and integrity pinning that fails closed).
+
+Until then:
+
+- `package.json` is `"private": true`, so `npm publish` refuses it. A unit test keeps it that way.
+- There is no release workflow. The vendored release workflow refuses a private package, so with it every push to `main` would end in a failed Release run. A unit test keeps `release.yml` and `npm-unpublish.yml` out while the package is private.
+- It is not in the agent's plugin catalog, and not in the desk meta's provider list.
+
+When BOFF-16561 ships, the release that lifts the gate does four things together:
+
+1. Remove `private` from `package.json`, and the release-gate unit tests that pin it.
+2. Vendor the release caller again with `scripts/vendor.ts` in `algoshred/ci-workflows` (`--template plugin/pr-check.yml --template plugin/release.yml`), which also records `release.yml` in `.github/ci-workflows-vendor.json`.
+3. Catalogue the package in the agent as `trusted: false` with a pinned `integrity`.
+4. Add it to the desk meta's `DESK_PROVIDERS` as opt-in, with no `defaultOn`.
+
+## How it works
+
+The plugin starts **one helper process** per desk and keeps it for as long as the agent runs. The helper is `helper/desk_windows_helper.ps1`. It runs in Windows PowerShell 5.1, compiles `helper/DeskWindowsHelper.cs` in memory, and speaks JSON over stdin and stdout, one object per line.
+
+The helper:
+
+- reads the screen through **UI Automation**;
+- acts on a ref through **UI Automation** first: a left click uses the element's Invoke, Toggle or SelectionItem pattern, a scroll its Scroll pattern (or a scrollable ancestor's), and `type` focuses the element through UI Automation. This works when the window cannot come to the front or another window covers the element;
+- falls back to **`SendInput`**, as a person's mouse and keyboard would, for points and windows, right and double clicks, keys, the text of `type` (UI Automation can only replace a whole value, not type at the caret), and any element without a fitting pattern;
+- takes screenshots with the **GDI+ screen capture API** (`Graphics.CopyFromScreen`).
+
+Starting PowerShell costs one to three seconds, so it happens once. A helper that stops answering, for example behind a hung application, is stopped and started again on the next action.
+
+## Actions
+
+| Action         | What it does                                                                                                                                 |
+| -------------- | -------------------------------------------------------------------------------------------------------------------------------------------- |
+| `screenshot`   | PNG of every monitor. Password fields and fields labelled as secrets are boxed out in black before the image leaves the helper.              |
+| `snapshot`     | The windows, and the controls on screen, each with a ref (`e1`, `e2`, ...). Password values are never read.                                  |
+| `click`        | Clicks a ref, a point or a window. Takes `button` and a double-click `count`.                                                                |
+| `type`         | Types text, after focusing a ref, point or window if one is given. Newline is Enter, tab is Tab.                                             |
+| `key`          | Presses keys in Playwright syntax, for example `Enter`, `Control+a` or `Shift+ArrowDown`.                                                    |
+| `scroll`       | Turns the wheel by `dx`/`dy` pixels (100 pixels a notch), over a ref, point or window if one is given.                                       |
+| `focus_window` | Brings the front-most window of a process to the front. `app` is the process name (`notepad` or `notepad.exe`), `title` a part of the title. |
+| `shell`        | Runs a command with `cmd.exe /d /s /c` in the workspace folder. A command that overruns is ended with its whole process tree.                |
+| `read_file`    | Reads a file in the workspace folder.                                                                                                        |
+| `write_file`   | Writes a file in the workspace folder.                                                                                                       |
+
+`navigate` and `secret_fill` are browser actions. The meta refuses them for this provider.
+
+**Coordinates.** Point targets and snapshot bounds are physical pixels of the screenshot. `(0, 0)` is the screenshot's top left corner, also with several monitors.
+
+**Refs.**
+
+- Refs come from the last `snapshot`.
+- Before each use, a ref is checked again: its window is still open, and it is still on screen.
+- A ref or window target that another window covers is refused.
+- A failed check returns `TARGET_NOT_FOUND`: take a new snapshot.
+
+**What Windows does not allow.**
+
+- Input to windows of programs running as administrator is blocked by Windows (UIPI).
+- Nothing can be driven while the screen is locked or a UAC prompt is showing.
+
+Both return `DESK_OFFLINE`; they are not silently ignored.
+
+**What the helper and commands inherit.** The helper and `shell` commands get a short allow-list of the agent's environment (`SystemRoot`, `PATH`, `TEMP`, `USERPROFILE`, ...), never the agent's own tokens.
+
+## Configuration
+
+Set with `vibe config set <key> <value>`:
+
+| Key                       | Default                                                       | Meaning                                                         |
+| ------------------------- | ------------------------------------------------------------- | --------------------------------------------------------------- |
+| `desk-windows.powershell` | `%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe` | Windows PowerShell 5.1, as an absolute path to `powershell.exe` |
+
+PowerShell 7 (`pwsh`) does not work: the helper needs the .NET Framework.
+
+## When it does not start
+
+On any platform but Windows, or when the helper cannot start, the plugin refuses to start with a clear error and registers nothing. The helper cannot start when:
+
+- the agent runs as a service, with no signed-in desktop;
+- PowerShell runs in Constrained Language mode;
+- an application control policy blocks `Add-Type`.
+
+## Development
+
+```bash
+bun install
+bun run sanity        # format, lint, type check, build, unit tests
+```
+
+The unit tests run anywhere. They replace the helper with a fake that speaks the same protocol (`src/__tests__/fixtures/fake-helper.ts`).
+
+The common desk API tests drive the real helper against a small Windows Forms window (`src/__tests__/fixtures/test_app.ps1`). They need Windows with a signed-in desktop:
+
+```bash
+bun run test:windows
+```
+
+CI runs them on `windows-latest` (job `windows` in `.github/workflows/pr-check.yml`).
+
+## License
+
+MIT

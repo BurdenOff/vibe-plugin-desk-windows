@@ -1,0 +1,83 @@
+{
+  "name": "@vibecontrols/vibe-plugin-desk-windows",
+  "private": true,
+  "version": "2026.1126.0",
+  "packageManager": "bun@1.4.4",
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "description": "Windows desk provider for BotManor Stewards: one long-lived UI Automation helper per desk behind the common desk API (screenshot, UI Automation snapshot refs, click, type, keys, scroll, windows, workspace files and shell).",
+  "engines": {
+    "bun": ">=1.4.4"
+  },
+  "author": {
+    "name": "Vignesh T.V",
+    "url": "https://github.com/tvvignesh"
+  },
+  "license": "MIT",
+  "scripts": {
+    "build": "bun build ./src/index.ts --outdir ./dist --target bun --minify-syntax --minify-whitespace && tsc -p tsconfig.build.json",
+    "dev": "tsc -p tsconfig.build.json --watch",
+    "lint": "eslint .",
+    "format": "bun fmt",
+    "format:check": "bun fmt --check",
+    "type:check": "boff gate -- bun check --no-pretty",
+    "clean": "rimraf dist",
+    "prebuild": "bun run clean",
+    "prepublishOnly": "bun run build",
+    "sanity": "boff sanity",
+    "test": "bun test",
+    "sanity:force": "boff sanity --force",
+    "audit": "bun audit --audit-level=high",
+    "test:windows": "DESK_WINDOWS_TEST=1 bun test ./src/__tests__/windows.test.ts"
+  },
+  "dependencies": {
+    "@vibecontrols/plugin-sdk": "2026.1125.1"
+  },
+  "devDependencies": {
+    "@burdenoff/toolchain": "2026.1107.14",
+    "@types/bun": "^1.4.4",
+    "eslint": "^9.39.5",
+    "knip": "^6.44.1",
+    "rimraf": "^6.1.4",
+    "typescript": "6.0.3"
+  },
+  "peerDependencies": {
+    "@vibecontrols/agent": ">=2026.1125.1"
+  },
+  "peerDependenciesMeta": {
+    "@vibecontrols/agent": {
+      "optional": true
+    }
+  },
+  "keywords": [
+    "vibecontrols",
+    "vibe",
+    "vibe-plugin",
+    "desk",
+    "stewards",
+    "computer-use",
+    "windows",
+    "ui-automation",
+    "bun"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Algoshred/vibe-plugin-desk-windows.git"
+  },
+  "bugs": {
+    "url": "https://github.com/Algoshred/vibe-plugin-desk-windows/issues"
+  },
+  "homepage": "https://github.com/Algoshred/vibe-plugin-desk-windows#readme",
+  "publishConfig": {
+    "access": "public",
+    "registry": "https://registry.npmjs.org/"
+  },
+  "files": [
+    "dist/**/*",
+    "!dist/**/*.map",
+    "helper/**/*",
+    "README.md",
+    "LICENSE"
+  ]
+}
