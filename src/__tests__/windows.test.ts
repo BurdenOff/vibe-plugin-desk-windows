@@ -63,6 +63,8 @@ type AppEvent = { event: string } & Record<string, unknown>;
 class TestApp {
   readonly events: AppEvent[] = [];
   private child: ChildProcess | null = null;
+  private stderr = "";
+  private exit: string | null = null;
 
   constructor(
     private readonly script = "test_app.ps1",
@@ -83,9 +85,18 @@ class TestApp {
         join(import.meta.dir, "fixtures", this.script),
         ...this.args,
       ],
-      { env, stdio: ["ignore", "pipe", "inherit"] },
+      { env, stdio: ["ignore", "pipe", "pipe"] },
     );
     this.child = child;
+    child.stderr?.on("data", (chunk: Buffer) => {
+      this.stderr += chunk.toString("utf8");
+    });
+    child.on("exit", (code, signal) => {
+      this.exit = `exit code ${code}, signal ${signal}`;
+    });
+    child.on("error", (error) => {
+      this.exit = `spawn error ${error.message}`;
+    });
     let buffered = "";
     child.stdout?.on("data", (chunk: Buffer) => {
       buffered += chunk.toString("utf8");
@@ -112,7 +123,8 @@ class TestApp {
       if (index !== -1) return this.events.splice(index, 1)[0]!;
       if (Date.now() > deadline) {
         throw new Error(
-          `no matching event in ${timeoutMs}ms; saw ${JSON.stringify(this.events)}`,
+          `no matching event in ${timeoutMs}ms; saw ${JSON.stringify(this.events)}; ` +
+            `fixture ${this.exit ?? "still running"}; stderr: ${this.stderr.slice(0, 2000)}`,
         );
       }
       await Bun.sleep(50);
