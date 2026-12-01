@@ -15,7 +15,7 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { spawn, type ChildProcess } from "node:child_process";
 import { readFileSync } from "node:fs";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import { inflateSync } from "node:zlib";
 
 import type { VibePlugin } from "@vibecontrols/plugin-sdk/contract";
@@ -109,7 +109,8 @@ class TestApp {
           this.events.push(JSON.parse(line) as AppEvent);
       }
     });
-    await this.waitFor((e) => e.event === "ready", 30_000);
+    // A cold runner compiles WinForms assemblies on first use; allow for it.
+    await this.waitFor((e) => e.event === "ready", 75_000);
   }
 
   /** Wait for an event that matches, among those not yet consumed. */
@@ -513,7 +514,9 @@ describe.skipIf(!RUN)("the common desk API on a real Windows desktop", () => {
     expect(shell.ok).toBe(true);
     expect(shell.text).toStartWith("exit 0");
     expect(shell.text).toContain("hello");
-    expect(shell.text?.toLowerCase()).toContain(folder.toLowerCase());
+    // `folder` may use 8.3 short names (RUNNER~1) that `cd` prints in full, so
+    // compare the unique leaf directory, which is the same either way.
+    expect(shell.text?.toLowerCase()).toContain(basename(folder).toLowerCase());
     const failed = await act({
       type: "shell",
       command: "exit /b 4",
