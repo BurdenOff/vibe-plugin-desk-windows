@@ -12,6 +12,31 @@ This plugin hands a person's own machine to a Steward, so every release is signe
 - npm trusts the calling file: `@vibecontrols/vibe-plugin-desk-windows` needs a trusted publisher for `Algoshred/vibe-plugin-desk-windows` and `release.yml`. A package that was never published needs its first publish by hand before the trusted publisher can be added.
 - `npm-unpublish.yml` documents unpublish and deprecate; npm tokens can no longer perform them, so a maintainer runs them from their own npm session.
 
+### First release (one-time, by hand)
+
+The package has not been published yet, so the first release needs two people-only steps before the workflow can publish on its own. Do them in this order:
+
+1. **Add the signing key.** A holder of the release key adds the repository secret `VIBE_PLUGIN_SIGNING_KEY`: the same Ed25519 PKCS#8 PEM, for key id `vc-plugins-2026-11`, that `vibe-plugin-desk-macos` uses (`gh secret set VIBE_PLUGIN_SIGNING_KEY -R Algoshred/vibe-plugin-desk-windows < key.pem`). Until it exists, every release run stops at "Sign the plugin package" with `PLUGIN_SIGNING_KEY is not set`. Do not clear the `VIBE_PLUGIN_SIGNING_KEY_ID` variable to get past it: desk plugins must be signed.
+2. **Publish the first signed build.** A maintainer with publish rights on the `@vibecontrols` scope, signed in to npm with 2FA, publishes from a clean checkout of `main`. Never publish an unsigned tarball.
+
+   ```bash
+   bun install --frozen-lockfile
+   npm version <next CalVer, e.g. 2026.1202.1> --no-git-tag-version
+   bun run build
+   PLUGIN_SIGNING_KEY="$(cat key.pem)" bun .github/actions/ci-workflows/node-lib/sign-plugin/sign.ts sign --dir . --key-id vc-plugins-2026-11
+   bun .github/actions/ci-workflows/node-lib/sign-plugin/sign.ts verify --dir .
+   npm pack --dry-run | grep vibe-plugin.sig.json
+   npm publish --access public
+   ```
+
+3. **Register the trusted publisher.**
+
+   ```bash
+   npm trust github @vibecontrols/vibe-plugin-desk-windows --file release.yml --repo Algoshred/vibe-plugin-desk-windows --allow-publish --yes
+   ```
+
+4. **Prove the workflow publishes.** Within two days, run the Release workflow from the Actions tab (`workflow_dispatch`). Check that it publishes the next version over OIDC, and that the finalize job tags the release and creates the GitHub Release.
+
 Publishing does not offer the plugin to anyone. It is not in the agent's plugin catalog, and not in the desk meta's provider list. Enabling it is a separate change that:
 
 1. catalogues the package in the agent as `trusted: false` with a pinned `integrity`;
