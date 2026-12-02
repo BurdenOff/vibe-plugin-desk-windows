@@ -1,6 +1,5 @@
 {
   "name": "@vibecontrols/vibe-plugin-desk-windows",
-  "private": true,
   "version": "2026.1126.0",
   "packageManager": "bun@1.4.4",
   "type": "module",
@@ -50,6 +49,9 @@
       "optional": true
     }
   },
+  "overrides": {
+    "cross-spawn": "^7.1.2"
+  },
   "keywords": [
     "vibecontrols",
     "vibe",
@@ -78,6 +80,7 @@
     "!dist/**/*.map",
     "helper/**/*",
     "README.md",
-    "LICENSE"
+    "LICENSE",
+    "vibe-plugin.sig.json"
   ]
 }

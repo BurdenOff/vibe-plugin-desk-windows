@@ -3,17 +3,14 @@
 # was about a quarter of the org's Actions minutes. Security updates are not
 # affected by this schedule. Comment "@dependabot rebase" on a PR to refresh it.
 version: 2
-registries:
-  burdenoff-npmjs:
-    type: "npm-registry"
-    url: "https://registry.npmjs.org"
-    token: "${{secrets.NPM_TOKEN}}"
-    replaces-base: true
+#
+# Every dependency of this package is public on registry.npmjs.org, so
+# Dependabot reads the public registry without a token. This repository is not
+# granted the org Dependabot secret NPM_TOKEN, and a registry entry that names
+# a missing secret fails every Dependabot run.
 updates:
   - package-ecosystem: "bun"
     directory: "/"
-    registries:
-      - burdenoff-npmjs
     schedule:
       interval: "monthly"
       time: "04:00"
