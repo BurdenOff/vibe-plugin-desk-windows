@@ -4,48 +4,52 @@ The Windows provider for BotManor Stewards desks. It lets a Steward use a person
 
 Install it next to the desk meta plugin. The meta routes actions here and enforces fencing, idempotency, timeouts, the workspace folder, local consent and the kill switch. This plugin drives the desktop.
 
+## Install
+
+**What the PC needs.**
+
+- Windows 10 or 11, or Windows Server 2019 or later, with a person signed in to the desktop. The agent must run as that person, not as a service: a service has no desktop to drive.
+- Windows PowerShell 5.1 and the .NET Framework 4.x, both built into Windows. PowerShell must run in Full Language mode, and no application control policy may block `Add-Type`: the helper compiles `helper/DeskWindowsHelper.cs` when it starts.
+- The VibeControls agent with the desk meta plugin, `@vibecontrols/vibe-plugin-desk`.
+
+**Install both plugins** as the signed-in person:
+
+```powershell
+vibe plugin install @vibecontrols/vibe-plugin-desk
+vibe plugin install @vibecontrols/vibe-plugin-desk-windows
+```
+
+Desk plugins are never trusted by default, so each install asks for confirmation (`--yes` confirms in a non-interactive run). The agent loads a desk plugin only when its `vibe-plugin.sig.json` verifies against a key in the agent's trust root; a changed or unsigned package is refused.
+
+**Turn remote control on.** It stays off after the install. The person at the PC turns it on with `vibe config --set desk.remote-control=on`, and can stop everything at any time with `vibe desk kill`.
+
+**Status.** The package is published and signed, but it is not offered yet: it is not in the agent's plugin catalog, and it is not in the desk meta's `DESK_PROVIDERS`, so neither the agent nor the meta installs it for anyone. Installed by hand as above, it registers as a desk provider and the meta routes actions to it like any other. Offering it is a separate change that:
+
+1. catalogues the package in the agent as `trusted: false`, not a default, pinned to the signed release's `integrity`;
+2. adds it to the desk meta's `DESK_PROVIDERS` as opt-in.
+
 ## Release and signing
 
-This plugin hands a person's own machine to a Steward, so every release is signed (BOFF-16561, BotManor spec 10 §8 T7). The agent loads a desk plugin only with a valid `vibe-plugin.sig.json` from a key in its trust root.
+This plugin hands a person's own machine to a Steward, so every release is signed (BOFF-16561, BotManor spec 10 §8 T7).
 
-- Every push to `main` runs `.github/workflows/release.yml`. It stamps the next free CalVer version, runs `boff sanity --force`, builds, signs the package with the `VIBE_PLUGIN_SIGNING_KEY` secret under the key id in the `VIBE_PLUGIN_SIGNING_KEY_ID` variable, checks the packed tarball the way the agent does, and publishes it to npm through npm trusted publishing (GitHub Actions OIDC, no npm token).
-- npm trusts the calling file: `@vibecontrols/vibe-plugin-desk-windows` needs a trusted publisher for `Algoshred/vibe-plugin-desk-windows` and `release.yml`. A package that was never published needs its first publish by hand before the trusted publisher can be added.
-- `npm-unpublish.yml` documents unpublish and deprecate; npm tokens can no longer perform them, so a maintainer runs them from their own npm session.
+- Every push to `main` runs `.github/workflows/release.yml`. It stamps the next free CalVer version, runs `boff sanity --force`, builds, signs the package with the `VIBE_PLUGIN_SIGNING_KEY` secret under the key id in the `VIBE_PLUGIN_SIGNING_KEY_ID` variable (`vc-plugins-2026-11`), checks the packed tarball the way the agent does, and publishes it to npm under `latest` through npm trusted publishing (GitHub Actions OIDC, no npm token).
+- npm trusts the calling file: the trusted publisher of `@vibecontrols/vibe-plugin-desk-windows` is `Algoshred/vibe-plugin-desk-windows` with `release.yml`. Renaming the file, or publishing from another workflow, breaks the publish until the registration on npmjs.com is changed.
+- Never clear the `VIBE_PLUGIN_SIGNING_KEY_ID` variable to get a release through: an unsigned desk plugin does not load.
+- Unpublish and deprecate are not trusted-publishing operations. A maintainer runs them from their own npm session with 2FA (`npm-unpublish.yml` documents the commands). To withdraw a bad release, deprecate it (`npm deprecate @vibecontrols/vibe-plugin-desk-windows@<version> "<reason>"`); a catalog pin keeps agents on the release it names.
 
-### First release (one-time, by hand)
+The one-time bootstrap is done: the signing key is a repository secret, `2026.1202.1` was published by hand with the npm token, and `2026.1202.2` was the first release published through OIDC (BOFF-16566).
 
-The package has not been published yet, so the first release needs two people-only steps before the workflow can publish on its own. Do them in this order:
+**Check a published release** the way the agent does, with the agent's verifier and trust root (a clone of `Algoshred/vibecontrols-agent` next to this one):
 
-1. **Add the signing key.** A holder of the release key adds the repository secret `VIBE_PLUGIN_SIGNING_KEY`: the same Ed25519 PKCS#8 PEM, for key id `vc-plugins-2026-11`, that `vibe-plugin-desk-macos` uses (`gh secret set VIBE_PLUGIN_SIGNING_KEY -R Algoshred/vibe-plugin-desk-windows < key.pem`). Until it exists, every release run stops at "Sign the plugin package" with `PLUGIN_SIGNING_KEY is not set`. Do not clear the `VIBE_PLUGIN_SIGNING_KEY_ID` variable to get past it: desk plugins must be signed.
-2. **Publish the first signed build.** A maintainer with publish rights on the `@vibecontrols` scope, signed in to npm with 2FA, publishes from a clean checkout of `main`. Never publish an unsigned tarball. Like the release workflow, the steps below build once, sign, pack once with `--ignore-scripts`, and publish that exact tarball with `--ignore-scripts`. A plain `npm publish` would run `prepublishOnly` and `prebuild`, delete and rebuild `dist/` after signing, and could ship files the signature does not cover.
+```bash
+mkdir -p ../desk-windows-check && cd ../desk-windows-check
+npm pack @vibecontrols/vibe-plugin-desk-windows@<version> && tar -xzf *.tgz
+bun -e 'import { verifyPluginPackage } from "../vibecontrols-agent/src/core/plugin-signature.ts";
+import { PLUGIN_SIGNING_KEYS } from "../vibecontrols-agent/src/config/plugin-trust-root.ts";
+console.log(verifyPluginPackage("package", "@vibecontrols/vibe-plugin-desk-windows", PLUGIN_SIGNING_KEYS));'
+```
 
-   ```bash
-   bun install --frozen-lockfile
-   npm version <next CalVer, e.g. 2026.1202.1> --no-git-tag-version
-   bun run build
-   export PLUGIN_SIGNING_KEY="$(cat key.pem)"
-   # Sign the built package, then pack it for real and verify the unpacked tarball.
-   bun .github/actions/ci-workflows/node-lib/sign-plugin/sign.ts sign --dir . --key-id vc-plugins-2026-11
-   bun .github/actions/ci-workflows/node-lib/sign-plugin/sign.ts verify --dir .
-   unset PLUGIN_SIGNING_KEY
-   # Pack the signed files once, confirm the signature is inside, and publish that tarball.
-   TARBALL="$(npm pack --ignore-scripts --json | jq -r '.[0].filename')"
-   tar -tzf "$TARBALL" | grep -x 'package/vibe-plugin.sig.json'
-   npm publish "./$TARBALL" --access public --ignore-scripts
-   ```
-
-3. **Register the trusted publisher.**
-
-   ```bash
-   npm trust github @vibecontrols/vibe-plugin-desk-windows --file release.yml --repo Algoshred/vibe-plugin-desk-windows --allow-publish --yes
-   ```
-
-4. **Prove the workflow publishes.** Within two days, run the Release workflow from the Actions tab (`workflow_dispatch`). Check that it publishes the next version over OIDC, and that the finalize job tags the release and creates the GitHub Release.
-
-Publishing does not offer the plugin to anyone. It is not in the agent's plugin catalog, and not in the desk meta's provider list. Enabling it is a separate change that:
-
-1. catalogues the package in the agent as `trusted: false` with a pinned `integrity`;
-2. adds it to the desk meta's `DESK_PROVIDERS` as opt-in, with no `defaultOn`.
+It prints `{ ok: true, keyId: "vc-plugins-2026-11", ... }` for a good release and `ok: false` with a reason, such as `FILE_CHANGED`, otherwise.
 
 ## How it works
 
