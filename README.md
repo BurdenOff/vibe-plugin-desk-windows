@@ -4,22 +4,18 @@ The Windows provider for BotManor Stewards desks. It lets a Steward use a person
 
 Install it next to the desk meta plugin. The meta routes actions here and enforces fencing, idempotency, timeouts, the workspace folder, local consent and the kill switch. This plugin drives the desktop.
 
-## Release gate
+## Release and signing
 
-This plugin hands a person's own machine to a Steward. It is **not published and not offered** until plugin signing ships ([BOFF-16561](https://linear.app/burdenoff/issue/BOFF-16561), BotManor spec 10 §8 T7: signed releases with a pinned trust root, and integrity pinning that fails closed).
+This plugin hands a person's own machine to a Steward, so every release is signed (BOFF-16561, BotManor spec 10 §8 T7). The agent loads a desk plugin only with a valid `vibe-plugin.sig.json` from a key in its trust root.
 
-Until then:
+- Every push to `main` runs `.github/workflows/release.yml`. It stamps the next free CalVer version, runs `boff sanity --force`, builds, signs the package with the `VIBE_PLUGIN_SIGNING_KEY` secret under the key id in the `VIBE_PLUGIN_SIGNING_KEY_ID` variable, checks the packed tarball the way the agent does, and publishes it to npm through npm trusted publishing (GitHub Actions OIDC, no npm token).
+- npm trusts the calling file: `@vibecontrols/vibe-plugin-desk-windows` needs a trusted publisher for `Algoshred/vibe-plugin-desk-windows` and `release.yml`. A package that was never published needs its first publish by hand before the trusted publisher can be added.
+- `npm-unpublish.yml` documents unpublish and deprecate; npm tokens can no longer perform them, so a maintainer runs them from their own npm session.
 
-- `package.json` is `"private": true`, so `npm publish` refuses it. A unit test keeps it that way.
-- There is no release workflow. The vendored release workflow refuses a private package, so with it every push to `main` would end in a failed Release run. A unit test keeps `release.yml` and `npm-unpublish.yml` out while the package is private.
-- It is not in the agent's plugin catalog, and not in the desk meta's provider list.
+Publishing does not offer the plugin to anyone. It is not in the agent's plugin catalog, and not in the desk meta's provider list. Enabling it is a separate change that:
 
-When BOFF-16561 ships, the release that lifts the gate does four things together:
-
-1. Remove `private` from `package.json`, and the release-gate unit tests that pin it.
-2. Vendor the release caller again with `scripts/vendor.ts` in `algoshred/ci-workflows` (`--template plugin/pr-check.yml --template plugin/release.yml`), which also records `release.yml` in `.github/ci-workflows-vendor.json`.
-3. Catalogue the package in the agent as `trusted: false` with a pinned `integrity`.
-4. Add it to the desk meta's `DESK_PROVIDERS` as opt-in, with no `defaultOn`.
+1. catalogues the package in the agent as `trusted: false` with a pinned `integrity`;
+2. adds it to the desk meta's `DESK_PROVIDERS` as opt-in, with no `defaultOn`.
 
 ## How it works
 

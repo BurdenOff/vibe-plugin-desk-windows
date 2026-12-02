@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { existsSync, readFileSync } from "node:fs";
+import { readFileSync } from "node:fs";
 import { join } from "node:path";
 
 import type { WindowsDeskBackend } from "../backend.js";
@@ -22,24 +22,17 @@ import {
 
 const packageJson = JSON.parse(
   readFileSync(join(import.meta.dir, "..", "..", "package.json"), "utf8"),
-) as { name: string; version: string; private?: boolean };
+) as { name: string; version: string; private?: boolean; files: string[] };
 
-describe("release gate (BOFF-16561)", () => {
-  test("the package stays unpublishable until plugin signing ships", () => {
-    // Own-machine desks must not be offered before signed releases with a
-    // pinned trust root exist (spec 10 §8 T7). `private` makes npm refuse to
-    // publish; lift it only together with the signing rollout.
-    expect(packageJson.private).toBe(true);
+describe("package (BOFF-16566)", () => {
+  test("publishes as the Windows desk plugin with its release signature", () => {
+    // The release workflow publishes @vibecontrols/<repository name> and signs
+    // the build (BOFF-16561); the agent loads a desk plugin only with a valid
+    // vibe-plugin.sig.json in the tarball.
     expect(packageJson.name).toBe("@vibecontrols/vibe-plugin-desk-windows");
-  });
-
-  test("no release workflow runs while the package is private", () => {
-    // The vendored release workflow fails on a private package, so every
-    // push to main would end in a red Release run. It comes back with the
-    // signing rollout (README, "Release gate").
-    const workflows = join(import.meta.dir, "..", "..", ".github", "workflows");
-    expect(existsSync(join(workflows, "release.yml"))).toBe(false);
-    expect(existsSync(join(workflows, "npm-unpublish.yml"))).toBe(false);
+    expect(packageJson.private).toBeUndefined();
+    expect(packageJson.files).toContain("vibe-plugin.sig.json");
+    expect(packageJson.files).toContain("helper/**/*");
   });
 });
 
