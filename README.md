@@ -23,16 +23,13 @@ Desk plugins are never trusted by default, so each install asks for confirmation
 
 **Turn remote control on.** It stays off after the install. The person at the PC turns it on with `vibe config --set desk.remote-control=on`, and can stop everything at any time with `vibe desk kill`, the kill hotkey **Ctrl+Alt+Shift+K**, or **Stop Steward** in the tray icon's menu.
 
+**Status.** Published, signed and offered opt-in: the agent's plugin catalog lists it as untrusted (install asks) and not a default, pinned to a signed release's integrity, and the desk meta lists it in `DESK_PROVIDERS` without `defaultOn`. Nothing installs it for anyone; the person installs it on purpose. It was checked on a real Windows Server 2025 desktop through the desk meta (BOFF-16566, algoshred/audit `products/botmanor/BOFF-16566/`).
+
 ## While a Steward is in control
 
 - **Indicator.** An orange border around every screen and a label at the top of the main screen, "Steward <name> is in control. Stop: Ctrl+Alt+Shift+K". Both let clicks through, never take the focus and never appear in a snapshot. A tray icon (a shield) carries the same text and a **Stop Steward** menu item. The indicator comes back by itself if the helper restarts.
 - **Kill hotkey.** Ctrl+Alt+Shift+K works for as long as the agent runs, also while an action is running, and presses the desk meta's kill switch (source `windows-hotkey`; `windows-tray` for the tray menu). Releasing the kill switch stays with the person, on the CLI. If another program already holds the hotkey, the agent log says so and the tray menu and `vibe desk kill` still work.
 - **App allow list.** The plugin tells the desk meta which app is in front (the process name, such as `notepad`, and the executable, `notepad.exe`), so the person's per-app allow list is enforced on every action.
-
-**Status.** The package is published and signed, but it is not offered yet: it is not in the agent's plugin catalog, and it is not in the desk meta's `DESK_PROVIDERS`, so neither the agent nor the meta installs it for anyone. Installed by hand as above, it registers as a desk provider and the meta routes actions to it like any other. Offering it is a separate change that:
-
-1. catalogues the package in the agent as `trusted: false`, not a default, pinned to the signed release's `integrity`;
-2. adds it to the desk meta's `DESK_PROVIDERS` as opt-in.
 
 ## Release and signing
 
@@ -74,7 +71,7 @@ Starting PowerShell costs one to three seconds, so it happens once. A helper tha
 
 | Action         | What it does                                                                                                                                                                                                                                  |
 | -------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `screenshot`   | PNG of every monitor. Password fields and fields labelled as secrets are boxed out in black before the image leaves the helper. The Steward indicator is drawn over the screen for the person and is not in the image.                        |
+| `screenshot`   | PNG of every monitor. Password fields and fields labelled as secrets are boxed out in black before the image leaves the helper. The Steward indicator (border and label) is in the image, as the person sees it.                              |
 | `snapshot`     | The windows, and the controls on screen, each with a ref (`e1`, `e2`, ...). Text fields and documents carry the start of their text (UI Automation Value or Text pattern, so Notepad's document is read too). Password values are never read. |
 | `click`        | Clicks a ref, a point or a window. Takes `button` and a double-click `count`.                                                                                                                                                                 |
 | `type`         | Types text, after focusing a ref, point or window if one is given. Newline is Enter, tab is Tab.                                                                                                                                              |
