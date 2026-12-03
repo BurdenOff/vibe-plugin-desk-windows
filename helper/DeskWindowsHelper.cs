@@ -2091,14 +2091,21 @@ namespace VibeDeskWindows
             private const int WS_EX_TOOLWINDOW = 0x00000080;
             private const int WS_EX_NOACTIVATE = 0x08000000;
 
+            private const int WM_GETMINMAXINFO = 0x0024;
+
             private static readonly Color Orange = Color.FromArgb(255, 140, 0);
+
+            /// <summary>The size asked for; Windows otherwise widens a thin bar to its minimum window size.</summary>
+            private readonly Rectangle wanted;
 
             private Overlay(Rectangle bounds)
             {
+                wanted = bounds;
                 FormBorderStyle = FormBorderStyle.None;
                 ShowInTaskbar = false;
                 StartPosition = FormStartPosition.Manual;
                 TopMost = true;
+                MinimumSize = new Size(1, 1);
                 Bounds = bounds;
                 // Opacity below 1 makes the window layered, which together
                 // with WS_EX_TRANSPARENT lets every click pass through it and
@@ -2155,6 +2162,27 @@ namespace VibeDeskWindows
             protected override bool ShowWithoutActivation
             {
                 get { return true; }
+            }
+
+            // A 4-pixel bar is smaller than the minimum tracking size Windows
+            // reports by default (the real desk showed 16-pixel bars), so the
+            // minimum is lowered for these windows, and the bounds are set
+            // again once the window exists.
+            protected override void WndProc(ref Message m)
+            {
+                base.WndProc(ref m);
+                if (m.Msg == WM_GETMINMAXINFO)
+                {
+                    // MINMAXINFO: ptReserved, ptMaxSize, ptMaxPosition, ptMinTrackSize, ptMaxTrackSize.
+                    Marshal.WriteInt32(m.LParam, 24, 1);
+                    Marshal.WriteInt32(m.LParam, 28, 1);
+                }
+            }
+
+            protected override void OnShown(EventArgs e)
+            {
+                base.OnShown(e);
+                Bounds = wanted;
             }
 
             protected override CreateParams CreateParams
