@@ -21,7 +21,7 @@
  * interactive desktop, PowerShell missing or blocked), it refuses to start
  * with a clear error and registers nothing.
  *
- * Configuration (`vibe config set <key> <value>`):
+ * Configuration (`vibe config --set <key>=<value>`):
  *   desk-windows.powershell   Windows PowerShell 5.1 for the helper
  *                             (default: %SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe)
  */
