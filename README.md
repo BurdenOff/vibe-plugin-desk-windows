@@ -72,18 +72,18 @@ Starting PowerShell costs one to three seconds, so it happens once. A helper tha
 
 ## Actions
 
-| Action         | What it does                                                                                                                                 |
-| -------------- | -------------------------------------------------------------------------------------------------------------------------------------------- |
-| `screenshot`   | PNG of every monitor. Password fields and fields labelled as secrets are boxed out in black before the image leaves the helper.              |
-| `snapshot`     | The windows, and the controls on screen, each with a ref (`e1`, `e2`, ...). Password values are never read.                                  |
-| `click`        | Clicks a ref, a point or a window. Takes `button` and a double-click `count`.                                                                |
-| `type`         | Types text, after focusing a ref, point or window if one is given. Newline is Enter, tab is Tab.                                             |
-| `key`          | Presses keys in Playwright syntax, for example `Enter`, `Control+a` or `Shift+ArrowDown`.                                                    |
-| `scroll`       | Turns the wheel by `dx`/`dy` pixels (100 pixels a notch), over a ref, point or window if one is given.                                       |
-| `focus_window` | Brings the front-most window of a process to the front. `app` is the process name (`notepad` or `notepad.exe`), `title` a part of the title. |
-| `shell`        | Runs a command with `cmd.exe /d /s /c` in the workspace folder. A command that overruns is ended with its whole process tree.                |
-| `read_file`    | Reads a file in the workspace folder.                                                                                                        |
-| `write_file`   | Writes a file in the workspace folder.                                                                                                       |
+| Action         | What it does                                                                                                                                                                                                                                  |
+| -------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `screenshot`   | PNG of every monitor. Password fields and fields labelled as secrets are boxed out in black before the image leaves the helper. The Steward indicator is drawn over the screen for the person and is not in the image.                        |
+| `snapshot`     | The windows, and the controls on screen, each with a ref (`e1`, `e2`, ...). Text fields and documents carry the start of their text (UI Automation Value or Text pattern, so Notepad's document is read too). Password values are never read. |
+| `click`        | Clicks a ref, a point or a window. Takes `button` and a double-click `count`.                                                                                                                                                                 |
+| `type`         | Types text, after focusing a ref, point or window if one is given. Newline is Enter, tab is Tab.                                                                                                                                              |
+| `key`          | Presses keys in Playwright syntax, for example `Enter`, `Control+a` or `Shift+ArrowDown`.                                                                                                                                                     |
+| `scroll`       | Turns the wheel by `dx`/`dy` pixels (100 pixels a notch), over a ref, point or window if one is given.                                                                                                                                        |
+| `focus_window` | Brings the front-most window of a process to the front. `app` is the process name (`notepad` or `notepad.exe`), `title` a part of the title.                                                                                                  |
+| `shell`        | Runs a command with `cmd.exe /d /s /c` in the workspace folder. A command that overruns is ended with its whole process tree.                                                                                                                 |
+| `read_file`    | Reads a file in the workspace folder.                                                                                                                                                                                                         |
+| `write_file`   | Writes a file in the workspace folder.                                                                                                                                                                                                        |
 
 `navigate` and `secret_fill` are browser actions. The meta refuses them for this provider.
 

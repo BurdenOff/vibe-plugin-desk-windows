@@ -506,6 +506,43 @@ describe.skipIf(!RUN)("the common desk API on a real Windows desktop", () => {
     await Bun.sleep(500);
   }, 60_000);
 
+  test("Notepad's text area reads back what was typed into it", async () => {
+    const notepad = spawn("notepad.exe", [], { stdio: "ignore" });
+    try {
+      let edit: SnapshotElement | undefined;
+      for (let i = 0; i < 20 && !edit; i++) {
+        await Bun.sleep(500);
+        const snap = await snapshot();
+        edit = snap.elements.find(
+          (e) =>
+            e.app.toLowerCase() === "notepad" &&
+            (e.role === "edit" || e.role === "document"),
+        );
+      }
+      expect(edit).toBeDefined();
+      const text = "desk read-back check";
+      expect(
+        (
+          await act({
+            type: "type",
+            target: { by: "ref", ref: edit!.ref },
+            text,
+          })
+        ).ok,
+      ).toBe(true);
+      await Bun.sleep(300);
+      const after = (await snapshot()).elements.find(
+        (e) =>
+          e.ref !== undefined &&
+          e.app.toLowerCase() === "notepad" &&
+          e.role === edit!.role,
+      );
+      expect(after?.value).toBe(text);
+    } finally {
+      notepad.kill();
+    }
+  }, 60_000);
+
   test("unknown refs and points off the screen are TARGET_NOT_FOUND", async () => {
     await snapshot();
     expect(

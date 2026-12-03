@@ -1088,6 +1088,13 @@ namespace VibeDeskWindows
                 {
                     return ((ValuePattern)pattern).Current.Value ?? "";
                 }
+                // Rich edit and document controls (Notepad's "Text Editor",
+                // WordPad, many editors) expose their text through the Text
+                // pattern only. Read just enough for the snapshot's value.
+                if (element.TryGetCurrentPattern(TextPattern.Pattern, out pattern))
+                {
+                    return ((TextPattern)pattern).DocumentRange.GetText(MaxValue + 1) ?? "";
+                }
             }
             catch (ElementNotAvailableException)
             {
