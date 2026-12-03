@@ -12,9 +12,9 @@
  *
  * Signing: this plugin hands a person's own machine to a Steward, so every
  * release is signed (BOFF-16561; spec §8 T7) and the agent loads it only
- * with a valid `vibe-plugin.sig.json`. It is published, but not offered:
- * it is in neither the agent's plugin catalog nor the desk meta's
- * `DESK_PROVIDERS` until it is enabled there (plan S-DESKCAT).
+ * with a valid `vibe-plugin.sig.json`. It is offered opt-in: the agent's
+ * plugin catalog pins it (untrusted, not a default) and the desk meta lists
+ * it in `DESK_PROVIDERS` without `defaultOn` (BOFF-16566).
  *
  * At start the plugin launches its helper (Windows PowerShell running
  * UI Automation). On another platform, or when the helper cannot start (no
