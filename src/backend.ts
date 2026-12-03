@@ -26,6 +26,15 @@
  * - Coordinates are physical pixels of the screenshot: (0, 0) is its top
  *   left corner, which is the virtual screen's, also with several monitors.
  *
+ * Own-machine safety hooks for the desk meta (BOFF-16567): `activeApp`
+ * names the app in front, so the meta can enforce the person's app allow
+ * list (without it the meta refuses every screen action on this desk), and
+ * `showIndicator` shows or hides the "Steward in control" indicator: an
+ * orange border around every screen, a label naming the Steward and a tray
+ * icon with "Stop Steward". The helper also holds the kill hotkey
+ * Ctrl+Alt+Shift+K; the hotkey and the tray menu arrive as helper events
+ * (`onEvent`), and the plugin presses the meta's kill switch.
+ *
  * There is one screen, so every desk id served by one backend shares it.
  */
 import type {
@@ -51,6 +60,7 @@ import {
 } from "./files.js";
 import {
   HelperError,
+  type HelperEvent,
   type HelperInfo,
   type HelperOptions,
   type HelperReply,
@@ -94,6 +104,23 @@ export interface WindowsDeskOptions {
   abortGraceMs?: number;
   /** Replaces cmd.exe for `shell`. Tests only. */
   shell?: ShellLauncher;
+  /** Kill hotkey, tray "Stop Steward" and notices from the helper. */
+  onEvent?: (event: HelperEvent) => void;
+}
+
+/** The app in front, as the desk meta's app allow list reads it. */
+export interface WindowsAppInfo {
+  /** Process name without `.exe`, e.g. "notepad" (what `focus_window` takes). */
+  name: string;
+  /** The executable's file name, e.g. "notepad.exe". */
+  bundleId?: string;
+}
+
+/** What the desk meta asks the indicator to show; null hides it. */
+export interface WindowsIndicatorState {
+  stewardId: string;
+  stewardName: string;
+  since: string;
 }
 
 const fail = (code: DeskErrorCode, message: string): DeskBackendResult => ({
@@ -126,6 +153,9 @@ export class WindowsDeskBackend implements DeskBackend {
   private starting: Promise<WindowsHelper> | null = null;
   private closed = false;
   private readonly env: Record<string, string>;
+  /** The indicator the meta last asked for; a restarted helper shows it again. */
+  private indicator: WindowsIndicatorState | null = null;
+  private helperStarts = 0;
 
   constructor(private readonly options: WindowsDeskOptions = {}) {
     this.env = deskEnv(options.env ?? process.env);
@@ -187,6 +217,52 @@ export class WindowsDeskBackend implements DeskBackend {
     }
   }
 
+  /**
+   * The app of the window in front, for the desk meta's app allow list.
+   * Null when no window is in front (the desktop, or a UAC prompt). Throws
+   * when the helper cannot tell; the meta then refuses the action.
+   */
+  async activeApp(signal: AbortSignal): Promise<WindowsAppInfo | null> {
+    const helper = await this.ensureHelper();
+    const reply = await helper.request("active_app", {}, signal);
+    const app = reply["app"];
+    if (typeof app !== "object" || app === null) return null;
+    const record = app as Record<string, unknown>;
+    const name = typeof record["name"] === "string" ? record["name"] : "";
+    if (!name) return null;
+    return {
+      name,
+      ...(typeof record["exe"] === "string" && record["exe"]
+        ? { bundleId: record["exe"] }
+        : {}),
+    };
+  }
+
+  /**
+   * Show the "Steward in control" indicator, or hide it with null. Does not
+   * wait for the helper, and starts it if it is not running, so the person
+   * sees who is in control before the first action.
+   */
+  showIndicator(state: WindowsIndicatorState | null): void {
+    this.indicator = state;
+    if (this.closed) return;
+    void this.sendIndicator().catch(() => {
+      /* the helper is down; a restarted one shows the indicator again */
+    });
+  }
+
+  private async sendIndicator(): Promise<void> {
+    const helper = await this.ensureHelper();
+    await helper.request("indicator", {
+      state: this.indicator
+        ? {
+            stewardName: this.indicator.stewardName,
+            since: this.indicator.since,
+          }
+        : null,
+    });
+  }
+
   /** Stop the helper. Safe to call twice; later actions are refused. */
   async close(): Promise<void> {
     this.closed = true;
@@ -224,6 +300,7 @@ export class WindowsDeskBackend implements DeskBackend {
         ...(this.options.abortGraceMs !== undefined
           ? { abortGraceMs: this.options.abortGraceMs }
           : {}),
+        ...(this.options.onEvent ? { onEvent: this.options.onEvent } : {}),
       })
         .then((helper) => {
           if (this.closed) {
@@ -231,6 +308,22 @@ export class WindowsDeskBackend implements DeskBackend {
             throw new WindowsUnavailableError("the Windows desk is stopped");
           }
           this.helper = helper;
+          this.helperStarts += 1;
+          // A helper that restarted (it died, or hung behind an application)
+          // shows the indicator again before any action, so the person never
+          // loses sight of who is in control.
+          if (this.helperStarts > 1 && this.indicator) {
+            void helper
+              .request("indicator", {
+                state: {
+                  stewardName: this.indicator.stewardName,
+                  since: this.indicator.since,
+                },
+              })
+              .catch(() => {
+                /* reported by the next action */
+              });
+          }
           return helper;
         })
         .finally(() => {
