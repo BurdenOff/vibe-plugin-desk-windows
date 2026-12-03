@@ -101,7 +101,7 @@ Both return `DESK_OFFLINE`; they are not silently ignored.
 
 ## Configuration
 
-Set with `vibe config set <key> <value>`:
+Set with `vibe config --set <key>=<value>`:
 
 | Key                       | Default                                                       | Meaning                                                         |
 | ------------------------- | ------------------------------------------------------------- | --------------------------------------------------------------- |
