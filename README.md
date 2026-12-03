@@ -21,7 +21,13 @@ vibe plugin install @vibecontrols/vibe-plugin-desk-windows
 
 Desk plugins are never trusted by default, so each install asks for confirmation (`--yes` confirms in a non-interactive run). The agent loads a desk plugin only when its `vibe-plugin.sig.json` verifies against a key in the agent's trust root; a changed or unsigned package is refused.
 
-**Turn remote control on.** It stays off after the install. The person at the PC turns it on with `vibe config --set desk.remote-control=on`, and can stop everything at any time with `vibe desk kill`.
+**Turn remote control on.** It stays off after the install. The person at the PC turns it on with `vibe config --set desk.remote-control=on`, and can stop everything at any time with `vibe desk kill`, the kill hotkey **Ctrl+Alt+Shift+K**, or **Stop Steward** in the tray icon's menu.
+
+## While a Steward is in control
+
+- **Indicator.** An orange border around every screen and a label at the top of the main screen, "Steward <name> is in control. Stop: Ctrl+Alt+Shift+K". Both let clicks through, never take the focus and never appear in a snapshot. A tray icon (a shield) carries the same text and a **Stop Steward** menu item. The indicator comes back by itself if the helper restarts.
+- **Kill hotkey.** Ctrl+Alt+Shift+K works for as long as the agent runs, also while an action is running, and presses the desk meta's kill switch (source `windows-hotkey`; `windows-tray` for the tray menu). Releasing the kill switch stays with the person, on the CLI. If another program already holds the hotkey, the agent log says so and the tray menu and `vibe desk kill` still work.
+- **App allow list.** The plugin tells the desk meta which app is in front (the process name, such as `notepad`, and the executable, `notepad.exe`), so the person's per-app allow list is enforced on every action.
 
 **Status.** The package is published and signed, but it is not offered yet: it is not in the agent's plugin catalog, and it is not in the desk meta's `DESK_PROVIDERS`, so neither the agent nor the meta installs it for anyone. Installed by hand as above, it registers as a desk provider and the meta routes actions to it like any other. Offering it is a separate change that:
 
@@ -92,10 +98,10 @@ Starting PowerShell costs one to three seconds, so it happens once. A helper tha
 
 **What Windows does not allow.**
 
-- Input to windows of programs running as administrator is blocked by Windows (UIPI).
-- Nothing can be driven while the screen is locked or a UAC prompt is showing.
+- Input to windows of programs running as administrator, or as another user, is blocked by Windows (UIPI). Windows drops such input without an error, so the helper compares the target's integrity level with its own first: a click, scroll or typing aimed at such a window, and keys or text while such a window is in front, are refused.
+- Nothing can be seen or driven while a UAC prompt or the lock screen (the secure desktop) is showing. The helper checks the input desktop before every screen action.
 
-Both return `DESK_OFFLINE`; they are not silently ignored.
+Both return `DESK_OFFLINE`; they are not silently ignored, and nothing is reported as done that did not happen. The agent never elevates: it runs as the signed-in person, so a UAC prompt is the person's to answer.
 
 **What the helper and commands inherit.** The helper and `shell` commands get a short allow-list of the agent's environment (`SystemRoot`, `PATH`, `TEMP`, `USERPROFILE`, ...), never the agent's own tokens.
 

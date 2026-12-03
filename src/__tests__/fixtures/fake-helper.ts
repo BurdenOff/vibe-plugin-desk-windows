@@ -15,6 +15,12 @@
  * answering, `split` sends its answer in two writes; every other op echoes
  * its request back. `screenshot` returns a PNG signature, unmasked in
  * no-uia mode, and an empty one when FAKE_EMPTY_PNG is set.
+ *
+ * `active_app` answers Notepad in front, nothing in front when
+ * FAKE_ACTIVE=none, an app without a name when FAKE_ACTIVE=nameless, and
+ * no exe when FAKE_ACTIVE=noexe. `indicator` records its state on stderr.
+ * `events` sends event lines (a kill from the hotkey and the tray, a notice,
+ * and lines that are not events) before answering.
  */
 const mode = process.env.FAKE_MODE ?? "ready";
 
@@ -120,6 +126,35 @@ process.stdin.on("data", (chunk: Buffer) => {
           },
           text: "OK",
         });
+        break;
+      case "active_app": {
+        const active = process.env.FAKE_ACTIVE;
+        write({
+          id: req.id,
+          ok: true,
+          app:
+            active === "none"
+              ? null
+              : active === "nameless"
+                ? { name: "", exe: "x.exe" }
+                : active === "noexe"
+                  ? { name: "notepad" }
+                  : { name: "notepad", exe: "notepad.exe", title: "Notes" },
+        });
+        break;
+      }
+      case "indicator":
+        process.stderr.write(`indicator ${JSON.stringify(req["state"])}\n`);
+        write({ id: req.id, ok: true });
+        break;
+      case "events":
+        write({ event: "kill", source: "hotkey" });
+        write({ event: "kill", source: "tray" });
+        write({ event: "kill", source: "elsewhere" });
+        write({ event: "notice", message: "the kill hotkey is taken" });
+        write({ event: "notice" });
+        write({ event: "unknown" });
+        write({ id: req.id, ok: true });
         break;
       case "focus_window":
         write({ id: req.id, ok: true, title: `${String(req["app"])} window` });
