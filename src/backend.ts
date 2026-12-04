@@ -36,15 +36,32 @@
  * (`onEvent`), and the plugin presses the meta's kill switch.
  *
  * There is one screen, so every desk id served by one backend shares it.
+ *
+ * Desk contract v3 (BOFF-18560): `capabilities()` reports the actions, the
+ * target kinds (`selector` with platform `uia`, and `text` read from UI
+ * Automation, besides ref, point and window) and the selector platform;
+ * `sessions()` reports the session the agent runs in; and the twelve v3
+ * actions (`find`, `get`, `invoke`, `set_value`, `toggle`, `select`,
+ * `expand`, `list_windows`, `open_app`, `close_app`, `window_state`,
+ * `highlight`) and `snapshot` options (`desk-tree-v1`) go to the helper. A v3
+ * request (see `isV3Request`) gets the v3 error codes and `error.detail`; a
+ * version 2 request gets exactly what it got before, so the Stewards desk
+ * traffic of today is unchanged whatever guard version the desk meta runs.
  */
-import type {
-  ConfinedPaths,
-  DeskAction,
-  DeskActionType,
-  DeskBackend,
-  DeskBackendResult,
-  DeskErrorCode,
-  DeskTarget,
+import {
+  type ConfinedPaths,
+  type DeskAction,
+  type DeskActionType,
+  type DeskBackend,
+  type DeskBackendResult,
+  type DeskErrorCode,
+  type DeskProviderCapabilities,
+  type DeskSelectorPlatform,
+  type DeskSession,
+  type DeskTarget,
+  type DeskTargetKind,
+  type DeskV3ActionType,
+  parseDeskAction,
 } from "@vibecontrols/plugin-sdk/desk";
 
 import {
@@ -69,8 +86,18 @@ import {
   WindowsUnavailableError,
 } from "./helper.js";
 import { checkTypedText, parseKeys, scrollNotches } from "./keys.js";
+import {
+  asGetValue,
+  asMatches,
+  asSession,
+  asTree,
+  asWindows,
+  isV3Request,
+  targetsOf,
+} from "./v3.js";
 
-export const WINDOWS_ACTIONS = [
+/** The version 2 actions this desk has always run. */
+export const WINDOWS_V2_ACTIONS = [
   "screenshot",
   "snapshot",
   "click",
@@ -82,6 +109,75 @@ export const WINDOWS_ACTIONS = [
   "read_file",
   "write_file",
 ] as const satisfies readonly DeskActionType[];
+
+/** The desk contract v3 actions (BOFF-18560), all of them. */
+export const WINDOWS_V3_ACTIONS = [
+  "find",
+  "get",
+  "invoke",
+  "set_value",
+  "toggle",
+  "select",
+  "expand",
+  "list_windows",
+  "open_app",
+  "close_app",
+  "window_state",
+  "highlight",
+] as const satisfies readonly DeskV3ActionType[];
+
+/** v3 actions that work without UI Automation (window messages only). */
+const NO_UIA_V3_ACTIONS = [
+  "list_windows",
+  "open_app",
+  "close_app",
+  "window_state",
+] as const satisfies readonly DeskV3ActionType[];
+
+export const WINDOWS_ACTIONS = [
+  ...WINDOWS_V2_ACTIONS,
+  ...WINDOWS_V3_ACTIONS,
+] as const satisfies readonly DeskActionType[];
+
+/** Target kinds: `text` is read from UI Automation (OCR is desk-vision's). */
+export const WINDOWS_TARGET_KINDS = [
+  "ref",
+  "point",
+  "window",
+  "selector",
+  "text",
+] as const satisfies readonly DeskTargetKind[];
+
+export const WINDOWS_SELECTOR_PLATFORMS = [
+  "uia",
+] as const satisfies readonly DeskSelectorPlatform[];
+
+/** How long `open_app` waits for the application's window. */
+export const OPEN_APP_WAIT_MS = 10_000;
+
+/**
+ * Pause between `open_app` window lookups. Each lookup is a short helper
+ * request, so other requests (the app allow list check, live view frames)
+ * are answered while an application is slow to show its window.
+ */
+export const OPEN_APP_POLL_MS = 250;
+
+/** Waits `ms`, or less when `signal` aborts. */
+function pause(ms: number, signal: AbortSignal): Promise<void> {
+  return new Promise((resolve) => {
+    if (signal.aborted) {
+      resolve();
+      return;
+    }
+    const done = () => {
+      clearTimeout(timer);
+      signal.removeEventListener("abort", done);
+      resolve();
+    };
+    const timer = setTimeout(done, ms);
+    signal.addEventListener("abort", done, { once: true });
+  });
+}
 
 /** Mirrors the limits in helper/DeskWindowsHelper.cs. */
 export const WINDOWS_LIMITS = {
@@ -106,6 +202,12 @@ export interface WindowsDeskOptions {
   shell?: ShellLauncher;
   /** Kill hotkey, tray "Stop Steward" and notices from the helper. */
   onEvent?: (event: HelperEvent) => void;
+  /**
+   * The machine's local `desk-windows.open-apps` list (lower case, no
+   * `.exe`). Non-empty: `open_app` opens only these apps, and only these
+   * take arguments.
+   */
+  openApps?: readonly string[];
 }
 
 /** The app in front, as the desk meta's app allow list reads it. */
@@ -123,11 +225,16 @@ export interface WindowsIndicatorState {
   since: string;
 }
 
-const fail = (code: DeskErrorCode, message: string): DeskBackendResult => ({
+const fail = (
+  code: DeskErrorCode,
+  message: string,
+  detail?: Record<string, unknown>,
+): DeskBackendResult => ({
   ok: false,
-  error: { code, message },
+  error: detail ? { code, message, detail } : { code, message },
 });
 
+/** The target as the helper reads it. v3 targets were checked by `parseDeskAction`. */
 function targetArg(target: DeskTarget): Record<string, unknown> {
   switch (target.by) {
     case "ref":
@@ -138,8 +245,36 @@ function targetArg(target: DeskTarget): Record<string, unknown> {
       return target.title === undefined
         ? { by: "window", app: target.app }
         : { by: "window", app: target.app, title: target.title };
+    default:
+      return { ...target };
   }
 }
+
+/** A refusal for a target this desk cannot resolve, before the helper is asked. */
+function unresolvable(target: DeskTarget): DeskBackendResult | null {
+  if (target.by === "image") {
+    return fail(
+      "UNSUPPORTED_ON_DESK",
+      "image targets need the desk-vision provider",
+    );
+  }
+  if (target.by === "text" && target.source === "ocr") {
+    return fail(
+      "UNSUPPORTED_ON_DESK",
+      "this Windows desk reads text from UI Automation only; OCR needs the desk-vision provider",
+    );
+  }
+  if (target.by === "selector" && target.platform !== "uia") {
+    return fail(
+      "UNSUPPORTED_ON_DESK",
+      `this Windows desk resolves only uia selectors, not ${target.platform}`,
+    );
+  }
+  return null;
+}
+
+/** The meta's refusal text for an app outside an allow list (vibe-plugin-desk `notOnAllowList`). */
+const notOnAllowList = (app: string) => `app '${app}' is not on the allow list`;
 
 /** The `screenshot` warning when secret fields could not be masked. */
 export const UNMASKED_WARNING =
@@ -156,6 +291,8 @@ export class WindowsDeskBackend implements DeskBackend {
   /** The indicator the meta last asked for; a restarted helper shows it again. */
   private indicator: WindowsIndicatorState | null = null;
   private helperStarts = 0;
+  /** Whether UI Automation loaded in the last helper; it does not change across restarts. */
+  private lastUia: boolean | null = null;
 
   constructor(private readonly options: WindowsDeskOptions = {}) {
     this.env = deskEnv(options.env ?? process.env);
@@ -182,11 +319,53 @@ export class WindowsDeskBackend implements DeskBackend {
     return helper.info;
   }
 
+  /**
+   * What this desk can do (contract section 6). Without UI Automation only
+   * point and window targets and the window-message actions are offered.
+   */
+  capabilities(): DeskProviderCapabilities {
+    // While the helper restarts, the last helper's answer still holds.
+    if (this.lastUia === false) {
+      return {
+        actions: [...WINDOWS_V2_ACTIONS, ...NO_UIA_V3_ACTIONS],
+        targetKinds: ["point", "window"],
+        selectorPlatforms: [],
+      };
+    }
+    return {
+      actions: [...WINDOWS_ACTIONS],
+      targetKinds: [...WINDOWS_TARGET_KINDS],
+      selectorPlatforms: [...WINDOWS_SELECTOR_PLATFORMS],
+    };
+  }
+
+  /**
+   * The session the agent runs in (contract section 9): console or Remote
+   * Desktop, whether it is connected and unlocked, its size and scale.
+   * Phase 2 runs one session per agent, so the list has one entry with
+   * sessionKey "default"; `busy` is the desk meta's to fill. Throws when the
+   * helper cannot start.
+   */
+  async sessions(signal?: AbortSignal): Promise<DeskSession[]> {
+    const helper = await this.ensureHelper();
+    const reply = await helper.request("sessions", {}, signal);
+    return [asSession(reply["session"])];
+  }
+
   async act(
     action: DeskAction,
     context: { deskId: string; signal: AbortSignal; paths: ConfinedPaths },
   ): Promise<DeskBackendResult> {
     if (this.closed) return fail("DESK_OFFLINE", "the Windows desk is stopped");
+    const v3 = isV3Request(action);
+    if (v3) {
+      // The desk meta checks requests on the wire; v3 shapes are checked
+      // again here with the SDK's parser, so the helper only sees valid ones.
+      const parsed = parseDeskAction(action);
+      if (!parsed.ok) {
+        return fail("UNSUPPORTED_ON_DESK", `invalid action: ${parsed.error}`);
+      }
+    }
     try {
       switch (action.type) {
         case "read_file":
@@ -203,10 +382,19 @@ export class WindowsDeskBackend implements DeskBackend {
             ...(this.options.shell ? { launcher: this.options.shell } : {}),
           });
         default:
-          return await this.screenAction(action, context.signal);
+          return v3
+            ? await this.v3Action(action, context.signal)
+            : await this.screenAction(action, context.signal);
       }
     } catch (err) {
-      if (err instanceof HelperError) return fail(err.code, err.message);
+      if (err instanceof HelperError) {
+        if (v3) return fail(err.code, err.message, err.detail);
+        // Version 2: exactly the two codes the helper has always answered.
+        return fail(
+          err.code === "TARGET_NOT_FOUND" ? "TARGET_NOT_FOUND" : "DESK_OFFLINE",
+          err.message,
+        );
+      }
       if (err instanceof WindowsUnavailableError) {
         return fail("DESK_OFFLINE", err.message);
       }
@@ -309,6 +497,7 @@ export class WindowsDeskBackend implements DeskBackend {
           }
           this.helper = helper;
           this.helperStarts += 1;
+          this.lastUia = helper.info.uia;
           // A helper that restarted (it died, or hung behind an application)
           // shows the indicator again before any action, so the person never
           // loses sight of who is in control.
@@ -331,6 +520,203 @@ export class WindowsDeskBackend implements DeskBackend {
         });
     }
     return this.starting;
+  }
+
+  /** A contract v3 request: every helper call carries `v3: true`. */
+  private async v3Action(
+    action: Exclude<DeskAction, { type: "read_file" | "write_file" | "shell" }>,
+    signal: AbortSignal,
+  ): Promise<DeskBackendResult> {
+    for (const target of targetsOf(action)) {
+      const refused = unresolvable(target);
+      if (refused) return refused;
+    }
+    // Only an app on the machine's own open-apps list takes arguments (the
+    // helper refuses them otherwise): an argument can make an application
+    // run another program or reach a remote share.
+    let listedApp = false;
+    if (action.type === "open_app" && this.options.openApps?.length) {
+      const name = action.app
+        .trim()
+        .toLowerCase()
+        .replace(/\.exe$/, "");
+      if (!this.options.openApps.includes(name)) {
+        return fail("LOCAL_CONSENT_OFF", notOnAllowList(action.app));
+      }
+      listedApp = true;
+    }
+    // Checked before the helper starts, so a bad request never waits for it.
+    const text = action.type === "type" ? checkTypedText(action.text) : null;
+
+    const helper = await this.ensureHelper();
+    const call = (
+      op: string,
+      args: Record<string, unknown> = {},
+    ): Promise<HelperReply> =>
+      helper.request(op, { ...args, v3: true }, signal);
+
+    switch (action.type) {
+      case "snapshot": {
+        // Only a snapshot with options is a v3 request (isV3Request).
+        const reply = await call("tree", {
+          ...(action.scope
+            ? {
+                scope:
+                  "target" in action.scope
+                    ? { target: targetArg(action.scope.target) }
+                    : { ...action.scope },
+              }
+            : {}),
+          ...(action.depth !== undefined ? { depth: action.depth } : {}),
+          ...(action.attributes ? { attributes: action.attributes } : {}),
+          ...(action.maxNodes !== undefined
+            ? { maxNodes: action.maxNodes }
+            : {}),
+        });
+        const tree = asTree(reply["snapshot"]);
+        if (!tree) return fail("DESK_OFFLINE", "the snapshot was malformed");
+        return { ok: true, snapshot: tree };
+      }
+
+      case "click":
+        await call("click", {
+          target: targetArg(action.target),
+          button: action.button ?? "left",
+          count: action.count ?? 1,
+        });
+        return { ok: true };
+
+      case "type":
+        await call("type", {
+          text,
+          ...(action.target ? { target: targetArg(action.target) } : {}),
+        });
+        return { ok: true };
+
+      case "scroll":
+        await call("scroll", {
+          notchesX: scrollNotches(action.dx),
+          notchesY: scrollNotches(action.dy),
+          ...(action.target ? { target: targetArg(action.target) } : {}),
+        });
+        return { ok: true };
+
+      case "find": {
+        const reply = await call("find", {
+          target: targetArg(action.target),
+          ...(action.max !== undefined ? { max: action.max } : {}),
+        });
+        return {
+          ok: true,
+          matches: asMatches(reply["matches"]),
+          truncated: reply["truncated"] === true,
+        };
+      }
+
+      case "get": {
+        const reply = await call("get", {
+          target: targetArg(action.target),
+          what: action.what,
+          ...(action.attributes ? { attributes: action.attributes } : {}),
+        });
+        return { ok: true, value: asGetValue(reply["value"]) };
+      }
+
+      case "invoke":
+      case "set_value":
+      case "select":
+      case "expand": {
+        const { type, target, ...rest } = action;
+        await call(type, { ...rest, target: targetArg(target) });
+        return { ok: true };
+      }
+
+      case "toggle": {
+        const reply = await call("toggle", {
+          target: targetArg(action.target),
+          ...(action.state ? { state: action.state } : {}),
+        });
+        return { ok: true, value: asGetValue(reply["value"]) };
+      }
+
+      case "highlight": {
+        const reply = await call("highlight", {
+          target: targetArg(action.target),
+          ...(action.durationMs !== undefined
+            ? { durationMs: action.durationMs }
+            : {}),
+        });
+        return { ok: true, matches: asMatches(reply["matches"]) };
+      }
+
+      case "list_windows": {
+        const reply = await call(
+          "list_windows",
+          action.app !== undefined ? { app: action.app } : {},
+        );
+        return { ok: true, windows: asWindows(reply["windows"]) };
+      }
+
+      case "open_app": {
+        const title =
+          action.waitForTitle !== undefined
+            ? { waitForTitle: action.waitForTitle }
+            : {};
+        const reply = await call("open_app", {
+          app: action.app,
+          ...(action.args ? { args: action.args } : {}),
+          ...title,
+          allowArgs: listedApp,
+        });
+        let windows = asWindows(reply["windows"]);
+        const launchId = reply["launchId"];
+        const deadline = Date.now() + OPEN_APP_WAIT_MS;
+        while (
+          windows.length === 0 &&
+          typeof launchId === "string" &&
+          Date.now() < deadline &&
+          !signal.aborted
+        ) {
+          await pause(OPEN_APP_POLL_MS, signal);
+          if (signal.aborted) break;
+          const again = await call("launch_windows", { launchId, ...title });
+          windows = asWindows(again["windows"]);
+        }
+        if (windows.length === 0 && action.waitForTitle !== undefined) {
+          return fail(
+            "TIMEOUT",
+            `${action.app} started, but no window titled ${action.waitForTitle} appeared`,
+          );
+        }
+        return { ok: true, windows };
+      }
+
+      case "window_state": {
+        const reply = await call("window_state", {
+          app: action.app,
+          state: action.state,
+          ...(action.title !== undefined ? { title: action.title } : {}),
+        });
+        return { ok: true, windows: asWindows(reply["windows"]) };
+      }
+
+      case "close_app": {
+        const reply = await call("close_app", {
+          app: action.app,
+          ...(action.title !== undefined ? { title: action.title } : {}),
+        });
+        return {
+          ok: true,
+          ...(typeof reply["text"] === "string" ? { text: reply["text"] } : {}),
+        };
+      }
+
+      default:
+        return fail(
+          "UNSUPPORTED_ON_DESK",
+          `a Windows desk cannot ${action.type}`,
+        );
+    }
   }
 
   private async screenAction(

@@ -209,6 +209,34 @@ describe("the desk-windows plugin", () => {
     await second.onServerStop?.();
   });
 
+  test("desk-windows.open-apps limits open_app to the listed apps (BOFF-18560)", async () => {
+    const { host, providers } = fakeHost({
+      [DESK_WINDOWS_CONFIG.openApps]: "Notepad.exe, calc",
+    });
+    const plugin = createDeskWindowsPlugin({
+      platform: "win32",
+      start: fakeStarter(),
+      env: { SystemRoot: "C:\\Windows" },
+    })(profile());
+    await plugin.onServerStart?.({}, host);
+    const desk = providers[0]!.provider as WindowsDeskBackend;
+    const context = {
+      deskId: "d",
+      signal: new AbortController().signal,
+      paths: {},
+    };
+    expect(
+      (await desk.act({ type: "open_app", app: "calc" }, context)).ok,
+    ).toBe(true);
+    expect(
+      (await desk.act({ type: "open_app", app: "mspaint" }, context)).error,
+    ).toEqual({
+      code: "LOCAL_CONSENT_OFF",
+      message: "app 'mspaint' is not on the allow list",
+    });
+    await plugin.onServerStop?.();
+  });
+
   test("refuses to start when the helper cannot start", async () => {
     const { host, providers } = fakeHost();
     const plugin = createDeskWindowsPlugin({

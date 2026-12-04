@@ -28,6 +28,14 @@
 //   indicator     state {stewardName, since} shows the "Steward in control"
 //                 indicator; state null hides it
 //
+// Desk contract v3 operations (BOFF-18560), sent with "v3": true so they get
+// the v3 error codes and an error "detail"; see the "Desk contract v3"
+// section below: find, get, invoke, set_value, toggle, select, expand,
+// list_windows, open_app (then launch_windows, which the backend polls for
+// the new window), close_app, window_state, highlight, tree (snapshot with
+// options, desk-tree-v1) and sessions. A version 2 request (no "v3")
+// gets exactly the codes it got before.
+//
 // Events the helper sends on its own, without an id (BOFF-16566):
 //
 //   {"event":"kill","source":"hotkey"|"tray"}  the person pressed the kill
@@ -77,10 +85,18 @@ namespace VibeDeskWindows
     public class OpException : Exception
     {
         public readonly string Code;
+        /// <summary>Contract v3 `error.detail`; sent only on v3 requests.</summary>
+        public readonly Dictionary<string, object> Detail;
 
         public OpException(string code, string message) : base(message)
         {
             Code = code;
+        }
+
+        public OpException(string code, string message, Dictionary<string, object> detail) : base(message)
+        {
+            Code = code;
+            Detail = detail;
         }
     }
 
@@ -288,6 +304,46 @@ namespace VibeDeskWindows
         [DllImport("dwmapi.dll")]
         public static extern int DwmGetWindowAttribute(IntPtr hWnd, int attribute, out int value, int size);
 
+        // Desk contract v3 (BOFF-18560).
+        public const uint WM_CLOSE = 0x0010;
+        public const int SW_MAXIMIZE = 3;
+        public const int SW_MINIMIZE = 6;
+        public const uint GW_ENABLEDPOPUP = 6;
+        public const int WTSConnectState = 8;
+        public const int WTSActive = 0;
+
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+        public static extern int GetClassNameW(IntPtr hWnd, StringBuilder name, int maxCount);
+
+        [DllImport("user32.dll")]
+        public static extern bool IsZoomed(IntPtr hWnd);
+
+        [DllImport("user32.dll")]
+        public static extern bool IsWindowEnabled(IntPtr hWnd);
+
+        [DllImport("user32.dll")]
+        public static extern IntPtr GetWindow(IntPtr hWnd, uint command);
+
+        [DllImport("user32.dll", SetLastError = true)]
+        public static extern bool PostMessageW(IntPtr hWnd, uint message, IntPtr wParam, IntPtr lParam);
+
+        [DllImport("wtsapi32.dll", SetLastError = true)]
+        public static extern bool WTSQuerySessionInformationW(IntPtr server, int sessionId, int infoClass, out IntPtr buffer, out int bytes);
+
+        [DllImport("wtsapi32.dll")]
+        public static extern void WTSFreeMemory(IntPtr memory);
+
+        public const int STD_INPUT_HANDLE = -10;
+        public const int STD_OUTPUT_HANDLE = -11;
+        public const int STD_ERROR_HANDLE = -12;
+        public const uint HANDLE_FLAG_INHERIT = 0x00000001;
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        public static extern IntPtr GetStdHandle(int which);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        public static extern bool SetHandleInformation(IntPtr handle, uint mask, uint flags);
+
         public static long ExStyle(IntPtr hWnd)
         {
             if (IntPtr.Size == 8)
@@ -307,6 +363,7 @@ namespace VibeDeskWindows
         public Rectangle Bounds;
         public bool Minimized;
         public bool Tool;
+        public uint Pid;
     }
 
     /// <summary>A ref from the last snapshot: the element and its top-level window.</summary>
@@ -370,6 +427,18 @@ namespace VibeDeskWindows
         public static int Run()
         {
             SetDpiAwareness();
+            // The protocol pipes stay with this process: an application that
+            // open_app starts must not inherit them (it could write into the
+            // reply stream, or keep the pipes open after the helper exits).
+            int[] standard = { Native.STD_INPUT_HANDLE, Native.STD_OUTPUT_HANDLE, Native.STD_ERROR_HANDLE };
+            foreach (int which in standard)
+            {
+                IntPtr handle = Native.GetStdHandle(which);
+                if (handle != IntPtr.Zero && handle != new IntPtr(-1))
+                {
+                    Native.SetHandleInformation(handle, Native.HANDLE_FLAG_INHERIT, 0);
+                }
+            }
             json = new JavaScriptSerializer();
             json.MaxJsonLength = int.MaxValue;
             json.RecursionLimit = 32;
@@ -469,10 +538,12 @@ namespace VibeDeskWindows
         private static Dictionary<string, object> Handle(Dictionary<string, object> request)
         {
             Dictionary<string, object> reply;
+            object v3Flag;
+            v3 = request.TryGetValue("v3", out v3Flag) && v3Flag is bool && (bool)v3Flag;
             try
             {
                 string op = GetString(request, "op");
-                if (op != "active_app" && op != "indicator")
+                if (op != "active_app" && op != "indicator" && op != "sessions")
                 {
                     RequireUserDesktop();
                 }
@@ -487,32 +558,65 @@ namespace VibeDeskWindows
                     case "key": reply = OpKey(request); break;
                     case "scroll": reply = OpScroll(request); break;
                     case "focus_window": reply = OpFocusWindow(request); break;
+                    // Desk contract v3 (BOFF-18560); the backend sends these with "v3": true.
+                    case "find": reply = OpFind(request); break;
+                    case "get": reply = OpGet(request); break;
+                    case "invoke": reply = OpInvoke(request); break;
+                    case "set_value": reply = OpSetValue(request); break;
+                    case "toggle": reply = OpToggle(request); break;
+                    case "select": reply = OpSelect(request); break;
+                    case "expand": reply = OpExpand(request); break;
+                    case "list_windows": reply = OpListWindows(request); break;
+                    case "open_app": reply = OpOpenApp(request); break;
+                    case "launch_windows": reply = OpLaunchWindows(request); break;
+                    case "close_app": reply = OpCloseApp(request); break;
+                    case "window_state": reply = OpWindowState(request); break;
+                    case "highlight": reply = OpHighlight(request); break;
+                    case "tree": reply = OpTree(request); break;
+                    case "sessions": reply = OpSessions(); break;
                     default: throw new OpException("DESK_OFFLINE", "unknown operation " + Clip(op, 40));
                 }
                 reply["ok"] = true;
             }
             catch (OpException ex)
             {
-                reply = Failure(ex.Code, ex.Message);
+                reply = Failure(ex.Code, ex.Message, ex.Detail);
             }
             catch (ElementNotAvailableException)
             {
-                reply = Failure("TARGET_NOT_FOUND", "the element is gone; take a new snapshot");
+                reply = Failure("TARGET_NOT_FOUND", "the element is gone; take a new snapshot", null);
             }
             catch (Exception ex)
             {
-                reply = Failure("DESK_OFFLINE", Clip(ex.GetType().Name + ": " + ex.Message, 300));
+                reply = Failure("DESK_OFFLINE", Clip(ex.GetType().Name + ": " + ex.Message, 300), null);
             }
             reply["id"] = request["id"];
             return reply;
         }
 
-        private static Dictionary<string, object> Failure(string code, string message)
+        /// <summary>
+        /// A refusal. A version 2 request gets only `code` and `message`, as
+        /// before contract v3; a v3 request also gets `detail`, and every
+        /// TARGET_NOT_FOUND carries at least `matches`.
+        /// </summary>
+        private static Dictionary<string, object> Failure(string code, string message, Dictionary<string, object> detail)
         {
             Dictionary<string, object> reply = new Dictionary<string, object>();
             reply["ok"] = false;
             reply["code"] = code;
             reply["message"] = message;
+            if (v3)
+            {
+                if (detail == null && code == "TARGET_NOT_FOUND")
+                {
+                    detail = new Dictionary<string, object>();
+                    detail["matches"] = 0;
+                }
+                if (detail != null)
+                {
+                    reply["detail"] = detail;
+                }
+            }
             return reply;
         }
 
@@ -669,6 +773,7 @@ namespace VibeDeskWindows
                 info.Bounds = Rectangle.FromLTRB(rect.Left, rect.Top, rect.Right, rect.Bottom);
                 info.Minimized = minimized;
                 info.Tool = (Native.ExStyle(hWnd) & Native.WS_EX_TOOLWINDOW) != 0;
+                info.Pid = pid;
                 windows.Add(info);
                 return true;
             }, IntPtr.Zero);
@@ -1174,39 +1279,53 @@ namespace VibeDeskWindows
                 {
                     throw new OpException("TARGET_NOT_FOUND", "ref " + Clip(reference, 20) + " is unknown; take a new snapshot");
                 }
-                if (!Native.IsWindow(entry.Window))
-                {
-                    throw new OpException("TARGET_NOT_FOUND", "the window of ref " + reference + " closed; take a new snapshot");
-                }
-                if (Native.IsIconic(entry.Window) || Native.GetForegroundWindow() != entry.Window)
-                {
-                    BringToFront(entry.Window);
-                }
-                Rectangle box = ToRectangle(entry.Element.Current.BoundingRectangle);
-                if (box.Width <= 0 || box.Height <= 0 || entry.Element.Current.IsOffscreen)
-                {
-                    throw new OpException("TARGET_NOT_FOUND", "ref " + reference + " is no longer on screen; take a new snapshot");
-                }
-                System.Windows.Point clickable;
-                if (entry.Element.TryGetClickablePoint(out clickable) && box.Contains((int)clickable.X, (int)clickable.Y))
-                {
-                    point.X = (int)Math.Round(clickable.X);
-                    point.Y = (int)Math.Round(clickable.Y);
-                }
-                else
-                {
-                    point.X = box.X + box.Width / 2;
-                    point.Y = box.Y + box.Height / 2;
-                }
-                if (!screen.Contains(point.X, point.Y))
-                {
-                    throw new OpException("TARGET_NOT_FOUND", "ref " + reference + " is outside the screen");
-                }
-                point.Window = entry.Window;
-                point.Element = entry.Element;
-                return point;
+                return PointOf(entry, "ref " + reference);
+            }
+            if (by == "selector" || by == "text")
+            {
+                RefEntry entry = ResolveOne(target);
+                RequireNotBlocked(entry.Window);
+                return PointOf(entry, "the target");
             }
             throw new OpException("TARGET_NOT_FOUND", "unknown target kind");
+        }
+
+        /// <summary>The point to act on for an element, after bringing its window to the front.</summary>
+        private static TargetPoint PointOf(RefEntry entry, string what)
+        {
+            Rectangle screen = SystemInformation.VirtualScreen;
+            TargetPoint point = new TargetPoint();
+            if (!Native.IsWindow(entry.Window))
+            {
+                throw new OpException("TARGET_NOT_FOUND", "the window of " + what + " closed; take a new snapshot");
+            }
+            if (Native.IsIconic(entry.Window) || Native.GetForegroundWindow() != entry.Window)
+            {
+                BringToFront(entry.Window);
+            }
+            Rectangle box = ToRectangle(entry.Element.Current.BoundingRectangle);
+            if (box.Width <= 0 || box.Height <= 0 || entry.Element.Current.IsOffscreen)
+            {
+                throw new OpException("TARGET_NOT_FOUND", what + " is no longer on screen; take a new snapshot");
+            }
+            System.Windows.Point clickable;
+            if (entry.Element.TryGetClickablePoint(out clickable) && box.Contains((int)clickable.X, (int)clickable.Y))
+            {
+                point.X = (int)Math.Round(clickable.X);
+                point.Y = (int)Math.Round(clickable.Y);
+            }
+            else
+            {
+                point.X = box.X + box.Width / 2;
+                point.Y = box.Y + box.Height / 2;
+            }
+            if (!screen.Contains(point.X, point.Y))
+            {
+                throw new OpException("TARGET_NOT_FOUND", what + " is outside the screen");
+            }
+            point.Window = entry.Window;
+            point.Element = entry.Element;
+            return point;
         }
 
         // ------------------------------------------------------------------
@@ -1317,27 +1436,103 @@ namespace VibeDeskWindows
         /// </summary>
         private static void RequireUserDesktop()
         {
+            if (!OnUserDesktop())
+            {
+                if (!v3)
+                {
+                    throw new OpException("DESK_OFFLINE",
+                        "a UAC prompt or the lock screen is showing; the person must deal with it before the desk can continue");
+                }
+                // Contract v3 tells the two apart (DR14): an elevation prompt
+                // on the secure desktop is UNEXPECTED_WINDOW, a locked screen
+                // is DESK_UNAVAILABLE. Neither is ever acted on.
+                if (ConsentRunning())
+                {
+                    throw new OpException("UNEXPECTED_WINDOW",
+                        "a UAC prompt is showing on the secure desktop; the desk never acts on it",
+                        Detail("reason", "secure_desktop"));
+                }
+                throw new OpException("DESK_UNAVAILABLE",
+                    "the screen is locked; the person must unlock it before the desk can continue",
+                    Detail("reason", "locked"));
+            }
+            if (v3 && ConsentWindowShown())
+            {
+                // UAC set not to dim the screen shows its prompt on the user's desktop.
+                throw new OpException("UNEXPECTED_WINDOW",
+                    "a UAC prompt is showing; the desk never acts on it",
+                    Detail("reason", "uac_prompt"));
+            }
+        }
+
+        /// <summary>False while the input desktop is not the user's desktop (the secure desktop: UAC or the lock screen).</summary>
+        private static bool OnUserDesktop()
+        {
             IntPtr desktop = Native.OpenInputDesktop(0, false, Native.DESKTOP_READOBJECTS);
             if (desktop == IntPtr.Zero)
             {
-                throw new OpException("DESK_OFFLINE",
-                    "a UAC prompt or the lock screen is showing; the person must deal with it before the desk can continue");
+                return false;
             }
             try
             {
                 StringBuilder name = new StringBuilder(64);
                 int needed;
-                if (Native.GetUserObjectInformationW(desktop, Native.UOI_NAME, name, name.Capacity * 2, out needed)
-                    && !string.Equals(name.ToString(), "Default", StringComparison.OrdinalIgnoreCase))
-                {
-                    throw new OpException("DESK_OFFLINE",
-                        "a UAC prompt or the lock screen is showing; the person must deal with it before the desk can continue");
-                }
+                return !(Native.GetUserObjectInformationW(desktop, Native.UOI_NAME, name, name.Capacity * 2, out needed)
+                    && !string.Equals(name.ToString(), "Default", StringComparison.OrdinalIgnoreCase));
             }
             finally
             {
                 Native.CloseDesktop(desktop);
             }
+        }
+
+        /// <summary>True when the UAC prompt (consent.exe) runs in this session.</summary>
+        private static bool ConsentRunning()
+        {
+            int session = Process.GetCurrentProcess().SessionId;
+            Process[] found;
+            try
+            {
+                found = Process.GetProcessesByName("consent");
+            }
+            catch (Exception)
+            {
+                return false;
+            }
+            bool running = false;
+            foreach (Process process in found)
+            {
+                try
+                {
+                    running = running || process.SessionId == session;
+                }
+                catch (Exception)
+                {
+                    // gone meanwhile
+                }
+                process.Dispose();
+            }
+            return running;
+        }
+
+        /// <summary>True when a UAC prompt window is on the user's desktop.</summary>
+        private static bool ConsentWindowShown()
+        {
+            foreach (WindowInfo window in TopLevelWindows())
+            {
+                if (string.Equals(window.App, "consent", StringComparison.OrdinalIgnoreCase) && !window.Minimized)
+                {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        private static Dictionary<string, object> Detail(string key, object value)
+        {
+            Dictionary<string, object> detail = new Dictionary<string, object>();
+            detail[key] = value;
+            return detail;
         }
 
         // ------------------------------------------------------------------
@@ -1427,7 +1622,10 @@ namespace VibeDeskWindows
             IntPtr top = hit == IntPtr.Zero ? IntPtr.Zero : Native.GetAncestor(hit, Native.GA_ROOT);
             if (top != point.Window)
             {
-                throw new OpException("TARGET_NOT_FOUND", "another window covers the target; take a new snapshot");
+                // v3: a window in the way is an unexpected window, not a missing element.
+                throw new OpException(Code("UNEXPECTED_WINDOW", "TARGET_NOT_FOUND"),
+                    "another window covers the target; take a new snapshot",
+                    Detail("window", Clip(WindowTitle(top), MaxName)));
             }
         }
 
@@ -1912,6 +2110,2020 @@ namespace VibeDeskWindows
             reply["title"] = Clip(WindowTitle(window.Handle), MaxName);
             return reply;
         }
+
+        // ------------------------------------------------------------------
+        // Desk contract v3 (BOFF-18560; fluidgrids-specs
+        // product/specs/rpa/contracts/desk-contract-v3.md)
+        //
+        // Every operation below is sent with "v3": true. Targets add
+        // `selector` (platform "uia") and `text` (source "accessibility") to
+        // ref, point and window. A target resolves to exactly one element or
+        // the request is refused TARGET_NOT_FOUND with detail.matches (and up
+        // to five candidates); nothing is acted on. Bounds are pixels of the
+        // screenshot, like every other coordinate on this desk.
+        //
+        // Selector semantics: `app` and `window` pick top-level windows; each
+        // path node is a direct child, in the UI Automation control view, of
+        // the element the previous node matched (the first node: of the
+        // window), with exact matching on role (the ControlType name, such as
+        // "Button"; spaces and case in the role are ignored), name,
+        // automationId and className. `index` picks one of the siblings that
+        // match the node's other conditions, in tree order.
+
+        private const int MaxMatches = 50;
+        private const int MaxCandidates = 5;
+        private const int MaxSelectorPath = 32;
+        private const int MaxSelectorString = 256;
+        private const int MaxMatchName = 1024;
+        private const int MaxMatchValue = 1000;
+        private const int MaxChildren = 2000;
+        /// <summary>Elements kept between path nodes while a selector resolves.</summary>
+        private const int MaxFrontier = 1000;
+        private const int MaxListWindows = 200;
+        private const int MaxTreeNodes = 5000;
+        private const int DefaultTreeNodes = 2000;
+        private const int MaxTreeDepth = 64;
+        /// <summary>
+        /// Longest a tree snapshot walks before it answers `truncated`. Kept
+        /// short: requests queue behind it, and the backend gives up on a
+        /// helper that stops answering for a few seconds.
+        /// </summary>
+        private const int TreeBudgetMs = 3000;
+        private const int MaxHighlightMs = 3000;
+        private const int DefaultHighlightMs = 1000;
+        private const int MaxArgs = 16;
+        private const int MaxArgChars = 1024;
+        private const int MaxSetValue = 10000;
+        private const int CloseWaitMs = 1000;
+        /// <summary>How long one open_app or launch_windows request looks for the new window.</summary>
+        private const int LaunchLookMs = 750;
+        private const int MaxLaunches = 8;
+
+        /// <summary>True while a contract v3 request is handled: v3 codes and error.detail.</summary>
+        private static bool v3;
+
+        private static string Code(string v3Code, string v2Code)
+        {
+            return v3 ? v3Code : v2Code;
+        }
+
+        /// <summary>
+        /// Programs that run commands or other programs from their arguments.
+        /// `open_app` refuses them, so it can never stand in for the `shell`
+        /// action, which needs allowShell (document 26 DR5b).
+        /// </summary>
+        private static readonly HashSet<string> CommandRunners = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+        {
+            "cmd", "powershell", "powershell_ise", "pwsh", "wt", "windowsterminal", "conhost", "openconsole",
+            "bash", "sh", "wsl", "wslhost", "wscript", "cscript", "mshta", "rundll32", "regsvr32", "msiexec",
+            "wmic", "certutil", "bitsadmin", "schtasks", "at", "reg", "regedit", "regedt32", "explorer",
+            "control", "mmc", "msbuild", "installutil", "regasm", "regsvcs", "forfiles", "pcalua", "hh",
+            "cmstp", "odbcconf", "msdt", "python", "pythonw", "py", "pyw", "node", "bun", "deno", "perl",
+            "ruby", "java", "javaw", "runas", "sc", "net", "net1", "netsh", "taskkill", "curl", "ftp",
+            "ssh", "scp", "sftp", "tar", "expand", "extrac32", "makecab", "winrm", "winrs", "psexec",
+            "vibe", "vibecontrols", "presentationhost", "infdefaultinstall", "scriptrunner",
+            "syncappvpublishingserver", "appvlp", "pcwrun", "mavinject", "dfsvc", "ieexec", "msxsl",
+            "wsreset", "launch-vsdevshell", "devenv", "code", "cursor"
+        };
+
+        /// <summary>The desktop and taskbar windows of the shell: never closed or resized.</summary>
+        private static readonly HashSet<string> ShellClasses = new HashSet<string>(StringComparer.Ordinal)
+        {
+            "Progman", "WorkerW", "Shell_TrayWnd", "Shell_SecondaryTrayWnd"
+        };
+
+        /// <summary>Properties `get` with what "attributes" (and snapshot `attributes`) may read.</summary>
+        private static readonly Dictionary<string, AutomationProperty> AttributeProperties = new Dictionary<string, AutomationProperty>
+        {
+            { "name", AutomationElement.NameProperty },
+            { "automationId", AutomationElement.AutomationIdProperty },
+            { "className", AutomationElement.ClassNameProperty },
+            { "frameworkId", AutomationElement.FrameworkIdProperty },
+            { "helpText", AutomationElement.HelpTextProperty },
+            { "localizedControlType", AutomationElement.LocalizedControlTypeProperty },
+            { "itemStatus", AutomationElement.ItemStatusProperty },
+            { "itemType", AutomationElement.ItemTypeProperty },
+            { "acceleratorKey", AutomationElement.AcceleratorKeyProperty },
+            { "accessKey", AutomationElement.AccessKeyProperty }
+        };
+
+        private static Dictionary<string, ControlType> controlTypes;
+
+        /// <summary>"Button" for ControlType.Button.</summary>
+        private static string ControlTypeName(ControlType type)
+        {
+            if (type == null)
+            {
+                return "";
+            }
+            string name = type.ProgrammaticName ?? "";
+            int dot = name.LastIndexOf('.');
+            return dot >= 0 ? name.Substring(dot + 1) : name;
+        }
+
+        private static string RoleKey(string role)
+        {
+            return Regex.Replace(role ?? "", @"[\s_-]", "").ToLowerInvariant();
+        }
+
+        /// <summary>The ControlType a selector role names, or null.</summary>
+        private static ControlType ControlTypeFor(string role)
+        {
+            if (controlTypes == null)
+            {
+                Dictionary<string, ControlType> map = new Dictionary<string, ControlType>();
+                foreach (System.Reflection.FieldInfo field in typeof(ControlType).GetFields(
+                    System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.Static))
+                {
+                    ControlType type = field.GetValue(null) as ControlType;
+                    if (type != null)
+                    {
+                        map[RoleKey(ControlTypeName(type))] = type;
+                    }
+                }
+                controlTypes = map;
+            }
+            ControlType found;
+            return controlTypes.TryGetValue(RoleKey(role), out found) ? found : null;
+        }
+
+        private static string Cut(string value, int limit)
+        {
+            if (value == null)
+            {
+                return "";
+            }
+            return value.Length <= limit ? value : value.Substring(0, limit);
+        }
+
+        private static bool WildcardMatch(string pattern, string value)
+        {
+            string regex = "^" + Regex.Escape(pattern).Replace("\\*", ".*").Replace("\\?", ".") + "$";
+            try
+            {
+                return Regex.IsMatch(value ?? "", regex, RegexOptions.Singleline | RegexOptions.CultureInvariant,
+                    TimeSpan.FromMilliseconds(200));
+            }
+            catch (RegexMatchTimeoutException)
+            {
+                return false;
+            }
+        }
+
+        private static string WindowClass(IntPtr hWnd)
+        {
+            StringBuilder name = new StringBuilder(257);
+            int length = Native.GetClassNameW(hWnd, name, name.Capacity);
+            return length > 0 ? name.ToString() : "";
+        }
+
+        /// <summary>The executable's file name ("notepad.exe"), or the process name with ".exe".</summary>
+        private static string ExeName(uint pid, string processName)
+        {
+            IntPtr process = Native.OpenProcess(Native.PROCESS_QUERY_LIMITED_INFORMATION, false, pid);
+            if (process != IntPtr.Zero)
+            {
+                try
+                {
+                    StringBuilder path = new StringBuilder(1024);
+                    int size = path.Capacity;
+                    if (Native.QueryFullProcessImageNameW(process, 0, path, ref size))
+                    {
+                        return Path.GetFileName(path.ToString());
+                    }
+                }
+                finally
+                {
+                    Native.CloseHandle(process);
+                }
+            }
+            return (processName ?? "") + ".exe";
+        }
+
+        private static bool AppMatches(string wanted, WindowInfo window)
+        {
+            string name = AppName(wanted);
+            return name.Length > 0 && string.Equals(window.App, name, StringComparison.OrdinalIgnoreCase);
+        }
+
+        private static Dictionary<string, object> BoundsOf(Rectangle box)
+        {
+            Rectangle screen = SystemInformation.VirtualScreen;
+            Dictionary<string, object> bounds = new Dictionary<string, object>();
+            if (box.Width <= 0 || box.Height <= 0)
+            {
+                bounds["x"] = 0;
+                bounds["y"] = 0;
+                bounds["w"] = 0;
+                bounds["h"] = 0;
+                return bounds;
+            }
+            bounds["x"] = box.X - screen.Left;
+            bounds["y"] = box.Y - screen.Top;
+            bounds["w"] = box.Width;
+            bounds["h"] = box.Height;
+            return bounds;
+        }
+
+        /// <summary>A region in screenshot pixels as screen coordinates, or Rectangle.Empty.</summary>
+        private static Rectangle RegionOf(Dictionary<string, object> region)
+        {
+            if (region == null)
+            {
+                return Rectangle.Empty;
+            }
+            Rectangle screen = SystemInformation.VirtualScreen;
+            return new Rectangle(GetInt(region, "x", 0) + screen.Left, GetInt(region, "y", 0) + screen.Top,
+                Math.Max(0, GetInt(region, "w", 0)), Math.Max(0, GetInt(region, "h", 0)));
+        }
+
+        private static Dictionary<string, object> WindowOf(WindowInfo window, IntPtr foreground)
+        {
+            Dictionary<string, object> entry = new Dictionary<string, object>();
+            entry["app"] = Cut(ExeName(window.Pid, window.App), MaxMatchName);
+            entry["title"] = Cut(window.Title, MaxMatchName);
+            entry["processName"] = Cut(window.App, MaxMatchName);
+            entry["pid"] = (long)window.Pid;
+            Native.RECT rect;
+            Rectangle box = Native.GetWindowRect(window.Handle, out rect)
+                ? Rectangle.FromLTRB(rect.Left, rect.Top, rect.Right, rect.Bottom)
+                : window.Bounds;
+            entry["bounds"] = BoundsOf(box);
+            entry["state"] = Native.IsIconic(window.Handle) ? "minimized"
+                : Native.IsZoomed(window.Handle) ? "maximized" : "normal";
+            entry["focused"] = window.Handle == foreground;
+            return entry;
+        }
+
+        private static IntPtr ForegroundRoot()
+        {
+            IntPtr front = Native.GetForegroundWindow();
+            if (front == IntPtr.Zero)
+            {
+                return IntPtr.Zero;
+            }
+            IntPtr root = Native.GetAncestor(front, Native.GA_ROOT);
+            return root == IntPtr.Zero ? front : root;
+        }
+
+        /// <summary>Titled, non-tool windows of an app (title: case-insensitive substring), front to back.</summary>
+        private static List<WindowInfo> AppWindows(string app, string title, bool skipShell)
+        {
+            List<WindowInfo> found = new List<WindowInfo>();
+            foreach (WindowInfo window in TopLevelWindows())
+            {
+                if (window.Title.Length == 0 || window.Tool || !AppMatches(app, window))
+                {
+                    continue;
+                }
+                if (title != null && window.Title.IndexOf(title, StringComparison.OrdinalIgnoreCase) < 0)
+                {
+                    continue;
+                }
+                if (skipShell && ShellClasses.Contains(WindowClass(window.Handle)))
+                {
+                    continue;
+                }
+                found.Add(window);
+            }
+            return found;
+        }
+
+        // ------------------------------------------------------------------
+        // v3 targets
+
+        private static CacheRequest MatchCache()
+        {
+            CacheRequest cache = new CacheRequest();
+            cache.Add(AutomationElement.NameProperty);
+            cache.Add(AutomationElement.ControlTypeProperty);
+            cache.Add(AutomationElement.AutomationIdProperty);
+            cache.Add(AutomationElement.ClassNameProperty);
+            cache.Add(AutomationElement.BoundingRectangleProperty);
+            cache.Add(AutomationElement.IsEnabledProperty);
+            cache.Add(AutomationElement.IsOffscreenProperty);
+            cache.Add(AutomationElement.IsPasswordProperty);
+            cache.Add(AutomationElement.HasKeyboardFocusProperty);
+            return cache;
+        }
+
+        /// <summary>The element with the match properties cached.</summary>
+        private static AutomationElement Cached(AutomationElement element)
+        {
+            return element.GetUpdatedCache(MatchCache());
+        }
+
+        private static ControlType CachedControlType(AutomationElement element)
+        {
+            return element.GetCachedPropertyValue(AutomationElement.ControlTypeProperty, true) as ControlType;
+        }
+
+        /// <summary>The control-view children of an element, with the match properties cached.</summary>
+        private static List<AutomationElement> ControlChildren(AutomationElement parent, CacheRequest cache)
+        {
+            List<AutomationElement> children = new List<AutomationElement>();
+            TreeWalker walker = TreeWalker.ControlViewWalker;
+            AutomationElement child = walker.GetFirstChild(parent, cache);
+            while (child != null && children.Count < MaxChildren)
+            {
+                children.Add(child);
+                child = walker.GetNextSibling(child, cache);
+            }
+            return children;
+        }
+
+        private static bool NodeMatches(AutomationElement element, Dictionary<string, object> node)
+        {
+            string role = GetString(node, "role");
+            if (role == null || RoleKey(ControlTypeName(CachedControlType(element))) != RoleKey(role))
+            {
+                return false;
+            }
+            string name = GetString(node, "name");
+            if (name != null && !string.Equals(CachedString(element, AutomationElement.NameProperty), name, StringComparison.Ordinal))
+            {
+                return false;
+            }
+            string id = GetString(node, "automationId");
+            if (id != null && !string.Equals(CachedString(element, AutomationElement.AutomationIdProperty), id, StringComparison.Ordinal))
+            {
+                return false;
+            }
+            string className = GetString(node, "className");
+            return className == null
+                || string.Equals(CachedString(element, AutomationElement.ClassNameProperty), className, StringComparison.Ordinal);
+        }
+
+        private static RefEntry Entry(AutomationElement element, IntPtr window)
+        {
+            RefEntry entry = new RefEntry();
+            entry.Element = element;
+            entry.Window = window;
+            return entry;
+        }
+
+        private static OpException MalformedTarget(string why)
+        {
+            return new OpException("UNSUPPORTED_ON_DESK", "malformed target: " + why);
+        }
+
+        /// <summary>The windows a selector's `app` and `window` pick, front to back.</summary>
+        private static List<WindowInfo> SelectorWindows(Dictionary<string, object> selector)
+        {
+            string app = GetString(selector, "app");
+            Dictionary<string, object> scope = GetMap(selector, "window");
+            string title = scope == null ? null : GetString(scope, "title");
+            bool wildcard = scope != null && GetString(scope, "titleMatch") == "wildcard";
+            string windowClass = scope == null ? null : GetString(scope, "class");
+            string processName = scope == null ? null : GetString(scope, "processName");
+            List<WindowInfo> found = new List<WindowInfo>();
+            foreach (WindowInfo window in TopLevelWindows())
+            {
+                if (app != null && !AppMatches(app, window))
+                {
+                    continue;
+                }
+                if (processName != null && !AppMatches(processName, window))
+                {
+                    continue;
+                }
+                if (title != null && !(wildcard ? WildcardMatch(title, window.Title)
+                    : string.Equals(window.Title, title, StringComparison.Ordinal)))
+                {
+                    continue;
+                }
+                if (windowClass != null && !string.Equals(WindowClass(window.Handle), windowClass, StringComparison.Ordinal))
+                {
+                    continue;
+                }
+                found.Add(window);
+            }
+            return found;
+        }
+
+        private static List<RefEntry> ResolveSelector(Dictionary<string, object> selector, int limit)
+        {
+            string platform = GetString(selector, "platform");
+            if (platform != "uia")
+            {
+                throw new OpException("UNSUPPORTED_ON_DESK",
+                    "this Windows desk resolves only uia selectors, not " + Clip(platform ?? "none", 20));
+            }
+            RequireUia("a selector target");
+            IList path = GetList(selector, "path");
+            if (path == null || path.Count == 0 || path.Count > MaxSelectorPath)
+            {
+                throw MalformedTarget("a selector path has 1 to " + MaxSelectorPath + " nodes");
+            }
+            CacheRequest cache = MatchCache();
+            List<RefEntry> current = new List<RefEntry>();
+            foreach (WindowInfo window in SelectorWindows(selector))
+            {
+                try
+                {
+                    current.Add(Entry(AutomationElement.FromHandle(window.Handle), window.Handle));
+                }
+                catch (ElementNotAvailableException)
+                {
+                    // the window closed meanwhile
+                }
+            }
+            foreach (object nodeValue in path)
+            {
+                Dictionary<string, object> node = nodeValue as Dictionary<string, object>;
+                if (node == null)
+                {
+                    throw MalformedTarget("a selector node is not an object");
+                }
+                int index = GetInt(node, "index", -1);
+                List<RefEntry> next = new List<RefEntry>();
+                foreach (RefEntry parent in current)
+                {
+                    List<AutomationElement> matching = new List<AutomationElement>();
+                    try
+                    {
+                        foreach (AutomationElement child in ControlChildren(parent.Element, cache))
+                        {
+                            if (NodeMatches(child, node))
+                            {
+                                matching.Add(child);
+                            }
+                        }
+                    }
+                    catch (ElementNotAvailableException)
+                    {
+                        continue;
+                    }
+                    if (index >= 0)
+                    {
+                        if (index < matching.Count)
+                        {
+                            next.Add(Entry(matching[index], parent.Window));
+                        }
+                    }
+                    else
+                    {
+                        foreach (AutomationElement element in matching)
+                        {
+                            next.Add(Entry(element, parent.Window));
+                        }
+                    }
+                    if (next.Count >= MaxFrontier)
+                    {
+                        break;
+                    }
+                }
+                current = next;
+                if (current.Count == 0)
+                {
+                    break;
+                }
+            }
+            return current.Count <= limit ? current : current.GetRange(0, limit);
+        }
+
+        /// <summary>Elements whose name is the text: in the window in front, or in every window inside `region`.</summary>
+        private static List<RefEntry> ResolveText(Dictionary<string, object> target, int limit)
+        {
+            if (GetString(target, "source") == "ocr")
+            {
+                throw new OpException("UNSUPPORTED_ON_DESK",
+                    "this Windows desk reads text from UI Automation only; OCR needs the desk-vision provider");
+            }
+            RequireUia("a text target");
+            string text = GetString(target, "text") ?? "";
+            if (text.Length == 0)
+            {
+                throw MalformedTarget("a text target needs text");
+            }
+            bool contains = GetString(target, "match") == "contains";
+            int occurrence = GetInt(target, "occurrence", -1);
+            Rectangle region = RegionOf(GetMap(target, "region"));
+            List<IntPtr> windows = new List<IntPtr>();
+            if (region.IsEmpty)
+            {
+                IntPtr front = ForegroundRoot();
+                uint pid;
+                Native.GetWindowThreadProcessId(front, out pid);
+                if (front != IntPtr.Zero && pid != ownPid)
+                {
+                    windows.Add(front);
+                }
+            }
+            else
+            {
+                foreach (WindowInfo window in TopLevelWindows())
+                {
+                    if (!window.Minimized && window.Bounds.IntersectsWith(region))
+                    {
+                        windows.Add(window.Handle);
+                    }
+                }
+            }
+            CacheRequest cache = MatchCache();
+            List<Condition> parts = new List<Condition>();
+            parts.Add(Automation.ControlViewCondition);
+            parts.Add(new PropertyCondition(AutomationElement.IsOffscreenProperty, false));
+            if (!contains)
+            {
+                parts.Add(new PropertyCondition(AutomationElement.NameProperty, text));
+            }
+            Condition condition = new AndCondition(parts.ToArray());
+            List<RefEntry> found = new List<RefEntry>();
+            int wanted = occurrence >= 0 ? occurrence + 1 : limit;
+            foreach (IntPtr window in windows)
+            {
+                AutomationElementCollection elements;
+                try
+                {
+                    AutomationElement root = AutomationElement.FromHandle(window);
+                    using (cache.Activate())
+                    {
+                        elements = root.FindAll(TreeScope.Descendants, condition);
+                    }
+                }
+                catch (ElementNotAvailableException)
+                {
+                    continue;
+                }
+                foreach (AutomationElement element in elements)
+                {
+                    string name = CachedString(element, AutomationElement.NameProperty);
+                    if (contains ? name.IndexOf(text, StringComparison.Ordinal) < 0 : !string.Equals(name, text, StringComparison.Ordinal))
+                    {
+                        continue;
+                    }
+                    if (!region.IsEmpty && !CachedBounds(element).IntersectsWith(region))
+                    {
+                        continue;
+                    }
+                    found.Add(Entry(element, window));
+                    if (found.Count >= wanted)
+                    {
+                        break;
+                    }
+                }
+                if (found.Count >= wanted)
+                {
+                    break;
+                }
+            }
+            if (occurrence >= 0)
+            {
+                return occurrence < found.Count ? found.GetRange(occurrence, 1) : new List<RefEntry>();
+            }
+            return found;
+        }
+
+        /// <summary>Every element a target names, at most `limit`, without acting or bringing anything forward.</summary>
+        private static List<RefEntry> ResolveAll(Dictionary<string, object> target, int limit)
+        {
+            if (target == null)
+            {
+                throw MalformedTarget("no target was given");
+            }
+            string by = GetString(target, "by");
+            List<RefEntry> found = new List<RefEntry>();
+            switch (by)
+            {
+                case "selector":
+                    return ResolveSelector(target, limit);
+                case "text":
+                    return ResolveText(target, limit);
+                case "ref":
+                    {
+                        RequireUia("a ref target");
+                        RefEntry entry;
+                        if (refs.TryGetValue(GetString(target, "ref") ?? "", out entry) && Native.IsWindow(entry.Window))
+                        {
+                            found.Add(entry);
+                        }
+                        return found;
+                    }
+                case "point":
+                    {
+                        RequireUia("a point target");
+                        Rectangle screen = SystemInformation.VirtualScreen;
+                        int x = GetInt(target, "x", -1);
+                        int y = GetInt(target, "y", -1);
+                        if (x < 0 || y < 0 || x >= screen.Width || y >= screen.Height)
+                        {
+                            return found;
+                        }
+                        Native.POINT at;
+                        at.X = x + screen.Left;
+                        at.Y = y + screen.Top;
+                        IntPtr hit = Native.WindowFromPoint(at);
+                        IntPtr top = hit == IntPtr.Zero ? IntPtr.Zero : Native.GetAncestor(hit, Native.GA_ROOT);
+                        uint pid;
+                        Native.GetWindowThreadProcessId(top, out pid);
+                        if (top == IntPtr.Zero || pid == ownPid)
+                        {
+                            return found;
+                        }
+                        AutomationElement element = AutomationElement.FromPoint(new System.Windows.Point(at.X, at.Y));
+                        if (element != null)
+                        {
+                            found.Add(Entry(element, top));
+                        }
+                        return found;
+                    }
+                case "window":
+                    {
+                        RequireUia("a window target");
+                        foreach (WindowInfo window in AppWindows(GetString(target, "app"), GetString(target, "title"), false))
+                        {
+                            try
+                            {
+                                found.Add(Entry(AutomationElement.FromHandle(window.Handle), window.Handle));
+                            }
+                            catch (ElementNotAvailableException)
+                            {
+                                continue;
+                            }
+                            if (found.Count >= limit)
+                            {
+                                break;
+                            }
+                        }
+                        return found;
+                    }
+                case "image":
+                    throw new OpException("UNSUPPORTED_ON_DESK", "image targets need the desk-vision provider");
+                default:
+                    throw MalformedTarget("unknown target kind");
+            }
+        }
+
+        /// <summary>Exactly one element, or TARGET_NOT_FOUND with the match count and up to five candidates.</summary>
+        private static RefEntry ResolveOne(Dictionary<string, object> target)
+        {
+            List<RefEntry> found = ResolveAll(target, MaxCandidates + 1);
+            if (found.Count == 1)
+            {
+                return found[0];
+            }
+            Dictionary<string, object> detail = new Dictionary<string, object>();
+            detail["matches"] = found.Count;
+            if (found.Count > 1)
+            {
+                // The exact count is not known past the candidate limit; say "more than".
+                List<object> candidates = new List<object>();
+                for (int i = 0; i < found.Count && i < MaxCandidates; i++)
+                {
+                    candidates.Add(MatchOf(found[i], null, false));
+                }
+                detail["candidates"] = candidates;
+                if (found.Count > MaxCandidates)
+                {
+                    detail["more"] = true;
+                }
+            }
+            throw new OpException("TARGET_NOT_FOUND",
+                found.Count == 0 ? "no element matches the target" : found.Count + (found.Count > MaxCandidates ? " or more" : "") + " elements match the target; nothing was done",
+                detail);
+        }
+
+        /// <summary>A modal dialog of the target's own window blocks it: UNEXPECTED_WINDOW, never acted on.</summary>
+        private static void RequireNotBlocked(IntPtr window)
+        {
+            if (!v3 || window == IntPtr.Zero || !Native.IsWindow(window) || Native.IsWindowEnabled(window))
+            {
+                return;
+            }
+            IntPtr popup = Native.GetWindow(window, Native.GW_ENABLEDPOPUP);
+            string title = popup == IntPtr.Zero ? "" : WindowTitle(popup);
+            throw new OpException("UNEXPECTED_WINDOW",
+                "a dialog" + (title.Length > 0 ? " (" + Clip(title, 80) + ")" : "") + " blocks the window; nothing was done",
+                Detail("window", Clip(title, MaxName)));
+        }
+
+        /// <summary>One element for an action: resolved, drivable and not behind a dialog.</summary>
+        private static RefEntry ActionTarget(Dictionary<string, object> request)
+        {
+            RefEntry entry = ResolveOne(GetMap(request, "target"));
+            RequireDrivable(entry.Window);
+            RequireNotBlocked(entry.Window);
+            return entry;
+        }
+
+        /// <summary>A DeskMatch for an element. `reference` null: no ref (a candidate).</summary>
+        private static Dictionary<string, object> MatchOf(RefEntry entry, string reference, bool withSelector)
+        {
+            AutomationElement element = Cached(entry.Element);
+            Dictionary<string, object> match = new Dictionary<string, object>();
+            if (reference != null)
+            {
+                match["ref"] = reference;
+            }
+            FillMatch(match, element, CachedControlType(element));
+            if (withSelector)
+            {
+                Dictionary<string, object> selector = SelectorOf(element);
+                if (selector != null)
+                {
+                    match["selector"] = selector;
+                }
+            }
+            return match;
+        }
+
+        /// <summary>The DeskMatch fields of an element whose match properties are cached.</summary>
+        private static void FillMatch(Dictionary<string, object> match, AutomationElement element, ControlType type)
+        {
+            string role = ControlTypeName(type);
+            match["role"] = role;
+            string name = Cut(CachedString(element, AutomationElement.NameProperty), MaxMatchName);
+            if (name.Length > 0)
+            {
+                match["name"] = name;
+            }
+            string id = Cut(CachedString(element, AutomationElement.AutomationIdProperty), MaxMatchName);
+            if (id.Length > 0)
+            {
+                match["automationId"] = id;
+            }
+            string className = Cut(CachedString(element, AutomationElement.ClassNameProperty), MaxMatchName);
+            if (className.Length > 0)
+            {
+                match["className"] = className;
+            }
+            if (ValueTypes.Contains(RoleOf(type)) && !IsSecretField(element, name))
+            {
+                string value = ReadValue(element);
+                if (value.Length > 0)
+                {
+                    match["value"] = Cut(value, MaxMatchValue);
+                }
+            }
+            match["enabled"] = CachedBool(element, AutomationElement.IsEnabledProperty);
+            match["visible"] = !CachedBool(element, AutomationElement.IsOffscreenProperty);
+            match["bounds"] = BoundsOf(CachedBounds(element));
+        }
+
+        /// <summary>A password field, or a field whose label says it holds a secret: its value is never read.</summary>
+        private static bool IsSecretField(AutomationElement element, string name)
+        {
+            return CachedBool(element, AutomationElement.IsPasswordProperty) || SecretName.IsMatch(name ?? "");
+        }
+
+        /// <summary>
+        /// The selector that finds the element on its own: the control-view
+        /// chain from below its top-level window down to it. Null when the
+        /// element is a window itself, deeper than 32 levels, or gone.
+        /// </summary>
+        private static Dictionary<string, object> SelectorOf(AutomationElement element)
+        {
+            try
+            {
+                TreeWalker walker = TreeWalker.ControlViewWalker;
+                AutomationElement root = AutomationElement.RootElement;
+                List<AutomationElement> chain = new List<AutomationElement>();
+                AutomationElement current = element;
+                AutomationElement top = null;
+                for (int depth = 0; depth <= MaxSelectorPath + 1 && current != null; depth++)
+                {
+                    AutomationElement parent = walker.GetParent(current);
+                    if (parent == null)
+                    {
+                        return null;
+                    }
+                    if (Automation.Compare(parent, root))
+                    {
+                        top = current;
+                        break;
+                    }
+                    chain.Insert(0, current);
+                    current = parent;
+                }
+                if (top == null || chain.Count == 0 || chain.Count > MaxSelectorPath)
+                {
+                    return null;
+                }
+                CacheRequest cache = MatchCache();
+                List<object> path = new List<object>();
+                AutomationElement parentOfNode = top;
+                foreach (AutomationElement link in chain)
+                {
+                    AutomationElement node = link.GetUpdatedCache(cache);
+                    string role = ControlTypeName(CachedControlType(node));
+                    if (role.Length == 0)
+                    {
+                        return null;
+                    }
+                    Dictionary<string, object> conditions = new Dictionary<string, object>();
+                    conditions["role"] = role;
+                    AddCondition(conditions, "name", CachedString(node, AutomationElement.NameProperty));
+                    AddCondition(conditions, "automationId", CachedString(node, AutomationElement.AutomationIdProperty));
+                    AddCondition(conditions, "className", CachedString(node, AutomationElement.ClassNameProperty));
+                    int position = -1;
+                    int same = 0;
+                    foreach (AutomationElement sibling in ControlChildren(parentOfNode, cache))
+                    {
+                        if (!NodeMatches(sibling, conditions))
+                        {
+                            continue;
+                        }
+                        if (position < 0 && Automation.Compare(sibling, link))
+                        {
+                            position = same;
+                        }
+                        same++;
+                    }
+                    if (position < 0)
+                    {
+                        return null;
+                    }
+                    if (same > 1)
+                    {
+                        conditions["index"] = position;
+                    }
+                    path.Add(conditions);
+                    parentOfNode = link;
+                }
+                Dictionary<string, object> selector = new Dictionary<string, object>();
+                selector["by"] = "selector";
+                IntPtr hwnd = new IntPtr(top.Current.NativeWindowHandle);
+                uint pid = (uint)top.Current.ProcessId;
+                string processName = "";
+                try
+                {
+                    processName = Process.GetProcessById((int)pid).ProcessName;
+                }
+                catch (Exception)
+                {
+                    // gone: the exe name below falls back to ".exe"
+                }
+                string app = ExeName(pid, processName);
+                if (app.Length > 0 && app.Length <= MaxSelectorString)
+                {
+                    selector["app"] = app;
+                }
+                if (hwnd != IntPtr.Zero)
+                {
+                    Dictionary<string, object> window = new Dictionary<string, object>();
+                    AddCondition(window, "title", WindowTitle(hwnd));
+                    AddCondition(window, "class", WindowClass(hwnd));
+                    if (window.Count > 0)
+                    {
+                        selector["window"] = window;
+                    }
+                }
+                selector["path"] = path;
+                selector["platform"] = "uia";
+                return selector;
+            }
+            catch (ElementNotAvailableException)
+            {
+                return null;
+            }
+        }
+
+        /// <summary>Adds a selector condition only when it is non-empty and short enough to match exactly.</summary>
+        private static void AddCondition(Dictionary<string, object> conditions, string key, string value)
+        {
+            if (!string.IsNullOrEmpty(value) && value.Length <= MaxSelectorString)
+            {
+                conditions[key] = value;
+            }
+        }
+
+        /// <summary>
+        /// v3 refs carry the generation of the find or tree that made them
+        /// ("g7e3"), so a ref from an earlier snapshot or find never names a
+        /// different element after the refs were replaced: it is unknown, and
+        /// the action is refused TARGET_NOT_FOUND. (Version 2 snapshots keep
+        /// their "e1", "e2", ... refs.)
+        /// </summary>
+        private static int refGeneration;
+
+        private static string NextGeneration()
+        {
+            refGeneration++;
+            return "g" + refGeneration.ToString(System.Globalization.CultureInfo.InvariantCulture);
+        }
+
+        private static string RefName(string generation, int number)
+        {
+            return generation + "e" + number.ToString(System.Globalization.CultureInfo.InvariantCulture);
+        }
+
+        /// <summary>A fresh ref for an element, added to the current refs (highlight does not reset them).</summary>
+        private static string AddRef(RefEntry entry)
+        {
+            string generation = NextGeneration();
+            string reference = generation + "h1";
+            refs[reference] = entry;
+            return reference;
+        }
+
+        private static Dictionary<string, object> Reply(string key, object value)
+        {
+            Dictionary<string, object> reply = new Dictionary<string, object>();
+            reply[key] = value;
+            return reply;
+        }
+
+        // ------------------------------------------------------------------
+        // find, get
+
+        private static Dictionary<string, object> OpFind(Dictionary<string, object> request)
+        {
+            int max = Math.Max(1, Math.Min(MaxMatches, GetInt(request, "max", 10)));
+            List<RefEntry> found = ResolveAll(GetMap(request, "target"), max + 1);
+            Dictionary<string, RefEntry> nextRefs = new Dictionary<string, RefEntry>();
+            List<object> matches = new List<object>();
+            string generation = NextGeneration();
+            for (int i = 0; i < found.Count && i < max; i++)
+            {
+                string reference = RefName(generation, i + 1);
+                nextRefs[reference] = found[i];
+                matches.Add(MatchOf(found[i], reference, true));
+            }
+            // A find replaces the refs, like a snapshot.
+            refs = nextRefs;
+            Dictionary<string, object> reply = Reply("matches", matches);
+            reply["truncated"] = found.Count > max;
+            return reply;
+        }
+
+        private static Dictionary<string, object> OpGet(Dictionary<string, object> request)
+        {
+            RefEntry entry = ResolveOne(GetMap(request, "target"));
+            AutomationElement element = Cached(entry.Element);
+            string what = GetString(request, "what") ?? "";
+            string name = CachedString(element, AutomationElement.NameProperty);
+            bool secret = ValueTypes.Contains(RoleOf(CachedControlType(element))) && IsSecretField(element, name);
+            switch (what)
+            {
+                case "name":
+                    return Reply("value", Cut(name, MaxText));
+                case "text":
+                    return Reply("value", secret || CachedBool(element, AutomationElement.IsPasswordProperty) ? null : Cut(ReadText(element), MaxText));
+                case "value":
+                    return Reply("value", secret || CachedBool(element, AutomationElement.IsPasswordProperty) ? null : ReadTypedValue(element));
+                case "state":
+                    return Reply("value", StateOf(element));
+                case "bounds":
+                    return Reply("value", BoundsOf(CachedBounds(element)));
+                case "attributes":
+                    return Reply("value", AttributesOf(element, GetList(request, "attributes")));
+                default:
+                    throw MalformedTarget("unknown get " + Clip(what, 20));
+            }
+        }
+
+        /// <summary>A document's text, else the value, else the name.</summary>
+        private static string ReadText(AutomationElement element)
+        {
+            object pattern;
+            if (element.TryGetCurrentPattern(TextPattern.Pattern, out pattern))
+            {
+                return ((TextPattern)pattern).DocumentRange.GetText(MaxText) ?? "";
+            }
+            if (element.TryGetCurrentPattern(ValuePattern.Pattern, out pattern))
+            {
+                return ((ValuePattern)pattern).Current.Value ?? "";
+            }
+            return CachedString(element, AutomationElement.NameProperty);
+        }
+
+        /// <summary>The value pattern's text, a range value's number, a toggle's state, or null.</summary>
+        private static object ReadTypedValue(AutomationElement element)
+        {
+            object pattern;
+            if (element.TryGetCurrentPattern(ValuePattern.Pattern, out pattern))
+            {
+                return Cut(((ValuePattern)pattern).Current.Value ?? "", MaxText);
+            }
+            if (element.TryGetCurrentPattern(RangeValuePattern.Pattern, out pattern))
+            {
+                return ((RangeValuePattern)pattern).Current.Value;
+            }
+            if (element.TryGetCurrentPattern(TogglePattern.Pattern, out pattern))
+            {
+                return ToggleName(((TogglePattern)pattern).Current.ToggleState);
+            }
+            if (element.TryGetCurrentPattern(SelectionPattern.Pattern, out pattern))
+            {
+                List<string> names = new List<string>();
+                foreach (AutomationElement item in ((SelectionPattern)pattern).Current.GetSelection())
+                {
+                    names.Add(item.Current.Name ?? "");
+                }
+                return Cut(string.Join(", ", names.ToArray()), MaxText);
+            }
+            return null;
+        }
+
+        private static string ToggleName(ToggleState state)
+        {
+            return state == ToggleState.On ? "on" : state == ToggleState.Off ? "off" : "indeterminate";
+        }
+
+        private static Dictionary<string, object> StateOf(AutomationElement element)
+        {
+            Dictionary<string, object> state = new Dictionary<string, object>();
+            state["enabled"] = CachedBool(element, AutomationElement.IsEnabledProperty) ? "true" : "false";
+            state["visible"] = CachedBool(element, AutomationElement.IsOffscreenProperty) ? "false" : "true";
+            state["focused"] = CachedBool(element, AutomationElement.HasKeyboardFocusProperty) ? "true" : "false";
+            object pattern;
+            if (element.TryGetCurrentPattern(TogglePattern.Pattern, out pattern))
+            {
+                state["checked"] = ToggleName(((TogglePattern)pattern).Current.ToggleState);
+            }
+            if (element.TryGetCurrentPattern(ExpandCollapsePattern.Pattern, out pattern))
+            {
+                ExpandCollapseState expand = ((ExpandCollapsePattern)pattern).Current.ExpandCollapseState;
+                state["expanded"] = expand == ExpandCollapseState.Expanded ? "expanded"
+                    : expand == ExpandCollapseState.Collapsed ? "collapsed"
+                    : expand == ExpandCollapseState.PartiallyExpanded ? "partial" : "leaf";
+            }
+            if (element.TryGetCurrentPattern(SelectionItemPattern.Pattern, out pattern))
+            {
+                state["selected"] = ((SelectionItemPattern)pattern).Current.IsSelected ? "true" : "false";
+            }
+            if (element.TryGetCurrentPattern(ValuePattern.Pattern, out pattern))
+            {
+                state["readOnly"] = ((ValuePattern)pattern).Current.IsReadOnly ? "true" : "false";
+            }
+            return state;
+        }
+
+        private static Dictionary<string, object> AttributesOf(AutomationElement element, IList wanted)
+        {
+            Dictionary<string, object> attributes = new Dictionary<string, object>();
+            List<string> names = new List<string>();
+            if (wanted == null)
+            {
+                names.Add("role");
+                names.AddRange(AttributeProperties.Keys);
+            }
+            else
+            {
+                foreach (object value in wanted)
+                {
+                    string key = value as string;
+                    if (key != null && names.Count < 32)
+                    {
+                        names.Add(key);
+                    }
+                }
+            }
+            foreach (string key in names)
+            {
+                if (key == "role")
+                {
+                    attributes["role"] = ControlTypeName(CachedControlType(element));
+                    continue;
+                }
+                AutomationProperty property;
+                if (!AttributeProperties.TryGetValue(key, out property))
+                {
+                    continue; // unknown names are left out
+                }
+                object value = element.GetCurrentPropertyValue(property, true);
+                if (value == AutomationElement.NotSupported || value == null)
+                {
+                    continue;
+                }
+                attributes[key] = Cut(Convert.ToString(value, System.Globalization.CultureInfo.InvariantCulture), MaxMatchName);
+            }
+            return attributes;
+        }
+
+        // ------------------------------------------------------------------
+        // control patterns
+
+        private static OpException NoPattern(string pattern)
+        {
+            Dictionary<string, object> detail = new Dictionary<string, object>();
+            detail["reason"] = "no_pattern";
+            detail["pattern"] = pattern;
+            return new OpException("UNSUPPORTED_ON_DESK",
+                "the element has no UI Automation " + pattern + " pattern; use click or type instead", detail);
+        }
+
+        private static OpException PatternRefused(string pattern)
+        {
+            Dictionary<string, object> detail = new Dictionary<string, object>();
+            detail["reason"] = "pattern_refused";
+            detail["pattern"] = pattern;
+            return new OpException("UNSUPPORTED_ON_DESK", "the element refused UI Automation " + pattern, detail);
+        }
+
+        /// <summary>A disabled element is not found yet (document 05 section 3.1): the engine waits and retries.</summary>
+        private static void RequireEnabled(RefEntry entry)
+        {
+            AutomationElement element = Cached(entry.Element);
+            if (CachedBool(element, AutomationElement.IsEnabledProperty))
+            {
+                return;
+            }
+            Dictionary<string, object> detail = new Dictionary<string, object>();
+            detail["matches"] = 0;
+            detail["reason"] = "disabled";
+            List<object> candidates = new List<object>();
+            candidates.Add(MatchOf(entry, null, false));
+            detail["candidates"] = candidates;
+            throw new OpException("TARGET_NOT_FOUND", "the element is disabled; nothing was done", detail);
+        }
+
+        private static Dictionary<string, object> OpInvoke(Dictionary<string, object> request)
+        {
+            RefEntry entry = ActionTarget(request);
+            RequireEnabled(entry);
+            InvokePattern invoke = PatternOf(entry.Element, InvokePattern.Pattern) as InvokePattern;
+            if (invoke == null)
+            {
+                throw NoPattern("Invoke");
+            }
+            if (!RunPattern(delegate () { invoke.Invoke(); }))
+            {
+                throw PatternRefused("Invoke");
+            }
+            return Via("uia");
+        }
+
+        private static Dictionary<string, object> OpSetValue(Dictionary<string, object> request)
+        {
+            string value = GetString(request, "value") ?? "";
+            if (value.Length > MaxSetValue)
+            {
+                throw MalformedTarget("set_value takes at most " + MaxSetValue + " characters");
+            }
+            RefEntry entry = ActionTarget(request);
+            RequireEnabled(entry);
+            AutomationElement element = Cached(entry.Element);
+            if (CachedBool(element, AutomationElement.IsPasswordProperty))
+            {
+                // Secrets go through secret_fill, never through set_value (contract section 5).
+                throw new OpException("UNSUPPORTED_ON_DESK",
+                    "set_value never fills a password field; secrets go through secret_fill",
+                    Detail("reason", "password_field"));
+            }
+            ValuePattern pattern = PatternOf(entry.Element, ValuePattern.Pattern) as ValuePattern;
+            if (pattern == null)
+            {
+                throw NoPattern("Value");
+            }
+            if (pattern.Current.IsReadOnly)
+            {
+                throw new OpException("UNSUPPORTED_ON_DESK", "the field is read-only", Detail("reason", "read_only"));
+            }
+            if (!RunPattern(delegate () { pattern.SetValue(value); }))
+            {
+                throw PatternRefused("Value");
+            }
+            return Via("uia");
+        }
+
+        private static Dictionary<string, object> OpToggle(Dictionary<string, object> request)
+        {
+            RefEntry entry = ActionTarget(request);
+            RequireEnabled(entry);
+            TogglePattern toggle = PatternOf(entry.Element, TogglePattern.Pattern) as TogglePattern;
+            if (toggle == null)
+            {
+                throw NoPattern("Toggle");
+            }
+            string wanted = GetString(request, "state");
+            if (wanted == null)
+            {
+                if (!RunPattern(delegate () { toggle.Toggle(); }))
+                {
+                    throw PatternRefused("Toggle");
+                }
+            }
+            else
+            {
+                // A three-state box cycles on, off, indeterminate: toggle until it is there.
+                for (int i = 0; i < 3 && ToggleName(toggle.Current.ToggleState) != wanted; i++)
+                {
+                    if (!RunPattern(delegate () { toggle.Toggle(); }))
+                    {
+                        throw PatternRefused("Toggle");
+                    }
+                }
+            }
+            return Reply("value", ToggleName(toggle.Current.ToggleState));
+        }
+
+        private static Dictionary<string, object> OpSelect(Dictionary<string, object> request)
+        {
+            RefEntry entry = ActionTarget(request);
+            RequireEnabled(entry);
+            string item = GetString(request, "item");
+            if (item == null)
+            {
+                SelectionItemPattern own = PatternOf(entry.Element, SelectionItemPattern.Pattern) as SelectionItemPattern;
+                if (own == null)
+                {
+                    throw NoPattern("SelectionItem");
+                }
+                if (!RunPattern(delegate () { own.Select(); }))
+                {
+                    throw PatternRefused("SelectionItem");
+                }
+                return Via("uia");
+            }
+            // A combo box shows its items only while it is open.
+            ExpandCollapsePattern expander = PatternOf(entry.Element, ExpandCollapsePattern.Pattern) as ExpandCollapsePattern;
+            bool opened = false;
+            if (expander != null && expander.Current.ExpandCollapseState == ExpandCollapseState.Collapsed)
+            {
+                opened = RunPattern(delegate () { expander.Expand(); });
+            }
+            try
+            {
+                Condition condition = new AndCondition(
+                    Automation.ControlViewCondition,
+                    new PropertyCondition(AutomationElement.NameProperty, item),
+                    new PropertyCondition(AutomationElement.IsSelectionItemPatternAvailableProperty, true));
+                AutomationElementCollection items = entry.Element.FindAll(TreeScope.Descendants, condition);
+                if (items.Count != 1)
+                {
+                    Dictionary<string, object> detail = new Dictionary<string, object>();
+                    detail["matches"] = items.Count;
+                    detail["item"] = Clip(item, MaxName);
+                    if (items.Count > 1)
+                    {
+                        List<object> candidates = new List<object>();
+                        for (int i = 0; i < items.Count && i < MaxCandidates; i++)
+                        {
+                            candidates.Add(MatchOf(Entry(items[i], entry.Window), null, false));
+                        }
+                        detail["candidates"] = candidates;
+                    }
+                    throw new OpException("TARGET_NOT_FOUND",
+                        items.Count == 0 ? "no item named " + Clip(item, 60) + " is in the list" : items.Count + " items are named " + Clip(item, 60),
+                        detail);
+                }
+                SelectionItemPattern select = PatternOf(items[0], SelectionItemPattern.Pattern) as SelectionItemPattern;
+                if (select == null || !RunPattern(delegate () { select.Select(); }))
+                {
+                    throw PatternRefused("SelectionItem");
+                }
+            }
+            finally
+            {
+                if (opened)
+                {
+                    RunPattern(delegate () { expander.Collapse(); });
+                }
+            }
+            return Via("uia");
+        }
+
+        private static Dictionary<string, object> OpExpand(Dictionary<string, object> request)
+        {
+            RefEntry entry = ActionTarget(request);
+            RequireEnabled(entry);
+            ExpandCollapsePattern pattern = PatternOf(entry.Element, ExpandCollapsePattern.Pattern) as ExpandCollapsePattern;
+            if (pattern == null)
+            {
+                throw NoPattern("ExpandCollapse");
+            }
+            if (pattern.Current.ExpandCollapseState == ExpandCollapseState.LeafNode)
+            {
+                throw new OpException("UNSUPPORTED_ON_DESK", "the element has nothing to expand", Detail("reason", "leaf"));
+            }
+            bool collapse = GetString(request, "state") == "collapsed";
+            if (!RunPattern(delegate () { if (collapse) { pattern.Collapse(); } else { pattern.Expand(); } }))
+            {
+                throw PatternRefused("ExpandCollapse");
+            }
+            return Via("uia");
+        }
+
+        // ------------------------------------------------------------------
+        // windows
+
+        private static Dictionary<string, object> OpListWindows(Dictionary<string, object> request)
+        {
+            string app = GetString(request, "app");
+            IntPtr foreground = ForegroundRoot();
+            List<object> windows = new List<object>();
+            foreach (WindowInfo window in TopLevelWindows())
+            {
+                if (window.Title.Length == 0 || window.Tool || (app != null && !AppMatches(app, window)))
+                {
+                    continue;
+                }
+                windows.Add(WindowOf(window, foreground));
+                if (windows.Count >= MaxListWindows)
+                {
+                    break;
+                }
+            }
+            return Reply("windows", windows);
+        }
+
+        private static Dictionary<string, object> OpWindowState(Dictionary<string, object> request)
+        {
+            List<WindowInfo> found = AppWindows(GetString(request, "app"), GetString(request, "title"), true);
+            if (found.Count == 0)
+            {
+                throw new OpException("TARGET_NOT_FOUND", "no window of " + Clip(GetString(request, "app") ?? "", 40) + " is open");
+            }
+            WindowInfo window = found[0];
+            RequireDrivable(window.Handle);
+            string state = GetString(request, "state");
+            int command = state == "minimized" ? Native.SW_MINIMIZE : state == "maximized" ? Native.SW_MAXIMIZE : Native.SW_RESTORE;
+            Native.ShowWindow(window.Handle, command);
+            Thread.Sleep(200);
+            List<object> windows = new List<object>();
+            windows.Add(WindowOf(window, ForegroundRoot()));
+            return Reply("windows", windows);
+        }
+
+        private static Dictionary<string, object> OpCloseApp(Dictionary<string, object> request)
+        {
+            string app = GetString(request, "app");
+            List<WindowInfo> found = AppWindows(app, GetString(request, "title"), true);
+            if (found.Count == 0)
+            {
+                throw new OpException("TARGET_NOT_FOUND", "no window of " + Clip(app ?? "", 40) + " is open");
+            }
+            foreach (WindowInfo window in found)
+            {
+                RequireDrivable(window.Handle);
+            }
+            // A polite close only (contract section 5): the app may ask to save.
+            foreach (WindowInfo window in found)
+            {
+                if (!Native.PostMessageW(window.Handle, Native.WM_CLOSE, IntPtr.Zero, IntPtr.Zero))
+                {
+                    throw new OpException("DESK_OFFLINE", "Windows refused to send the close request to " + Clip(window.Title, 60));
+                }
+            }
+            int open = found.Count;
+            Stopwatch clock = Stopwatch.StartNew();
+            while (clock.ElapsedMilliseconds < CloseWaitMs)
+            {
+                open = 0;
+                foreach (WindowInfo window in found)
+                {
+                    if (Native.IsWindow(window.Handle) && Native.IsWindowVisible(window.Handle))
+                    {
+                        open++;
+                    }
+                }
+                if (open == 0)
+                {
+                    break;
+                }
+                Thread.Sleep(100);
+            }
+            return Reply("text", open == 0
+                ? "closed " + found.Count + " window(s)"
+                : "asked " + found.Count + " window(s) to close; " + open + " still open (the app may be asking to save)");
+        }
+
+        // ------------------------------------------------------------------
+        // open_app
+
+        /// <summary>
+        /// An application registered on this machine, by name: App Paths
+        /// (HKCU, then HKLM), a Start menu shortcut (the person's, then all
+        /// users'), or a program in the Windows folder. Never a path.
+        /// </summary>
+        private class LaunchSpec
+        {
+            public string Exe;
+            public string Arguments = "";
+            public string WorkingDirectory;
+        }
+
+        private static readonly Regex AppNameShape = new Regex(@"^[^\\/:*?""<>|\x00-\x1f]{1,260}$", RegexOptions.CultureInvariant);
+
+        private static LaunchSpec ResolveApp(string app)
+        {
+            if (app == null || !AppNameShape.IsMatch(app) || app.Trim().Length == 0 || app.StartsWith(".", StringComparison.Ordinal))
+            {
+                throw new OpException("UNSUPPORTED_ON_DESK",
+                    "open_app takes the name of an installed application, never a path or a command line",
+                    Detail("reason", "not_a_registered_app"));
+            }
+            string name = app.Trim();
+            RefuseCommandRunner(name);
+            string exeName = name.EndsWith(".exe", StringComparison.OrdinalIgnoreCase) ? name : name + ".exe";
+            LaunchSpec spec = FromAppPaths(Microsoft.Win32.Registry.CurrentUser, exeName)
+                ?? FromAppPaths(Microsoft.Win32.Registry.LocalMachine, exeName)
+                ?? FromStartMenu(Environment.GetFolderPath(Environment.SpecialFolder.Programs), name)
+                ?? FromStartMenu(Environment.GetFolderPath(Environment.SpecialFolder.CommonPrograms), name)
+                ?? FromWindowsFolder(exeName);
+            if (spec == null)
+            {
+                throw new OpException("TARGET_NOT_FOUND",
+                    "no installed application is registered as " + Clip(name, 60) + " (App Paths, Start menu or the Windows folder)",
+                    Detail("reason", "not_registered"));
+            }
+            if (!spec.Exe.EndsWith(".exe", StringComparison.OrdinalIgnoreCase) || !File.Exists(spec.Exe))
+            {
+                throw new OpException("UNSUPPORTED_ON_DESK",
+                    Clip(name, 60) + " does not start a program file (.exe), so it is not opened",
+                    Detail("reason", "not_a_program"));
+            }
+            RefuseCommandRunner(Path.GetFileName(spec.Exe));
+            if (SubsystemOf(spec.Exe) != 2)
+            {
+                // Console programs (shutdown.exe, robocopy.exe, ...) act on
+                // their arguments, which is what the shell action is for.
+                throw new OpException("SHELL_NOT_ALLOWED",
+                    Clip(Path.GetFileName(spec.Exe), 60) + " is a console program; use the shell action, which needs allowShell",
+                    Detail("reason", "console_program"));
+            }
+            return spec;
+        }
+
+        /// <summary>The PE optional header's Subsystem (2: Windows GUI, 3: console), or 0 when unreadable.</summary>
+        private static int SubsystemOf(string exe)
+        {
+            try
+            {
+                using (FileStream file = new FileStream(exe, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
+                using (BinaryReader reader = new BinaryReader(file))
+                {
+                    if (file.Length < 0x40 || reader.ReadUInt16() != 0x5A4D)
+                    {
+                        return 0;
+                    }
+                    file.Seek(0x3C, SeekOrigin.Begin);
+                    int peOffset = reader.ReadInt32();
+                    if (peOffset <= 0 || peOffset > file.Length - 4 - 20 - 70)
+                    {
+                        return 0;
+                    }
+                    file.Seek(peOffset, SeekOrigin.Begin);
+                    if (reader.ReadUInt32() != 0x00004550)
+                    {
+                        return 0;
+                    }
+                    // COFF header (20 bytes), then the optional header: Subsystem at offset 68 for PE32 and PE32+.
+                    file.Seek(peOffset + 4 + 20 + 68, SeekOrigin.Begin);
+                    return reader.ReadUInt16();
+                }
+            }
+            catch (Exception)
+            {
+                return 0;
+            }
+        }
+
+        private static void RefuseCommandRunner(string name)
+        {
+            string bare = AppName(Path.GetFileName(name.Trim()));
+            if (CommandRunners.Contains(bare))
+            {
+                throw new OpException("SHELL_NOT_ALLOWED",
+                    Clip(bare, 40) + " runs commands from its arguments; use the shell action, which needs allowShell",
+                    Detail("reason", "command_runner"));
+            }
+        }
+
+        private static string Unquote(string value)
+        {
+            string trimmed = (value ?? "").Trim();
+            if (trimmed.Length >= 2 && trimmed[0] == '"' && trimmed[trimmed.Length - 1] == '"')
+            {
+                trimmed = trimmed.Substring(1, trimmed.Length - 2);
+            }
+            return Environment.ExpandEnvironmentVariables(trimmed);
+        }
+
+        private static LaunchSpec FromAppPaths(Microsoft.Win32.RegistryKey hive, string exeName)
+        {
+            using (Microsoft.Win32.RegistryKey key = hive.OpenSubKey(
+                @"SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\" + exeName))
+            {
+                if (key == null)
+                {
+                    return null;
+                }
+                string path = Unquote(key.GetValue("") as string);
+                if (path.Length == 0 || !Path.IsPathRooted(path))
+                {
+                    return null;
+                }
+                LaunchSpec spec = new LaunchSpec();
+                spec.Exe = path;
+                string folder = Unquote(key.GetValue("Path") as string);
+                spec.WorkingDirectory = folder.Length > 0 ? folder.Split(';')[0] : Path.GetDirectoryName(path);
+                return spec;
+            }
+        }
+
+        private static LaunchSpec FromStartMenu(string programs, string name)
+        {
+            if (string.IsNullOrEmpty(programs) || !Directory.Exists(programs))
+            {
+                return null;
+            }
+            string bare = name.EndsWith(".lnk", StringComparison.OrdinalIgnoreCase) ? name.Substring(0, name.Length - 4) : name;
+            string[] shortcuts;
+            try
+            {
+                shortcuts = Directory.GetFiles(programs, "*.lnk", SearchOption.AllDirectories);
+            }
+            catch (Exception)
+            {
+                return null;
+            }
+            Array.Sort(shortcuts, StringComparer.OrdinalIgnoreCase);
+            foreach (string shortcut in shortcuts)
+            {
+                if (!string.Equals(Path.GetFileNameWithoutExtension(shortcut), bare, StringComparison.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
+                LaunchSpec spec = ReadShortcut(shortcut);
+                if (spec != null)
+                {
+                    return spec;
+                }
+            }
+            return null;
+        }
+
+        /// <summary>A shortcut's program, arguments and folder, read through WScript.Shell.</summary>
+        private static LaunchSpec ReadShortcut(string file)
+        {
+            Type shellType = Type.GetTypeFromProgID("WScript.Shell");
+            if (shellType == null)
+            {
+                return null;
+            }
+            object shell = Activator.CreateInstance(shellType);
+            try
+            {
+                object link = shellType.InvokeMember("CreateShortcut", System.Reflection.BindingFlags.InvokeMethod, null, shell, new object[] { file });
+                try
+                {
+                    Type linkType = link.GetType();
+                    string target = linkType.InvokeMember("TargetPath", System.Reflection.BindingFlags.GetProperty, null, link, null) as string;
+                    if (string.IsNullOrEmpty(target))
+                    {
+                        // An advertised or store shortcut: its program cannot be checked, so it is not opened.
+                        return null;
+                    }
+                    LaunchSpec spec = new LaunchSpec();
+                    spec.Exe = Environment.ExpandEnvironmentVariables(target);
+                    spec.Arguments = (linkType.InvokeMember("Arguments", System.Reflection.BindingFlags.GetProperty, null, link, null) as string) ?? "";
+                    string folder = linkType.InvokeMember("WorkingDirectory", System.Reflection.BindingFlags.GetProperty, null, link, null) as string;
+                    spec.WorkingDirectory = string.IsNullOrEmpty(folder) ? Path.GetDirectoryName(spec.Exe) : Environment.ExpandEnvironmentVariables(folder);
+                    return spec;
+                }
+                finally
+                {
+                    Marshal.FinalReleaseComObject(link);
+                }
+            }
+            finally
+            {
+                Marshal.FinalReleaseComObject(shell);
+            }
+        }
+
+        private static LaunchSpec FromWindowsFolder(string exeName)
+        {
+            string windows = Environment.GetFolderPath(Environment.SpecialFolder.Windows);
+            string[] folders = { Environment.SystemDirectory, windows };
+            foreach (string folder in folders)
+            {
+                if (string.IsNullOrEmpty(folder))
+                {
+                    continue;
+                }
+                string path = Path.Combine(folder, exeName);
+                if (File.Exists(path))
+                {
+                    LaunchSpec spec = new LaunchSpec();
+                    spec.Exe = path;
+                    spec.WorkingDirectory = folder;
+                    return spec;
+                }
+            }
+            return null;
+        }
+
+        /// <summary>One argument quoted the way CommandLineToArgvW and the C runtime split it back.</summary>
+        private static string QuoteArgument(string arg)
+        {
+            if (arg.Length > 0 && arg.IndexOfAny(new char[] { ' ', '\t', '"' }) < 0)
+            {
+                return arg;
+            }
+            StringBuilder quoted = new StringBuilder("\"");
+            int backslashes = 0;
+            foreach (char c in arg)
+            {
+                if (c == '\\')
+                {
+                    backslashes++;
+                    continue;
+                }
+                if (c == '"')
+                {
+                    quoted.Append('\\', backslashes * 2 + 1);
+                }
+                else
+                {
+                    quoted.Append('\\', backslashes);
+                }
+                backslashes = 0;
+                quoted.Append(c);
+            }
+            quoted.Append('\\', backslashes * 2);
+            quoted.Append('"');
+            return quoted.ToString();
+        }
+
+        /// <summary>An application open_app started, for the window lookups that follow.</summary>
+        private class Launch
+        {
+            public HashSet<IntPtr> Before;
+            public uint Pid;
+            public string ProcessName;
+        }
+
+        private static readonly Dictionary<string, Launch> launches = new Dictionary<string, Launch>();
+        private static int launchSerial;
+
+        /// <summary>
+        /// Starts a registered application and looks for its window for a
+        /// moment. The backend asks again with launch_windows (short calls),
+        /// so the helper never blocks other requests while an app is slow.
+        /// </summary>
+        private static Dictionary<string, object> OpOpenApp(Dictionary<string, object> request)
+        {
+            string app = GetString(request, "app");
+            IList argList = GetList(request, "args");
+            List<string> args = new List<string>();
+            if (argList != null)
+            {
+                if (argList.Count > MaxArgs)
+                {
+                    throw MalformedTarget("open_app takes at most " + MaxArgs + " arguments");
+                }
+                foreach (object value in argList)
+                {
+                    string arg = value as string;
+                    if (arg == null || arg.Length > MaxArgChars || arg.IndexOfAny(new char[] { '\0', '\r', '\n' }) >= 0)
+                    {
+                        throw MalformedTarget("an open_app argument is a single line of at most " + MaxArgChars + " characters");
+                    }
+                    args.Add(arg);
+                }
+            }
+            LaunchSpec spec = ResolveApp(app);
+            object argsFlag;
+            bool allowArgs = request.TryGetValue("allowArgs", out argsFlag) && argsFlag is bool && (bool)argsFlag;
+            if (args.Count > 0 && !allowArgs)
+            {
+                // An argument can make an application run a program or a
+                // script (a browser's command prefix switch, a script host
+                // given a script file) or reach a remote share. Arguments
+                // therefore pass only to an app the person listed in
+                // desk-windows.open-apps.
+                throw new OpException("SHELL_NOT_ALLOWED",
+                    "open_app passes arguments only to apps listed in desk-windows.open-apps on this machine",
+                    Detail("reason", "arguments_need_open_apps"));
+            }
+
+            Launch launch = new Launch();
+            launch.Before = new HashSet<IntPtr>();
+            foreach (WindowInfo window in TopLevelWindows())
+            {
+                launch.Before.Add(window.Handle);
+            }
+            StringBuilder line = new StringBuilder(spec.Arguments.Trim());
+            foreach (string arg in args)
+            {
+                if (line.Length > 0)
+                {
+                    line.Append(' ');
+                }
+                line.Append(QuoteArgument(arg));
+            }
+            // CreateProcess with the resolved program and an argument vector:
+            // no shell, no file associations, and a program that needs
+            // elevation is refused instead of raising a UAC prompt.
+            ProcessStartInfo info = new ProcessStartInfo(spec.Exe, line.ToString());
+            info.UseShellExecute = false;
+            if (!string.IsNullOrEmpty(spec.WorkingDirectory) && Directory.Exists(spec.WorkingDirectory))
+            {
+                info.WorkingDirectory = spec.WorkingDirectory;
+            }
+            Process started;
+            try
+            {
+                started = Process.Start(info);
+            }
+            catch (Win32Exception ex)
+            {
+                if (ex.NativeErrorCode == 740)
+                {
+                    throw new OpException("UNEXPECTED_WINDOW",
+                        Clip(Path.GetFileName(spec.Exe), 60) + " needs administrator rights; the desk never raises a UAC prompt",
+                        Detail("reason", "elevation_required"));
+                }
+                throw new OpException("DESK_OFFLINE", "cannot start " + Clip(Path.GetFileName(spec.Exe), 60) + ": " + Clip(ex.Message, 120));
+            }
+            launch.Pid = started == null ? 0 : (uint)started.Id;
+            launch.ProcessName = AppName(Path.GetFileName(spec.Exe));
+            if (started != null)
+            {
+                started.Dispose();
+            }
+            launchSerial++;
+            string launchId = "l" + launchSerial.ToString(System.Globalization.CultureInfo.InvariantCulture);
+            if (launches.Count >= MaxLaunches)
+            {
+                launches.Clear();
+            }
+            launches[launchId] = launch;
+            Dictionary<string, object> reply = Reply("windows", LaunchWindows(launch, GetString(request, "waitForTitle")));
+            reply["launchId"] = launchId;
+            return reply;
+        }
+
+        /// <summary>The new windows of an earlier open_app (one short look).</summary>
+        private static Dictionary<string, object> OpLaunchWindows(Dictionary<string, object> request)
+        {
+            Launch launch;
+            if (!launches.TryGetValue(GetString(request, "launchId") ?? "", out launch))
+            {
+                throw new OpException("TARGET_NOT_FOUND", "no such open_app launch");
+            }
+            return Reply("windows", LaunchWindows(launch, GetString(request, "waitForTitle")));
+        }
+
+        /// <summary>
+        /// Windows that appeared since the launch: titled `waitForTitle`
+        /// (case-insensitive part) when given, else of the started program.
+        /// Looks for at most LaunchLookMs.
+        /// </summary>
+        private static List<object> LaunchWindows(Launch launch, string waitForTitle)
+        {
+            List<object> windows = new List<object>();
+            Stopwatch clock = Stopwatch.StartNew();
+            for (;;)
+            {
+                IntPtr foreground = ForegroundRoot();
+                foreach (WindowInfo window in TopLevelWindows())
+                {
+                    if (launch.Before.Contains(window.Handle) || window.Title.Length == 0 || window.Tool)
+                    {
+                        continue;
+                    }
+                    bool ours = window.Pid == launch.Pid
+                        || string.Equals(window.App, launch.ProcessName, StringComparison.OrdinalIgnoreCase);
+                    bool titled = waitForTitle != null && window.Title.IndexOf(waitForTitle, StringComparison.OrdinalIgnoreCase) >= 0;
+                    if (waitForTitle != null ? titled : ours)
+                    {
+                        windows.Add(WindowOf(window, foreground));
+                    }
+                }
+                if (windows.Count > 0 || clock.ElapsedMilliseconds >= LaunchLookMs)
+                {
+                    return windows;
+                }
+                Thread.Sleep(100);
+            }
+        }
+
+        // ------------------------------------------------------------------
+        // highlight
+
+        private static Dictionary<string, object> OpHighlight(Dictionary<string, object> request)
+        {
+            RefEntry entry = ResolveOne(GetMap(request, "target"));
+            int duration = GetInt(request, "durationMs", DefaultHighlightMs);
+            duration = Math.Max(1, Math.Min(MaxHighlightMs, duration));
+            Rectangle box = ToRectangle(entry.Element.Current.BoundingRectangle);
+            if (box.Width <= 0 || box.Height <= 0)
+            {
+                throw new OpException("TARGET_NOT_FOUND", "the element has no place on the screen to outline");
+            }
+            StewardControls.Highlight(box, duration);
+            string reference = AddRef(entry);
+            List<object> matches = new List<object>();
+            matches.Add(MatchOf(entry, reference, true));
+            return Reply("matches", matches);
+        }
+
+        // ------------------------------------------------------------------
+        // snapshot with options: desk-tree-v1
+
+        private static Dictionary<string, object> OpTree(Dictionary<string, object> request)
+        {
+            RequireUia("snapshot");
+            int depthLimit = Math.Max(1, Math.Min(MaxTreeDepth, GetInt(request, "depth", MaxTreeDepth)));
+            int maxNodes = Math.Max(1, Math.Min(MaxTreeNodes, GetInt(request, "maxNodes", DefaultTreeNodes)));
+            IList wanted = GetList(request, "attributes");
+            Dictionary<string, object> scope = GetMap(request, "scope");
+            IntPtr foreground = ForegroundRoot();
+
+            List<RefEntry> roots = new List<RefEntry>();
+            Dictionary<string, object> windowInfo = null;
+            bool truncated = false;
+            if (scope != null && GetMap(scope, "target") != null)
+            {
+                roots.Add(ResolveOne(GetMap(scope, "target")));
+            }
+            else if (scope != null)
+            {
+                string app = GetString(scope, "app");
+                string title = GetString(scope, "title");
+                WindowInfo picked = null;
+                foreach (WindowInfo window in TopLevelWindows())
+                {
+                    if (window.Title.Length == 0 || window.Tool)
+                    {
+                        continue;
+                    }
+                    if ((app == null || AppMatches(app, window))
+                        && (title == null || window.Title.IndexOf(title, StringComparison.OrdinalIgnoreCase) >= 0))
+                    {
+                        picked = window;
+                        break;
+                    }
+                }
+                if (picked == null)
+                {
+                    throw new OpException("TARGET_NOT_FOUND", "no window matches the snapshot scope");
+                }
+                roots.Add(Entry(AutomationElement.FromHandle(picked.Handle), picked.Handle));
+                windowInfo = WindowOf(picked, foreground);
+            }
+            else
+            {
+                int walked = 0;
+                foreach (WindowInfo window in TopLevelWindows())
+                {
+                    if (window.Minimized || window.Tool)
+                    {
+                        continue;
+                    }
+                    if (walked++ >= MaxWalkedWindows)
+                    {
+                        truncated = true;
+                        break;
+                    }
+                    try
+                    {
+                        roots.Add(Entry(AutomationElement.FromHandle(window.Handle), window.Handle));
+                    }
+                    catch (ElementNotAvailableException)
+                    {
+                        continue;
+                    }
+                }
+            }
+
+            CacheRequest cache = MatchCache();
+            Dictionary<string, RefEntry> nextRefs = new Dictionary<string, RefEntry>();
+            List<object> nodes = new List<object>();
+            string generation = NextGeneration();
+            Stopwatch clock = Stopwatch.StartNew();
+            foreach (RefEntry root in roots)
+            {
+                if (truncated)
+                {
+                    break;
+                }
+                AutomationElement cachedRoot;
+                try
+                {
+                    cachedRoot = root.Element.GetUpdatedCache(cache);
+                }
+                catch (ElementNotAvailableException)
+                {
+                    continue;
+                }
+                // Depth-first, in tree order, with an explicit stack.
+                Stack<KeyValuePair<AutomationElement, KeyValuePair<int, string>>> stack =
+                    new Stack<KeyValuePair<AutomationElement, KeyValuePair<int, string>>>();
+                stack.Push(new KeyValuePair<AutomationElement, KeyValuePair<int, string>>(cachedRoot, new KeyValuePair<int, string>(0, null)));
+                while (stack.Count > 0)
+                {
+                    if (nodes.Count >= maxNodes || clock.ElapsedMilliseconds > TreeBudgetMs)
+                    {
+                        truncated = true;
+                        break;
+                    }
+                    KeyValuePair<AutomationElement, KeyValuePair<int, string>> item = stack.Pop();
+                    AutomationElement element = item.Key;
+                    int depth = item.Value.Key;
+                    string reference = RefName(generation, nodes.Count + 1);
+                    Dictionary<string, object> node = new Dictionary<string, object>();
+                    node["ref"] = reference;
+                    try
+                    {
+                        FillMatch(node, element, CachedControlType(element));
+                        if (wanted != null)
+                        {
+                            node["attributes"] = AttributesOf(element, wanted);
+                        }
+                    }
+                    catch (ElementNotAvailableException)
+                    {
+                        continue;
+                    }
+                    node["depth"] = depth;
+                    if (item.Value.Value != null)
+                    {
+                        node["parentRef"] = item.Value.Value;
+                    }
+                    nodes.Add(node);
+                    nextRefs[reference] = Entry(element, root.Window);
+                    if (depth + 1 >= depthLimit)
+                    {
+                        continue;
+                    }
+                    List<AutomationElement> children;
+                    try
+                    {
+                        children = ControlChildren(element, cache);
+                    }
+                    catch (ElementNotAvailableException)
+                    {
+                        continue;
+                    }
+                    for (int i = children.Count - 1; i >= 0; i--)
+                    {
+                        stack.Push(new KeyValuePair<AutomationElement, KeyValuePair<int, string>>(
+                            children[i], new KeyValuePair<int, string>(depth + 1, reference)));
+                    }
+                }
+            }
+            refs = nextRefs;
+            Dictionary<string, object> tree = new Dictionary<string, object>();
+            tree["format"] = "desk-tree-v1";
+            tree["nodes"] = nodes;
+            tree["truncated"] = truncated;
+            if (windowInfo != null)
+            {
+                tree["window"] = windowInfo;
+            }
+            return Reply("snapshot", tree);
+        }
+
+        // ------------------------------------------------------------------
+        // sessions (contract section 9): the one session this helper runs in
+
+        private static Dictionary<string, object> OpSessions()
+        {
+            Rectangle screen = SystemInformation.VirtualScreen;
+            Dictionary<string, object> session = new Dictionary<string, object>();
+            session["kind"] = SystemInformation.TerminalServerSession ? "rdp" : "console";
+            string user = Environment.UserName ?? "";
+            if (user.Length > 0)
+            {
+                session["user"] = Clip(user, MaxName);
+            }
+            bool onUserDesktop = OnUserDesktop();
+            bool consent = !onUserDesktop && ConsentRunning();
+            session["interactive"] = Environment.UserInteractive && SessionActive();
+            session["locked"] = !onUserDesktop && !consent;
+            session["secureDesktop"] = !onUserDesktop;
+            session["width"] = screen.Width;
+            session["height"] = screen.Height;
+            double scale = 1.0;
+            using (Graphics graphics = Graphics.FromHwnd(IntPtr.Zero))
+            {
+                scale = Math.Round(graphics.DpiX / 96.0, 2);
+            }
+            session["scale"] = scale;
+            List<object> missing = new List<object>();
+            if (uiaError != null)
+            {
+                missing.Add("ui-automation");
+            }
+            session["missingPermissions"] = missing;
+            return Reply("session", session);
+        }
+
+        /// <summary>True when this Remote Desktop or console session is connected (not disconnected).</summary>
+        private static bool SessionActive()
+        {
+            IntPtr buffer;
+            int bytes;
+            // WTS_CURRENT_SERVER_HANDLE is null; WTS_CURRENT_SESSION is -1.
+            if (!Native.WTSQuerySessionInformationW(IntPtr.Zero, -1, Native.WTSConnectState, out buffer, out bytes))
+            {
+                return true; // cannot tell: the helper did start in a desktop session
+            }
+            try
+            {
+                return bytes < 4 || Marshal.ReadInt32(buffer) == Native.WTSActive;
+            }
+            finally
+            {
+                Native.WTSFreeMemory(buffer);
+            }
+        }
     }
 
     /// <summary>
@@ -1972,6 +4184,12 @@ namespace VibeDeskWindows
             Post(delegate { window.HideIndicator(); });
         }
 
+        /// <summary>Outline a rectangle (screen coordinates) for a while (contract v3 `highlight`). Never acts.</summary>
+        public static void Highlight(Rectangle bounds, int durationMs)
+        {
+            Post(delegate { window.ShowHighlight(bounds, durationMs); });
+        }
+
         private static void Post(MethodInvoker call)
         {
             ControlWindow current = window;
@@ -2009,7 +4227,45 @@ namespace VibeDeskWindows
         private sealed class ControlWindow : Form
         {
             private readonly List<Form> overlays = new List<Form>();
+            private readonly List<Form> highlight = new List<Form>();
+            private System.Windows.Forms.Timer highlightTimer;
             private NotifyIcon tray;
+
+            private const int HighlightWidth = 3;
+
+            public void ShowHighlight(Rectangle element, int durationMs)
+            {
+                HideHighlight();
+                Rectangle b = Rectangle.Inflate(element, HighlightWidth, HighlightWidth);
+                highlight.Add(Overlay.Bar(new Rectangle(b.Left, b.Top, b.Width, HighlightWidth), Overlay.HighlightColor));
+                highlight.Add(Overlay.Bar(new Rectangle(b.Left, b.Bottom - HighlightWidth, b.Width, HighlightWidth), Overlay.HighlightColor));
+                highlight.Add(Overlay.Bar(new Rectangle(b.Left, b.Top, HighlightWidth, b.Height), Overlay.HighlightColor));
+                highlight.Add(Overlay.Bar(new Rectangle(b.Right - HighlightWidth, b.Top, HighlightWidth, b.Height), Overlay.HighlightColor));
+                foreach (Form bar in highlight)
+                {
+                    bar.Show();
+                }
+                highlightTimer = new System.Windows.Forms.Timer();
+                highlightTimer.Interval = durationMs;
+                highlightTimer.Tick += delegate { HideHighlight(); };
+                highlightTimer.Start();
+            }
+
+            private void HideHighlight()
+            {
+                if (highlightTimer != null)
+                {
+                    highlightTimer.Stop();
+                    highlightTimer.Dispose();
+                    highlightTimer = null;
+                }
+                foreach (Form bar in highlight)
+                {
+                    bar.Close();
+                    bar.Dispose();
+                }
+                highlight.Clear();
+            }
 
             public ControlWindow()
             {
@@ -2094,6 +4350,8 @@ namespace VibeDeskWindows
             private const int WM_GETMINMAXINFO = 0x0024;
 
             private static readonly Color Orange = Color.FromArgb(255, 140, 0);
+            /// <summary>The `highlight` outline: a blue that stands apart from the orange "in control" border.</summary>
+            public static readonly Color HighlightColor = Color.FromArgb(0, 120, 215);
 
             /// <summary>The size asked for; Windows otherwise widens a thin bar to its minimum window size.</summary>
             private readonly Rectangle wanted;
@@ -2115,8 +4373,13 @@ namespace VibeDeskWindows
 
             public static Overlay Bar(Rectangle bounds)
             {
+                return Bar(bounds, Orange);
+            }
+
+            public static Overlay Bar(Rectangle bounds, Color color)
+            {
                 Overlay bar = new Overlay(bounds);
-                bar.BackColor = Orange;
+                bar.BackColor = color;
                 return bar;
             }
 

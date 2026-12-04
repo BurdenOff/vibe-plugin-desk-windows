@@ -30,14 +30,26 @@ import { existsSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
-/** Error codes the helper may answer with. Anything else reads as DESK_OFFLINE. */
-export type HelperErrorCode = "TARGET_NOT_FOUND" | "DESK_OFFLINE";
+import {
+  type DeskErrorCode,
+  isDeskErrorCode,
+} from "@vibecontrols/plugin-sdk/desk";
+
+/**
+ * Error codes the helper may answer with: any desk contract code. A
+ * version 2 request only ever gets TARGET_NOT_FOUND or DESK_OFFLINE from the
+ * helper, and the backend keeps it that way (see `backend.ts`). Anything
+ * that is not a contract code reads as DESK_OFFLINE.
+ */
+export type HelperErrorCode = DeskErrorCode;
 
 /** A failed request, with the code the desk result should carry. */
 export class HelperError extends Error {
   constructor(
     readonly code: HelperErrorCode,
     message: string,
+    /** Contract v3 `error.detail`, as the helper sent it (v3 requests only). */
+    readonly detail?: Record<string, unknown>,
   ) {
     super(message);
     this.name = "HelperError";
@@ -335,15 +347,17 @@ export class WindowsHelper {
       entry.resolve(reply);
       return;
     }
-    const code =
-      parsed["code"] === "TARGET_NOT_FOUND"
-        ? "TARGET_NOT_FOUND"
-        : "DESK_OFFLINE";
+    const code = isDeskErrorCode(parsed["code"])
+      ? parsed["code"]
+      : "DESK_OFFLINE";
     const message =
       typeof parsed["message"] === "string"
         ? parsed["message"].slice(0, 500)
         : "the Windows desk helper refused the request";
-    entry.reject(new HelperError(code, message));
+    const detail = parsed["detail"];
+    entry.reject(
+      new HelperError(code, message, isRecord(detail) ? detail : undefined),
+    );
   }
 
   private failAll(message: string): void {

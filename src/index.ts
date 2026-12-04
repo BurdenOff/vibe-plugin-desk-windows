@@ -24,6 +24,12 @@
  * Configuration (`vibe config --set <key>=<value>`):
  *   desk-windows.powershell   Windows PowerShell 5.1 for the helper
  *                             (default: %SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe)
+ *   desk-windows.open-apps    comma-separated app names (`notepad,calc`): when
+ *                             set, desk contract v3 `open_app` opens only these,
+ *                             and only these take arguments (default: any
+ *                             registered GUI application that does not run
+ *                             commands, without arguments). Read at start:
+ *                             `vibe restart` after a change.
  */
 import { existsSync, readFileSync } from "node:fs";
 import { dirname, join as joinPath, win32 } from "node:path";
@@ -41,6 +47,7 @@ import { BoundLogger } from "@vibecontrols/plugin-sdk/log";
 
 import { type HelperStarter, WindowsDeskBackend } from "./backend.js";
 import type { HelperEvent, HelperInfo } from "./helper.js";
+import { parseOpenApps } from "./v3.js";
 
 const PLUGIN_NAME = "desk-windows";
 const PLUGIN_PACKAGE_NAME = "@vibecontrols/vibe-plugin-desk-windows";
@@ -56,6 +63,7 @@ interface DeskKillService {
 
 export const DESK_WINDOWS_CONFIG = {
   powershell: "desk-windows.powershell",
+  openApps: "desk-windows.open-apps",
 } as const;
 
 function getPluginVersion(): string {
@@ -170,8 +178,12 @@ export function createDeskWindowsPlugin(
           log.warn(`kill switch pressed on this PC (${event.source})`);
           kill.kill(`windows-${event.source}`);
         };
+        const openApps = parseOpenApps(
+          await host.getConfig?.(DESK_WINDOWS_CONFIG.openApps),
+        );
         const candidate = new WindowsDeskBackend({
           onEvent,
+          ...(openApps.length ? { openApps } : {}),
           ...(powershell ? { powershell } : {}),
           ...(options.env ? { env: options.env } : {}),
           ...(options.start ? { start: options.start } : {}),
@@ -231,9 +243,14 @@ export const createPlugin: VibePluginFactory = createDeskWindowsPlugin();
 export default createPlugin;
 
 export {
+  OPEN_APP_WAIT_MS,
   UNMASKED_WARNING,
   WINDOWS_ACTIONS,
   WINDOWS_LIMITS,
+  WINDOWS_SELECTOR_PLATFORMS,
+  WINDOWS_TARGET_KINDS,
+  WINDOWS_V2_ACTIONS,
+  WINDOWS_V3_ACTIONS,
   type WindowsAppInfo,
   WindowsDeskBackend,
   type WindowsIndicatorState,
@@ -253,3 +270,4 @@ export {
   WindowsUnavailableError,
 } from "./helper.js";
 export { type KeyStroke, parseKeys } from "./keys.js";
+export { isV3Request, parseOpenApps } from "./v3.js";

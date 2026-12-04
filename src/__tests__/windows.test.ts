@@ -24,6 +24,9 @@ import {
   type DeskAction,
   type DeskActResult,
   type DeskGuard,
+  type DeskSelectorTarget,
+  type DeskTreeSnapshot,
+  DESK_CONTRACT_VERSION,
 } from "@vibecontrols/plugin-sdk/desk";
 
 import type { WindowsDeskBackend } from "../backend.js";
@@ -625,5 +628,322 @@ describe.skipIf(!RUN)("the common desk API on a real Windows desktop", () => {
       action: { type: "screenshot" },
     });
     expect(refused.error?.code).toBe("LOCAL_CONSENT_OFF");
+  }, 60_000);
+});
+
+/**
+ * Desk contract v3 (BOFF-18560) against the real helper: selectors by
+ * AutomationId, find, get, the control patterns, windows, open and close app,
+ * highlight, desk-tree-v1 snapshots and the sessions report, on a Windows
+ * Forms fixture whose controls all have names (fixtures/test_app_v3.ps1).
+ */
+describe.skipIf(!RUN)("desk contract v3 on a real Windows desktop", () => {
+  const app = new TestApp("test_app_v3.ps1");
+  let plugin: VibePlugin;
+  let desk: WindowsDeskBackend;
+  let guard: DeskGuard;
+  let step = 0;
+
+  const act = (
+    action: DeskAction,
+    timeoutMs = 30_000,
+  ): Promise<DeskActResult> =>
+    guard.act({
+      deskId: "desk-v3",
+      fencingToken: "1",
+      idempotencyKey: `v3-${++step}`,
+      timeoutMs,
+      action,
+      deskContractVersion: DESK_CONTRACT_VERSION,
+    });
+
+  const target = (path: DeskSelectorTarget["path"]): DeskSelectorTarget => ({
+    by: "selector",
+    app: "powershell.exe",
+    window: { title: "Desk v3 app" },
+    path,
+    platform: "uia",
+  });
+  const byId = (role: string, automationId: string) =>
+    target([{ role, automationId }]);
+
+  beforeAll(async () => {
+    await app.start();
+    const { host, providers } = fakeHost();
+    plugin = createDeskWindowsPlugin()(profile());
+    await plugin.onServerStart?.({}, host);
+    desk = providers.find((p) => p.type === DESK_PROVIDER_TYPE)!
+      .provider as WindowsDeskBackend;
+    guard = createDeskGuard(desk, { workspaceFolder: tempDir("desk-v3-") });
+  }, 90_000);
+
+  afterAll(async () => {
+    await plugin?.onServerStop?.({ reason: "reload" });
+    app.stop();
+  });
+
+  test("capabilities and the session report", async () => {
+    const caps = desk.capabilities();
+    expect(caps.selectorPlatforms).toEqual(["uia"]);
+    expect(caps.targetKinds).toContain("selector");
+    expect(caps.actions).toContain("invoke");
+    const [session] = await desk.sessions();
+    expect(session?.sessionKey).toBe("default");
+    expect(["console", "rdp"]).toContain(session?.kind ?? "none");
+    expect(session?.interactive).toBe(true);
+    expect(session?.locked).toBe(false);
+    expect(session?.width).toBeGreaterThan(0);
+    expect(session?.scale).toBeGreaterThan(0);
+  }, 60_000);
+
+  test("find by AutomationId returns one match whose selector finds it again", async () => {
+    const found = await act({
+      type: "find",
+      target: byId("Button", "pressButton"),
+    });
+    expect(found.error).toBeUndefined();
+    expect(found.matches).toHaveLength(1);
+    const match = found.matches![0]!;
+    expect(match).toMatchObject({
+      role: "Button",
+      name: "Press me",
+      automationId: "pressButton",
+      enabled: true,
+      visible: true,
+    });
+    expect(match.bounds.w).toBeGreaterThan(0);
+    expect(match.selector?.platform).toBe("uia");
+    expect(match.selector?.app?.toLowerCase()).toBe("powershell.exe");
+    const again = await act({ type: "find", target: match.selector! });
+    expect(again.matches?.map((m) => m.automationId)).toEqual(["pressButton"]);
+    const none = await act({
+      type: "find",
+      target: byId("Button", "noSuchButton"),
+    });
+    expect(none).toMatchObject({ ok: true, matches: [], truncated: false });
+  }, 60_000);
+
+  test("invoke presses the button through UI Automation", async () => {
+    app.clear();
+    expect(
+      (await act({ type: "invoke", target: byId("Button", "pressButton") })).ok,
+    ).toBe(true);
+    await app.waitFor((e) => e.event === "pressed");
+  }, 60_000);
+
+  test("set_value and get value on the Name field; a password field is refused", async () => {
+    app.clear();
+    const nameBox = byId("Edit", "nameBox");
+    expect(
+      (await act({ type: "set_value", target: nameBox, value: "hello v3" })).ok,
+    ).toBe(true);
+    await app.waitFor((e) => e.event === "text" && e["text"] === "hello v3");
+    expect(
+      await act({ type: "get", target: nameBox, what: "value" }),
+    ).toMatchObject({
+      ok: true,
+      value: "hello v3",
+    });
+    expect(
+      await act({ type: "get", target: nameBox, what: "name" }),
+    ).toMatchObject({
+      ok: true,
+      value: "Name",
+    });
+    const secret = await act({
+      type: "set_value",
+      target: byId("Edit", "secretBox"),
+      value: "hunter2",
+    });
+    expect(secret.error?.code).toBe("UNSUPPORTED_ON_DESK");
+    expect(secret.error?.detail?.["reason"]).toBe("password_field");
+    expect(
+      (
+        await act({
+          type: "get",
+          target: byId("Edit", "secretBox"),
+          what: "value",
+        })
+      ).value,
+    ).toBeNull();
+  }, 60_000);
+
+  test("toggle, select and expand change the controls and get state reads them", async () => {
+    app.clear();
+    const agree = byId("CheckBox", "agreeBox");
+    expect(
+      await act({ type: "toggle", target: agree, state: "on" }),
+    ).toMatchObject({
+      ok: true,
+      value: "on",
+    });
+    expect((await app.waitFor((e) => e.event === "checked")).checked).toBe(
+      true,
+    );
+    expect(
+      (await act({ type: "get", target: agree, what: "state" })).value,
+    ).toMatchObject({
+      checked: "on",
+      enabled: "true",
+    });
+
+    const size = byId("ComboBox", "sizeBox");
+    expect(
+      (await act({ type: "select", target: size, item: "Large" })).ok,
+    ).toBe(true);
+    expect(
+      (await act({ type: "get", target: size, what: "value" })).value,
+    ).toBe("Large");
+    const missing = await act({ type: "select", target: size, item: "Huge" });
+    expect(missing.error?.code).toBe("TARGET_NOT_FOUND");
+    expect(missing.error?.detail?.["matches"]).toBe(0);
+
+    const folder = target([
+      { role: "Tree", automationId: "folderTree" },
+      { role: "TreeItem", name: "Folder" },
+    ]);
+    expect((await act({ type: "expand", target: folder })).ok).toBe(true);
+    expect(
+      (await act({ type: "get", target: folder, what: "state" })).value,
+    ).toMatchObject({
+      expanded: "expanded",
+    });
+    expect(
+      (await act({ type: "expand", target: folder, state: "collapsed" })).ok,
+    ).toBe(true);
+  }, 60_000);
+
+  test("two matches, a disabled button and a missing pattern are refused, and nothing is done", async () => {
+    const twins = await act({
+      type: "invoke",
+      target: target([{ role: "Button", name: "Twin" }]),
+    });
+    expect(twins.error?.code).toBe("TARGET_NOT_FOUND");
+    expect(twins.error?.detail?.["matches"]).toBe(2);
+    expect(twins.error?.detail?.["candidates"]).toHaveLength(2);
+    const second = await act({
+      type: "find",
+      target: target([{ role: "Button", name: "Twin", index: 1 }]),
+    });
+    expect(second.matches?.map((m) => m.automationId)).toEqual(["twinB"]);
+    const disabled = await act({
+      type: "invoke",
+      target: byId("Button", "laterButton"),
+    });
+    expect(disabled.error?.code).toBe("TARGET_NOT_FOUND");
+    expect(disabled.error?.detail?.["reason"]).toBe("disabled");
+    const noInvoke = await act({
+      type: "invoke",
+      target: byId("Edit", "nameBox"),
+    });
+    expect(noInvoke.error?.code).toBe("UNSUPPORTED_ON_DESK");
+  }, 60_000);
+
+  test("a text target resolves in the window in front", async () => {
+    expect(
+      (
+        await act({
+          type: "focus_window",
+          app: "powershell",
+          title: "Desk v3 app",
+        })
+      ).ok,
+    ).toBe(true);
+    app.clear();
+    expect(
+      (await act({ type: "invoke", target: { by: "text", text: "Press me" } }))
+        .ok,
+    ).toBe(true);
+    await app.waitFor((e) => e.event === "pressed");
+  }, 60_000);
+
+  test("list_windows, window_state and highlight", async () => {
+    const listed = await act({ type: "list_windows", app: "powershell" });
+    expect(listed.windows?.some((w) => w.title === "Desk v3 app")).toBe(true);
+    const minimized = await act({
+      type: "window_state",
+      app: "powershell",
+      title: "Desk v3 app",
+      state: "minimized",
+    });
+    expect(minimized.windows?.[0]?.state).toBe("minimized");
+    const restored = await act({
+      type: "window_state",
+      app: "powershell",
+      title: "Desk v3 app",
+      state: "normal",
+    });
+    expect(restored.windows?.[0]?.state).toBe("normal");
+    const lit = await act({
+      type: "highlight",
+      target: byId("Button", "pressButton"),
+      durationMs: 300,
+    });
+    expect(lit.matches?.[0]?.automationId).toBe("pressButton");
+  }, 60_000);
+
+  test("snapshot with a scope answers desk-tree-v1", async () => {
+    const result = await act({
+      type: "snapshot",
+      scope: { app: "powershell", title: "Desk v3 app" },
+      maxNodes: 200,
+    });
+    expect(result.error).toBeUndefined();
+    const tree = result.snapshot as DeskTreeSnapshot;
+    expect(tree.format).toBe("desk-tree-v1");
+    expect(tree.window?.title).toBe("Desk v3 app");
+    const root = tree.nodes[0]!;
+    expect(root.depth).toBe(0);
+    const button = tree.nodes.find((n) => n.automationId === "pressButton");
+    expect(button?.depth).toBe(1);
+    expect(button?.parentRef).toBe(root.ref);
+    expect(
+      tree.nodes.some((n) => n.automationId === "secretBox" && n.value),
+    ).toBe(false);
+    // Tree refs are live: invoke the button by its ref.
+    app.clear();
+    expect(
+      (await act({ type: "invoke", target: { by: "ref", ref: button!.ref } }))
+        .ok,
+    ).toBe(true);
+    await app.waitFor((e) => e.event === "pressed");
+  }, 60_000);
+
+  test("open_app opens a registered application and close_app closes it politely", async () => {
+    const opened = await act({ type: "open_app", app: "notepad" }, 30_000);
+    expect(opened.error).toBeUndefined();
+    expect(opened.windows?.length).toBeGreaterThan(0);
+    expect(opened.windows?.[0]?.processName?.toLowerCase()).toBe("notepad");
+    const closed = await act({ type: "close_app", app: "notepad" });
+    expect(closed.ok).toBe(true);
+    expect(closed.text).toContain("closed");
+    const switches = await act({
+      type: "open_app",
+      app: "notepad",
+      args: ["/A"],
+    });
+    expect(switches.error?.code).toBe("SHELL_NOT_ALLOWED");
+    expect(switches.error?.detail?.["reason"]).toBe("arguments_need_open_apps");
+    const consoleProgram = await act({ type: "open_app", app: "ping" });
+    expect(consoleProgram.error?.code).toBe("SHELL_NOT_ALLOWED");
+    expect(consoleProgram.error?.detail?.["reason"]).toBe("console_program");
+    const shell = await act({ type: "open_app", app: "cmd" });
+    expect(shell.error?.code).toBe("SHELL_NOT_ALLOWED");
+    const ps = await act({ type: "open_app", app: "powershell.exe" });
+    expect(ps.error?.code).toBe("SHELL_NOT_ALLOWED");
+    const unknown = await act({ type: "open_app", app: "no-such-app-18560" });
+    expect(unknown.error?.code).toBe("TARGET_NOT_FOUND");
+  }, 90_000);
+
+  test("a version 2 caller of the same desk keeps the version 2 codes", async () => {
+    const v2 = await guard.act({
+      deskId: "desk-v3",
+      fencingToken: "1",
+      idempotencyKey: `v2-${++step}`,
+      timeoutMs: 20_000,
+      action: { type: "invoke", target: byId("Button", "laterButton") },
+    });
+    expect(v2.error?.code).toBe("TARGET_NOT_FOUND");
+    expect(v2.error?.detail).toBeUndefined();
   }, 60_000);
 });
