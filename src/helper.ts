@@ -14,10 +14,12 @@
  *   agent  -> `{"id":1,"op":"click",...}`;
  *   helper -> `{"id":1,"ok":true,...}` or
  *             `{"id":1,"ok":false,"code":"TARGET_NOT_FOUND","message":"..."}`;
- *   helper -> `{"event":"kill","source":"hotkey"}` or
- *             `{"event":"notice","message":"..."}` at any time, without an id:
+ *   helper -> `{"event":"kill","source":"hotkey"}`,
+ *             `{"event":"notice","message":"..."}` or
+ *             `{"event":"input","kind":"pointer"}` at any time, without an id:
  *             the person pressed the kill hotkey or "Stop Steward" in the tray
- *             menu, or something they should know (see {@link HelperEvent}).
+ *             menu, something they should know, or (while `watch_input` is
+ *             on) their own mouse or keyboard input (see {@link HelperEvent}).
  *
  * Requests run one at a time, in order. A request whose signal aborts is
  * answered at once with an error; if the helper has not answered it within
@@ -90,6 +92,14 @@ export type HelperEvent =
       /** Something the person should know, for example a taken kill hotkey. */
       event: "notice";
       message: string;
+    }
+  | {
+      /**
+       * The person's own input while `watch_input` is on (S-16567). Injected
+       * input, this helper's own included, is never reported.
+       */
+      event: "input";
+      kind: "pointer" | "keyboard";
     };
 
 /** The event in a protocol line, or null when the line is not one. */
@@ -104,6 +114,12 @@ export function parseHelperEvent(
   }
   if (line["event"] === "notice" && typeof line["message"] === "string") {
     return { event: "notice", message: line["message"].slice(0, 500) };
+  }
+  if (
+    line["event"] === "input" &&
+    (line["kind"] === "pointer" || line["kind"] === "keyboard")
+  ) {
+    return { event: "input", kind: line["kind"] };
   }
   return null;
 }

@@ -35,6 +35,13 @@
  * Ctrl+Alt+Shift+K; the hotkey and the tray menu arrive as helper events
  * (`onEvent`), and the plugin presses the meta's kill switch.
  *
+ * `onUserInput` (S-16567) reports the person's own mouse and keyboard input
+ * to the desk meta, which pauses a session on it when the person's
+ * pause-on-input setting is on. While anyone subscribes, the helper holds
+ * low-level input hooks that ignore injected input (`LLMHF_INJECTED`,
+ * `LLKHF_INJECTED`): this desk's own `SendInput` and a live-view takeover
+ * never count as the person's.
+ *
  * There is one screen, so every desk id served by one backend shares it.
  *
  * Desk contract v3 (BOFF-18560): `capabilities()` reports the actions, the
@@ -218,6 +225,11 @@ export interface WindowsAppInfo {
   bundleId?: string;
 }
 
+/** The person's own input, as the desk meta's `onUserInput` hook reports it. */
+export interface WindowsUserInput {
+  kind: "pointer" | "keyboard";
+}
+
 /** What the desk meta asks the indicator to show; null hides it. */
 export interface WindowsIndicatorState {
   stewardId: string;
@@ -293,6 +305,10 @@ export class WindowsDeskBackend implements DeskBackend {
   private helperStarts = 0;
   /** Whether UI Automation loaded in the last helper; it does not change across restarts. */
   private lastUia: boolean | null = null;
+  /** The desk meta's `onUserInput` listeners (S-16567). */
+  private readonly inputListeners = new Set<
+    (input: WindowsUserInput) => void
+  >();
 
   constructor(private readonly options: WindowsDeskOptions = {}) {
     this.env = deskEnv(options.env ?? process.env);
@@ -439,6 +455,46 @@ export class WindowsDeskBackend implements DeskBackend {
     });
   }
 
+  /**
+   * Hear about the person's own mouse and keyboard input (S-16567). The
+   * helper watches only while someone listens; injected input is never
+   * reported. Returns the function that stops listening.
+   */
+  onUserInput(listener: (input: WindowsUserInput) => void): () => void {
+    const first = this.inputListeners.size === 0;
+    this.inputListeners.add(listener);
+    if (first) this.sendWatch();
+    return () => {
+      if (!this.inputListeners.delete(listener)) return;
+      if (this.inputListeners.size === 0) this.sendWatch();
+    };
+  }
+
+  /** Tell the helper whether to watch; a restarted helper is told again. */
+  private sendWatch(): void {
+    if (this.closed) return;
+    const on = this.inputListeners.size > 0;
+    void this.ensureHelper()
+      .then((helper) => helper.request("watch_input", { on }))
+      .catch(() => {
+        /* the helper is down; a restarted one is told again */
+      });
+  }
+
+  private onHelperEvent(event: HelperEvent): void {
+    if (event.event === "input") {
+      for (const listener of [...this.inputListeners]) {
+        try {
+          listener({ kind: event.kind });
+        } catch {
+          // One listener's failure must not hide the input from another.
+        }
+      }
+      return;
+    }
+    this.options.onEvent?.(event);
+  }
+
   private async sendIndicator(): Promise<void> {
     const helper = await this.ensureHelper();
     await helper.request("indicator", {
@@ -488,7 +544,7 @@ export class WindowsDeskBackend implements DeskBackend {
         ...(this.options.abortGraceMs !== undefined
           ? { abortGraceMs: this.options.abortGraceMs }
           : {}),
-        ...(this.options.onEvent ? { onEvent: this.options.onEvent } : {}),
+        onEvent: (event) => this.onHelperEvent(event),
       })
         .then((helper) => {
           if (this.closed) {
@@ -512,6 +568,12 @@ export class WindowsDeskBackend implements DeskBackend {
               .catch(() => {
                 /* reported by the next action */
               });
+          }
+          // Likewise the input watch, so a pause on input still works.
+          if (this.helperStarts > 1 && this.inputListeners.size > 0) {
+            void helper.request("watch_input", { on: true }).catch(() => {
+              /* reported by the next action */
+            });
           }
           return helper;
         })
