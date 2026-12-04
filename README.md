@@ -96,7 +96,7 @@ Starting PowerShell costs one to three seconds, so it happens once. A helper tha
 **What Windows does not allow.**
 
 - Input to windows of programs running as administrator, or as another user, is blocked by Windows (UIPI). Windows drops such input without an error, so the helper compares the target's integrity level with its own first: a click, scroll or typing aimed at such a window, and keys or text while such a window is in front, are refused.
-- Nothing can be seen or driven while a UAC prompt or the lock screen (the secure desktop) is showing. The helper checks the input desktop before every screen action.
+- Nothing can be seen or driven while a UAC prompt or the lock screen is showing. Before every screen action the helper checks the input desktop (the secure desktop) and the session's lock state (`WTSSessionInfoEx`): Windows 10 and Server 2016 onwards show the lock screen on the user's desktop, so the input desktop alone does not reveal it.
 
 Both return `DESK_OFFLINE`; they are not silently ignored, and nothing is reported as done that did not happen. The agent never elevates: it runs as the signed-in person, so a UAC prompt is the person's to answer.
 
