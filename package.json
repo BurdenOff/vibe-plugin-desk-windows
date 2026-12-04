@@ -34,10 +34,10 @@
     "@vibecontrols/plugin-sdk": "2026.1125.1"
   },
   "devDependencies": {
-    "@burdenoff/toolchain": "2026.1107.14",
+    "@burdenoff/toolchain": "2026.1123.1",
     "@types/bun": "^1.4.4",
     "eslint": "^9.39.5",
-    "knip": "^6.44.1",
+    "knip": "^6.49.0",
     "rimraf": "^6.1.4",
     "typescript": "6.0.3"
   },
