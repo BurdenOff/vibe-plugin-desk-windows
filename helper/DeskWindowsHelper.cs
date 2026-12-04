@@ -31,8 +31,9 @@
 // Desk contract v3 operations (BOFF-18560), sent with "v3": true so they get
 // the v3 error codes and an error "detail"; see the "Desk contract v3"
 // section below: find, get, invoke, set_value, toggle, select, expand,
-// list_windows, open_app, close_app, window_state, highlight, tree (snapshot
-// with options, desk-tree-v1) and sessions. A version 2 request (no "v3")
+// list_windows, open_app (then launch_windows, which the backend polls for
+// the new window), close_app, window_state, highlight, tree (snapshot with
+// options, desk-tree-v1) and sessions. A version 2 request (no "v3")
 // gets exactly the codes it got before.
 //
 // Events the helper sends on its own, without an id (BOFF-16566):
@@ -567,6 +568,7 @@ namespace VibeDeskWindows
                     case "expand": reply = OpExpand(request); break;
                     case "list_windows": reply = OpListWindows(request); break;
                     case "open_app": reply = OpOpenApp(request); break;
+                    case "launch_windows": reply = OpLaunchWindows(request); break;
                     case "close_app": reply = OpCloseApp(request); break;
                     case "window_state": reply = OpWindowState(request); break;
                     case "highlight": reply = OpHighlight(request); break;
@@ -2141,15 +2143,21 @@ namespace VibeDeskWindows
         private const int MaxTreeNodes = 5000;
         private const int DefaultTreeNodes = 2000;
         private const int MaxTreeDepth = 64;
-        private const int TreeBudgetMs = 20000;
+        /// <summary>
+        /// Longest a tree snapshot walks before it answers `truncated`. Kept
+        /// short: requests queue behind it, and the backend gives up on a
+        /// helper that stops answering for a few seconds.
+        /// </summary>
+        private const int TreeBudgetMs = 3000;
         private const int MaxHighlightMs = 3000;
         private const int DefaultHighlightMs = 1000;
-        private const int DefaultOpenWaitMs = 10000;
-        private const int MaxOpenWaitMs = 30000;
         private const int MaxArgs = 16;
         private const int MaxArgChars = 1024;
         private const int MaxSetValue = 10000;
-        private const int CloseWaitMs = 3000;
+        private const int CloseWaitMs = 1000;
+        /// <summary>How long one open_app or launch_windows request looks for the new window.</summary>
+        private const int LaunchLookMs = 750;
+        private const int MaxLaunches = 8;
 
         /// <summary>True while a contract v3 request is handled: v3 codes and error.detail.</summary>
         private static bool v3;
@@ -2980,16 +2988,31 @@ namespace VibeDeskWindows
             }
         }
 
+        /// <summary>
+        /// v3 refs carry the generation of the find or tree that made them
+        /// ("g7e3"), so a ref from an earlier snapshot or find never names a
+        /// different element after the refs were replaced: it is unknown, and
+        /// the action is refused TARGET_NOT_FOUND. (Version 2 snapshots keep
+        /// their "e1", "e2", ... refs.)
+        /// </summary>
+        private static int refGeneration;
+
+        private static string NextGeneration()
+        {
+            refGeneration++;
+            return "g" + refGeneration.ToString(System.Globalization.CultureInfo.InvariantCulture);
+        }
+
+        private static string RefName(string generation, int number)
+        {
+            return generation + "e" + number.ToString(System.Globalization.CultureInfo.InvariantCulture);
+        }
+
         /// <summary>A fresh ref for an element, added to the current refs (highlight does not reset them).</summary>
         private static string AddRef(RefEntry entry)
         {
-            int number = refs.Count + 1;
-            string reference = "e" + number.ToString(System.Globalization.CultureInfo.InvariantCulture);
-            while (refs.ContainsKey(reference))
-            {
-                number++;
-                reference = "e" + number.ToString(System.Globalization.CultureInfo.InvariantCulture);
-            }
+            string generation = NextGeneration();
+            string reference = generation + "h1";
             refs[reference] = entry;
             return reference;
         }
@@ -3010,9 +3033,10 @@ namespace VibeDeskWindows
             List<RefEntry> found = ResolveAll(GetMap(request, "target"), max + 1);
             Dictionary<string, RefEntry> nextRefs = new Dictionary<string, RefEntry>();
             List<object> matches = new List<object>();
+            string generation = NextGeneration();
             for (int i = 0; i < found.Count && i < max; i++)
             {
-                string reference = "e" + (i + 1).ToString(System.Globalization.CultureInfo.InvariantCulture);
+                string reference = RefName(generation, i + 1);
                 nextRefs[reference] = found[i];
                 matches.Add(MatchOf(found[i], reference, true));
             }
@@ -3715,6 +3739,22 @@ namespace VibeDeskWindows
             return quoted.ToString();
         }
 
+        /// <summary>An application open_app started, for the window lookups that follow.</summary>
+        private class Launch
+        {
+            public HashSet<IntPtr> Before;
+            public uint Pid;
+            public string ProcessName;
+        }
+
+        private static readonly Dictionary<string, Launch> launches = new Dictionary<string, Launch>();
+        private static int launchSerial;
+
+        /// <summary>
+        /// Starts a registered application and looks for its window for a
+        /// moment. The backend asks again with launch_windows (short calls),
+        /// so the helper never blocks other requests while an app is slow.
+        /// </summary>
         private static Dictionary<string, object> OpOpenApp(Dictionary<string, object> request)
         {
             string app = GetString(request, "app");
@@ -3736,28 +3776,26 @@ namespace VibeDeskWindows
                     args.Add(arg);
                 }
             }
-            string waitForTitle = GetString(request, "waitForTitle");
-            int waitMs = Math.Max(0, Math.Min(MaxOpenWaitMs, GetInt(request, "waitMs", DefaultOpenWaitMs)));
             LaunchSpec spec = ResolveApp(app);
-            object switchesFlag;
-            bool allowSwitches = request.TryGetValue("allowSwitches", out switchesFlag) && switchesFlag is bool && (bool)switchesFlag;
-            foreach (string arg in args)
+            object argsFlag;
+            bool allowArgs = request.TryGetValue("allowArgs", out argsFlag) && argsFlag is bool && (bool)argsFlag;
+            if (args.Count > 0 && !allowArgs)
             {
-                // Program switches can start other programs (Chromium's
-                // --renderer-cmd-prefix, say), so they pass only for an app
-                // the person listed in desk-windows.open-apps. Files and URLs pass.
-                if (!allowSwitches && (arg.StartsWith("-", StringComparison.Ordinal) || arg.StartsWith("/", StringComparison.Ordinal)))
-                {
-                    throw new OpException("SHELL_NOT_ALLOWED",
-                        "open_app passes program switches (" + Clip(arg, 30) + ") only to apps listed in desk-windows.open-apps",
-                        Detail("reason", "switch_argument"));
-                }
+                // An argument can make an application run a program or a
+                // script (a browser's command prefix switch, a script host
+                // given a script file) or reach a remote share. Arguments
+                // therefore pass only to an app the person listed in
+                // desk-windows.open-apps.
+                throw new OpException("SHELL_NOT_ALLOWED",
+                    "open_app passes arguments only to apps listed in desk-windows.open-apps on this machine",
+                    Detail("reason", "arguments_need_open_apps"));
             }
 
-            HashSet<IntPtr> before = new HashSet<IntPtr>();
+            Launch launch = new Launch();
+            launch.Before = new HashSet<IntPtr>();
             foreach (WindowInfo window in TopLevelWindows())
             {
-                before.Add(window.Handle);
+                launch.Before.Add(window.Handle);
             }
             StringBuilder line = new StringBuilder(spec.Arguments.Trim());
             foreach (string arg in args)
@@ -3792,13 +3830,42 @@ namespace VibeDeskWindows
                 }
                 throw new OpException("DESK_OFFLINE", "cannot start " + Clip(Path.GetFileName(spec.Exe), 60) + ": " + Clip(ex.Message, 120));
             }
-            uint pid = started == null ? 0 : (uint)started.Id;
-            string processName = AppName(Path.GetFileName(spec.Exe));
+            launch.Pid = started == null ? 0 : (uint)started.Id;
+            launch.ProcessName = AppName(Path.GetFileName(spec.Exe));
             if (started != null)
             {
                 started.Dispose();
             }
+            launchSerial++;
+            string launchId = "l" + launchSerial.ToString(System.Globalization.CultureInfo.InvariantCulture);
+            if (launches.Count >= MaxLaunches)
+            {
+                launches.Clear();
+            }
+            launches[launchId] = launch;
+            Dictionary<string, object> reply = Reply("windows", LaunchWindows(launch, GetString(request, "waitForTitle")));
+            reply["launchId"] = launchId;
+            return reply;
+        }
 
+        /// <summary>The new windows of an earlier open_app (one short look).</summary>
+        private static Dictionary<string, object> OpLaunchWindows(Dictionary<string, object> request)
+        {
+            Launch launch;
+            if (!launches.TryGetValue(GetString(request, "launchId") ?? "", out launch))
+            {
+                throw new OpException("TARGET_NOT_FOUND", "no such open_app launch");
+            }
+            return Reply("windows", LaunchWindows(launch, GetString(request, "waitForTitle")));
+        }
+
+        /// <summary>
+        /// Windows that appeared since the launch: titled `waitForTitle`
+        /// (case-insensitive part) when given, else of the started program.
+        /// Looks for at most LaunchLookMs.
+        /// </summary>
+        private static List<object> LaunchWindows(Launch launch, string waitForTitle)
+        {
             List<object> windows = new List<object>();
             Stopwatch clock = Stopwatch.StartNew();
             for (;;)
@@ -3806,29 +3873,24 @@ namespace VibeDeskWindows
                 IntPtr foreground = ForegroundRoot();
                 foreach (WindowInfo window in TopLevelWindows())
                 {
-                    if (before.Contains(window.Handle) || window.Title.Length == 0 || window.Tool)
+                    if (launch.Before.Contains(window.Handle) || window.Title.Length == 0 || window.Tool)
                     {
                         continue;
                     }
-                    bool ours = window.Pid == pid || string.Equals(window.App, processName, StringComparison.OrdinalIgnoreCase);
+                    bool ours = window.Pid == launch.Pid
+                        || string.Equals(window.App, launch.ProcessName, StringComparison.OrdinalIgnoreCase);
                     bool titled = waitForTitle != null && window.Title.IndexOf(waitForTitle, StringComparison.OrdinalIgnoreCase) >= 0;
                     if (waitForTitle != null ? titled : ours)
                     {
                         windows.Add(WindowOf(window, foreground));
                     }
                 }
-                if (windows.Count > 0 || clock.ElapsedMilliseconds >= waitMs)
+                if (windows.Count > 0 || clock.ElapsedMilliseconds >= LaunchLookMs)
                 {
-                    break;
+                    return windows;
                 }
                 Thread.Sleep(100);
             }
-            if (windows.Count == 0 && waitForTitle != null)
-            {
-                throw new OpException("TIMEOUT",
-                    Clip(Path.GetFileName(spec.Exe), 60) + " started, but no window titled " + Clip(waitForTitle, 60) + " appeared in " + waitMs + " ms");
-            }
-            return Reply("windows", windows);
         }
 
         // ------------------------------------------------------------------
@@ -3923,6 +3985,7 @@ namespace VibeDeskWindows
             CacheRequest cache = MatchCache();
             Dictionary<string, RefEntry> nextRefs = new Dictionary<string, RefEntry>();
             List<object> nodes = new List<object>();
+            string generation = NextGeneration();
             Stopwatch clock = Stopwatch.StartNew();
             foreach (RefEntry root in roots)
             {
@@ -3953,7 +4016,7 @@ namespace VibeDeskWindows
                     KeyValuePair<AutomationElement, KeyValuePair<int, string>> item = stack.Pop();
                     AutomationElement element = item.Key;
                     int depth = item.Value.Key;
-                    string reference = "e" + (nodes.Count + 1).ToString(System.Globalization.CultureInfo.InvariantCulture);
+                    string reference = RefName(generation, nodes.Count + 1);
                     Dictionary<string, object> node = new Dictionary<string, object>();
                     node["ref"] = reference;
                     try

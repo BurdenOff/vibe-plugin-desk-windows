@@ -155,6 +155,30 @@ export const WINDOWS_SELECTOR_PLATFORMS = [
 /** How long `open_app` waits for the application's window. */
 export const OPEN_APP_WAIT_MS = 10_000;
 
+/**
+ * Pause between `open_app` window lookups. Each lookup is a short helper
+ * request, so other requests (the app allow list check, live view frames)
+ * are answered while an application is slow to show its window.
+ */
+export const OPEN_APP_POLL_MS = 250;
+
+/** Waits `ms`, or less when `signal` aborts. */
+function pause(ms: number, signal: AbortSignal): Promise<void> {
+  return new Promise((resolve) => {
+    if (signal.aborted) {
+      resolve();
+      return;
+    }
+    const done = () => {
+      clearTimeout(timer);
+      signal.removeEventListener("abort", done);
+      resolve();
+    };
+    const timer = setTimeout(done, ms);
+    signal.addEventListener("abort", done, { once: true });
+  });
+}
+
 /** Mirrors the limits in helper/DeskWindowsHelper.cs. */
 export const WINDOWS_LIMITS = {
   maxElements: 500,
@@ -180,7 +204,8 @@ export interface WindowsDeskOptions {
   onEvent?: (event: HelperEvent) => void;
   /**
    * The machine's local `desk-windows.open-apps` list (lower case, no
-   * `.exe`). Non-empty: `open_app` opens only these apps.
+   * `.exe`). Non-empty: `open_app` opens only these apps, and only these
+   * take arguments.
    */
   openApps?: readonly string[];
 }
@@ -266,6 +291,8 @@ export class WindowsDeskBackend implements DeskBackend {
   /** The indicator the meta last asked for; a restarted helper shows it again. */
   private indicator: WindowsIndicatorState | null = null;
   private helperStarts = 0;
+  /** Whether UI Automation loaded in the last helper; it does not change across restarts. */
+  private lastUia: boolean | null = null;
 
   constructor(private readonly options: WindowsDeskOptions = {}) {
     this.env = deskEnv(options.env ?? process.env);
@@ -297,8 +324,8 @@ export class WindowsDeskBackend implements DeskBackend {
    * point and window targets and the window-message actions are offered.
    */
   capabilities(): DeskProviderCapabilities {
-    const info = this.helper?.alive ? this.helper.info : null;
-    if (info && !info.uia) {
+    // While the helper restarts, the last helper's answer still holds.
+    if (this.lastUia === false) {
       return {
         actions: [...WINDOWS_V2_ACTIONS, ...NO_UIA_V3_ACTIONS],
         targetKinds: ["point", "window"],
@@ -470,6 +497,7 @@ export class WindowsDeskBackend implements DeskBackend {
           }
           this.helper = helper;
           this.helperStarts += 1;
+          this.lastUia = helper.info.uia;
           // A helper that restarted (it died, or hung behind an application)
           // shows the indicator again before any action, so the person never
           // loses sight of who is in control.
@@ -503,8 +531,9 @@ export class WindowsDeskBackend implements DeskBackend {
       const refused = unresolvable(target);
       if (refused) return refused;
     }
-    // An app on the machine's own open-apps list may also take program
-    // switches; without a list, open_app passes files and URLs only.
+    // Only an app on the machine's own open-apps list takes arguments (the
+    // helper refuses them otherwise): an argument can make an application
+    // run another program or reach a remote share.
     let listedApp = false;
     if (action.type === "open_app" && this.options.openApps?.length) {
       const name = action.app
@@ -629,16 +658,37 @@ export class WindowsDeskBackend implements DeskBackend {
       }
 
       case "open_app": {
+        const title =
+          action.waitForTitle !== undefined
+            ? { waitForTitle: action.waitForTitle }
+            : {};
         const reply = await call("open_app", {
           app: action.app,
           ...(action.args ? { args: action.args } : {}),
-          ...(action.waitForTitle !== undefined
-            ? { waitForTitle: action.waitForTitle }
-            : {}),
-          waitMs: OPEN_APP_WAIT_MS,
-          allowSwitches: listedApp,
+          ...title,
+          allowArgs: listedApp,
         });
-        return { ok: true, windows: asWindows(reply["windows"]) };
+        let windows = asWindows(reply["windows"]);
+        const launchId = reply["launchId"];
+        const deadline = Date.now() + OPEN_APP_WAIT_MS;
+        while (
+          windows.length === 0 &&
+          typeof launchId === "string" &&
+          Date.now() < deadline &&
+          !signal.aborted
+        ) {
+          await pause(OPEN_APP_POLL_MS, signal);
+          if (signal.aborted) break;
+          const again = await call("launch_windows", { launchId, ...title });
+          windows = asWindows(again["windows"]);
+        }
+        if (windows.length === 0 && action.waitForTitle !== undefined) {
+          return fail(
+            "TIMEOUT",
+            `${action.app} started, but no window titled ${action.waitForTitle} appeared`,
+          );
+        }
+        return { ok: true, windows };
       }
 
       case "window_state": {

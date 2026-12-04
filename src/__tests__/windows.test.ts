@@ -923,7 +923,7 @@ describe.skipIf(!RUN)("desk contract v3 on a real Windows desktop", () => {
       args: ["/A"],
     });
     expect(switches.error?.code).toBe("SHELL_NOT_ALLOWED");
-    expect(switches.error?.detail?.["reason"]).toBe("switch_argument");
+    expect(switches.error?.detail?.["reason"]).toBe("arguments_need_open_apps");
     const consoleProgram = await act({ type: "open_app", app: "ping" });
     expect(consoleProgram.error?.code).toBe("SHELL_NOT_ALLOWED");
     expect(consoleProgram.error?.detail?.["reason"]).toBe("console_program");

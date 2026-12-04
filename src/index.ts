@@ -25,9 +25,11 @@
  *   desk-windows.powershell   Windows PowerShell 5.1 for the helper
  *                             (default: %SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe)
  *   desk-windows.open-apps    comma-separated app names (`notepad,calc`): when
- *                             set, desk contract v3 `open_app` opens only these
- *                             (default: any registered application that is
- *                             not a command runner)
+ *                             set, desk contract v3 `open_app` opens only these,
+ *                             and only these take arguments (default: any
+ *                             registered GUI application that does not run
+ *                             commands, without arguments). Read at start:
+ *                             `vibe restart` after a change.
  */
 import { existsSync, readFileSync } from "node:fs";
 import { dirname, join as joinPath, win32 } from "node:path";

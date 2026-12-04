@@ -20,7 +20,6 @@ import {
 
 import {
   type HelperStarter,
-  OPEN_APP_WAIT_MS,
   WINDOWS_ACTIONS,
   WINDOWS_V2_ACTIONS,
   WindowsDeskBackend,
@@ -148,6 +147,8 @@ describe("capabilities and sessions", () => {
       "ui-automation",
     ]);
     await backend.close();
+    // The answer holds while the helper is down: UI Automation does not come back by itself.
+    expect(backend.capabilities().targetKinds).toEqual(["point", "window"]);
   });
 
   test("sessions reports the one session the agent runs in", async () => {
@@ -416,10 +417,18 @@ describe("v3 targets and actions", () => {
     const opened = await run(backend, {
       type: "open_app",
       app: "notepad",
-      args: ["C:\\notes\\a b.txt"],
       waitForTitle: "Notepad",
     });
     expect(opened.windows).toHaveLength(1);
+    const withArgs = await run(backend, {
+      type: "open_app",
+      app: "notepad",
+      args: ["C:\\notes\\a b.txt"],
+    });
+    expect(withArgs.error).toMatchObject({
+      code: "SHELL_NOT_ALLOWED",
+      detail: { reason: "arguments_need_open_apps" },
+    });
     expect(
       await run(backend, { type: "close_app", app: "notepad", title: "x" }),
     ).toEqual({
@@ -429,10 +438,8 @@ describe("v3 targets and actions", () => {
     expect(requests.find((r) => r["op"] === "open_app")).toEqual({
       op: "open_app",
       app: "notepad",
-      args: ["C:\\notes\\a b.txt"],
       waitForTitle: "Notepad",
-      waitMs: OPEN_APP_WAIT_MS,
-      allowSwitches: false,
+      allowArgs: false,
       v3: true,
     });
     expect(requests.find((r) => r["op"] === "close_app")).toMatchObject({
@@ -467,14 +474,77 @@ describe("v3 targets and actions", () => {
     await open.close();
   });
 
-  test("only an app on the local open-apps list may take program switches", async () => {
+  test("only an app on the local open-apps list takes arguments", async () => {
     const requests: Array<Record<string, unknown>> = [];
     const backend = recording(requests, ["notepad"]);
     expect(
       (await run(backend, { type: "open_app", app: "Notepad", args: ["/A"] }))
         .ok,
     ).toBe(true);
-    expect(requests[0]).toMatchObject({ allowSwitches: true, args: ["/A"] });
+    expect(requests[0]).toMatchObject({ allowArgs: true, args: ["/A"] });
+    await backend.close();
+  });
+
+  test("open_app keeps looking for a slow window in short helper requests", async () => {
+    const requests: Array<Record<string, unknown>> = [];
+    const start: HelperStarter = async (options) => {
+      const helper = await fakeStarter("ready", [], { FAKE_SLOW_WINDOW: "1" })(
+        options,
+      );
+      const original = helper.request.bind(helper);
+      helper.request = (op, args = {}, signal) => {
+        requests.push({ op, ...args });
+        return original(op, args, signal);
+      };
+      return helper;
+    };
+    const backend = new WindowsDeskBackend({ start, env: {} });
+    const opened = await run(backend, {
+      type: "open_app",
+      app: "notepad",
+      waitForTitle: "Notepad",
+    });
+    expect(opened.windows).toHaveLength(1);
+    expect(requests.map((r) => r["op"])).toEqual([
+      "open_app",
+      "launch_windows",
+      "launch_windows",
+    ]);
+    expect(requests[1]).toEqual({
+      op: "launch_windows",
+      launchId: "l1",
+      waitForTitle: "Notepad",
+      v3: true,
+    });
+    await backend.close();
+  });
+
+  test("open_app without a window is TIMEOUT with waitForTitle, and an empty list without", async () => {
+    const backend = desk({ FAKE_NO_WINDOW: "1" });
+    const original = Date.now;
+    // Jump the clock past the wait after the first look, so the test is quick.
+    let calls = 0;
+    Date.now = () => original() + (calls++ > 1 ? 60_000 : 0);
+    try {
+      const plain = await run(backend, { type: "open_app", app: "notepad" });
+      expect(plain).toEqual({ ok: true, windows: [] });
+      calls = 0;
+      const titled = await run(backend, {
+        type: "open_app",
+        app: "notepad",
+        waitForTitle: "Notes",
+      });
+      expect(titled.error?.code).toBe("TIMEOUT");
+    } finally {
+      Date.now = original;
+    }
+    const aborted = new AbortController();
+    aborted.abort();
+    const stopped = await backend.act(
+      { type: "open_app", app: "notepad", waitForTitle: "Notes" },
+      { deskId: "d", signal: aborted.signal, paths: {} },
+    );
+    expect(stopped.ok).toBe(false);
     await backend.close();
   });
 

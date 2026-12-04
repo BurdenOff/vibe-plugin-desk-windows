@@ -163,6 +163,7 @@ const nodes: FakeNode[] = [
 ];
 
 let liveRefs = new Map<string, FakeNode>();
+let launchLooks = 0;
 
 const roleKey = (role: string) => role.replace(/[\s_-]/g, "").toLowerCase();
 
@@ -404,7 +405,28 @@ function handleV3(req: Fields & { op: string }): Fields {
           reason: "command_runner",
         });
       }
-      return { windows: [WINDOW], echo: req };
+      if (Array.isArray(req["args"]) && req["allowArgs"] !== true) {
+        throw new Refusal("SHELL_NOT_ALLOWED", "arguments need open-apps", {
+          reason: "arguments_need_open_apps",
+        });
+      }
+      launchLooks = 0;
+      // FAKE_SLOW_WINDOW: the window shows on the second launch_windows look;
+      // FAKE_NO_WINDOW: it never does.
+      return {
+        windows:
+          process.env.FAKE_SLOW_WINDOW || process.env.FAKE_NO_WINDOW
+            ? []
+            : [WINDOW],
+        launchId: "l1",
+        echo: req,
+      };
+    case "launch_windows":
+      launchLooks += 1;
+      return {
+        windows:
+          process.env.FAKE_SLOW_WINDOW && launchLooks >= 2 ? [WINDOW] : [],
+      };
     case "close_app":
       return { text: "closed 1 window(s)" };
     case "tree": {
