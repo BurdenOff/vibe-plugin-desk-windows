@@ -135,7 +135,24 @@ export interface HelperOptions {
   abortGraceMs?: number;
   /** Called for every event line (kill hotkey, tray menu, notices). */
   onEvent?: (event: HelperEvent) => void;
+  /**
+   * Called once when a helper that had started exits, for whatever reason
+   * (stopped after an aborted input action, crashed, killed as stuck). Not
+   * called for a helper that never became ready.
+   */
+  onExit?: () => void;
 }
+
+/**
+ * Operations that send input to the screen. When one is aborted the helper is
+ * stopped at once instead of after `abortGraceMs` (S-16567).
+ */
+export const INPUT_OPS: ReadonlySet<string> = new Set([
+  "click",
+  "type",
+  "key",
+  "scroll",
+]);
 
 export const HELPER_LIMITS = {
   /** Windows PowerShell compiles the helper at start: allow for a cold disk. */
@@ -304,6 +321,13 @@ export class WindowsHelper {
         this.failAll(
           "the Windows desk helper stopped; it restarts on the next action",
         );
+        if (this.infoValue) {
+          try {
+            this.options.onExit?.();
+          } catch {
+            // The listener's failure must not hide the exit.
+          }
+        }
       });
     });
   }
@@ -429,6 +453,18 @@ export class WindowsHelper {
           if (entry.settled) return;
           entry.settled = true;
           reject(new HelperError("DESK_OFFLINE", "the action was aborted"));
+          // An aborted input action (the kill switch, the person taking control,
+          // a cancelled request) must stop now: the helper runs one request at a
+          // time and would keep sending the rest of the keystrokes or clicks
+          // until it finished. Stopping the helper stops them at once; the next
+          // action starts a fresh one (S-16567).
+          if (INPUT_OPS.has(op)) {
+            this.failAll(
+              "the Windows desk helper was stopped: an input action was aborted",
+            );
+            this.kill();
+            return;
+          }
           // A helper that never answers is stuck behind a hung application.
           const timer = setTimeout(() => {
             if (this.pending.has(id)) {

@@ -630,3 +630,87 @@ describe("WindowsDeskBackend", () => {
     expect(parseHelperEvent({ id: 1, ok: true })).toBeNull();
   });
 });
+
+describe("an aborted input action stops at once (S-16567)", () => {
+  test("the helper is stopped right away instead of after the grace period", async () => {
+    let starts = 0;
+    const desk = new WindowsDeskBackend({
+      env: {},
+      abortGraceMs: 10_000,
+      start: (options) => {
+        starts++;
+        return fakeStarter("ready", [], { FAKE_HANG_INPUT: "1" })(options);
+      },
+    });
+    const helper = await (
+      desk as unknown as { ensureHelper(): Promise<WindowsHelper> }
+    ).ensureHelper();
+    const abort = new AbortController();
+    const typing = desk.act(
+      { type: "type", text: "a long text" },
+      { deskId: "d", signal: abort.signal, paths: {} },
+    );
+    await Bun.sleep(50);
+    const aborted = Date.now();
+    abort.abort();
+    expect((await typing).ok).toBe(false);
+    expect(Date.now() - aborted).toBeLessThan(500);
+    expect(helper.alive).toBe(false);
+    await Bun.sleep(100);
+    expect(starts).toBe(1); // nothing was showing: no restart until the next action
+    expect((await desk.act({ type: "snapshot" }, context())).ok).toBe(true);
+    expect(starts).toBe(2);
+    await desk.close();
+  });
+
+  test("a non-input request keeps the grace period", async () => {
+    const desk = new WindowsDeskBackend({
+      env: {},
+      abortGraceMs: 10_000,
+      start: fakeStarter(),
+    });
+    const helper = await (
+      desk as unknown as { ensureHelper(): Promise<WindowsHelper> }
+    ).ensureHelper();
+    const abort = new AbortController();
+    const hung = helper
+      .request("hang", {}, abort.signal)
+      .catch((e: unknown) => e);
+    abort.abort();
+    expect(await hung).toBeInstanceOf(Error);
+    await Bun.sleep(100);
+    expect(helper.alive).toBe(true);
+    await desk.close();
+  });
+
+  test("while someone watches the person's input, a helper that exits is restarted at once, at most every 5 s", async () => {
+    const watch: unknown[] = [];
+    let starts = 0;
+    const start: HelperStarter = async (options) => {
+      starts++;
+      const helper = await fakeStarter()(options);
+      const original = helper.request.bind(helper);
+      helper.request = (op, args, signal) => {
+        if (op === "watch_input") watch.push(args?.["on"]);
+        return original(op, args, signal);
+      };
+      return helper;
+    };
+    const desk = new WindowsDeskBackend({ start, env: {} });
+    const stop = desk.onUserInput(() => undefined);
+    await Bun.sleep(100);
+    const ensure = () =>
+      (
+        desk as unknown as { ensureHelper(): Promise<WindowsHelper> }
+      ).ensureHelper();
+    await (await ensure()).request("die").catch(() => undefined);
+    await Bun.sleep(200);
+    expect(starts).toBe(2);
+    expect(watch).toEqual([true, true]);
+    await (await ensure()).request("die").catch(() => undefined);
+    await Bun.sleep(200);
+    expect(starts).toBe(2);
+    stop();
+    await desk.close();
+  });
+});
