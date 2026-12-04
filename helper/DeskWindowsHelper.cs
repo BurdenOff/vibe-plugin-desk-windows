@@ -310,6 +310,8 @@ namespace VibeDeskWindows
         public const int SW_MINIMIZE = 6;
         public const uint GW_ENABLEDPOPUP = 6;
         public const int WTSConnectState = 8;
+        public const int WTSSessionInfoEx = 25;
+        public const int WTS_SESSIONSTATE_LOCK = 0;
         public const int WTSActive = 0;
 
         [DllImport("user32.dll", CharSet = CharSet.Unicode)]
@@ -1456,12 +1458,58 @@ namespace VibeDeskWindows
                     "the screen is locked; the person must unlock it before the desk can continue",
                     Detail("reason", "locked"));
             }
+            if (SessionLocked())
+            {
+                // Windows 10 and Server 2016 onwards show the lock screen on
+                // the user's desktop, so the input desktop alone does not
+                // reveal it (seen on the Windows Server 2022 test desk). Input
+                // sent now goes nowhere, so nothing is reported as done.
+                if (!v3)
+                {
+                    throw new OpException("DESK_OFFLINE",
+                        "a UAC prompt or the lock screen is showing; the person must deal with it before the desk can continue");
+                }
+                throw new OpException("DESK_UNAVAILABLE",
+                    "the screen is locked; the person must unlock it before the desk can continue",
+                    Detail("reason", "locked"));
+            }
             if (v3 && ConsentWindowShown())
             {
                 // UAC set not to dim the screen shows its prompt on the user's desktop.
                 throw new OpException("UNEXPECTED_WINDOW",
                     "a UAC prompt is showing; the desk never acts on it",
                     Detail("reason", "uac_prompt"));
+            }
+        }
+
+        /// <summary>
+        /// True when this session is locked, from WTSSessionInfoEx
+        /// (WTSINFOEX_LEVEL1.SessionFlags is WTS_SESSIONSTATE_LOCK, 0). False
+        /// when Windows cannot tell; the input desktop check still applies.
+        /// The flag is reversed on Windows 7 and Server 2008 R2, which this
+        /// desk does not support (Windows PowerShell 5.1 and per-monitor DPI).
+        /// </summary>
+        private static bool SessionLocked()
+        {
+            IntPtr buffer;
+            int bytes;
+            if (!Native.WTSQuerySessionInformationW(IntPtr.Zero, -1, Native.WTSSessionInfoEx, out buffer, out bytes))
+            {
+                return false;
+            }
+            try
+            {
+                // WTSINFOEXW: DWORD Level, then the 8-byte aligned union whose
+                // level 1 starts SessionId, SessionState, SessionFlags.
+                if (bytes < 20 || Marshal.ReadInt32(buffer, 0) != 1)
+                {
+                    return false;
+                }
+                return Marshal.ReadInt32(buffer, 16) == Native.WTS_SESSIONSTATE_LOCK;
+            }
+            finally
+            {
+                Native.WTSFreeMemory(buffer);
             }
         }
 
@@ -4086,7 +4134,7 @@ namespace VibeDeskWindows
             bool onUserDesktop = OnUserDesktop();
             bool consent = !onUserDesktop && ConsentRunning();
             session["interactive"] = Environment.UserInteractive && SessionActive();
-            session["locked"] = !onUserDesktop && !consent;
+            session["locked"] = (!onUserDesktop && !consent) || SessionLocked();
             session["secureDesktop"] = !onUserDesktop;
             session["width"] = screen.Width;
             session["height"] = screen.Height;
