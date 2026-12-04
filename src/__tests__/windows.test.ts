@@ -509,6 +509,31 @@ describe.skipIf(!RUN)("the common desk API on a real Windows desktop", () => {
     await Bun.sleep(500);
   }, 60_000);
 
+  test("the input watch ignores the desk's own injected input (S-16567)", async () => {
+    const inputs: string[] = [];
+    const stop = desk.onUserInput((input) => void inputs.push(input.kind));
+    try {
+      // Give the helper time to install the low-level hooks.
+      await Bun.sleep(1_000);
+      const snap = await snapshot();
+      const button = element(snap, "Press me", "button");
+      app.clear();
+      // A click and keystrokes through SendInput: marked injected, so they
+      // are not the person's input.
+      const clicked = await act({
+        type: "click",
+        target: { by: "point", ...center(button.bounds) },
+      });
+      expect(clicked.ok).toBe(true);
+      await app.waitFor((e) => e.event === "pressed");
+      expect((await act({ type: "key", keys: ["shift"] })).ok).toBe(true);
+      await Bun.sleep(500);
+      expect(inputs).toEqual([]);
+    } finally {
+      stop();
+    }
+  }, 60_000);
+
   test("Notepad's text area reads back what was typed into it", async () => {
     const notepad = spawn("notepad.exe", [], { stdio: "ignore" });
     try {

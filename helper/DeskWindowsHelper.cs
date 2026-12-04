@@ -27,6 +27,8 @@
 //                 or {"app":null} when no window is in front
 //   indicator     state {stewardName, since} shows the "Steward in control"
 //                 indicator; state null hides it
+//   watch_input   on (bool): while on, the person's own mouse and keyboard
+//                 input is reported as "input" events (S-16567)
 //
 // Desk contract v3 operations (BOFF-18560), sent with "v3": true so they get
 // the v3 error codes and an error "detail"; see the "Desk contract v3"
@@ -42,6 +44,13 @@
 //          hotkey (Ctrl+Alt+Shift+K) or "Stop Steward" in the tray menu
 //   {"event":"notice","message":"..."}          something the person should
 //          know, for example a kill hotkey another program already holds
+//   {"event":"input","kind":"pointer"|"keyboard"}  while watch_input is on,
+//          the person moved the mouse, clicked, scrolled or pressed a key
+//          (S-16567). Low-level hooks see every input; input that a program
+//          injected (SendInput, so this helper's own actions and a takeover
+//          from the live view too) carries LLMHF_INJECTED / LLKHF_INJECTED
+//          (or the LOWER_IL variants) and is ignored. At most one event per
+//          kind every 100 ms.
 //
 // The indicator, the tray icon and the hotkey live on their own UI thread
 // (StewardControls), so the hotkey works while a request is running.
@@ -304,6 +313,48 @@ namespace VibeDeskWindows
         [DllImport("dwmapi.dll")]
         public static extern int DwmGetWindowAttribute(IntPtr hWnd, int attribute, out int value, int size);
 
+        // Pause on the person's input (S-16567): low-level input hooks.
+        public const int WH_KEYBOARD_LL = 13;
+        public const int WH_MOUSE_LL = 14;
+        public const uint LLMHF_INJECTED = 0x00000001;
+        public const uint LLMHF_LOWER_IL_INJECTED = 0x00000002;
+        public const uint LLKHF_LOWER_IL_INJECTED = 0x00000002;
+        public const uint LLKHF_INJECTED = 0x00000010;
+
+        [StructLayout(LayoutKind.Sequential)]
+        public struct MSLLHOOKSTRUCT
+        {
+            public POINT pt;
+            public uint mouseData;
+            public uint flags;
+            public uint time;
+            public IntPtr dwExtraInfo;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        public struct KBDLLHOOKSTRUCT
+        {
+            public uint vkCode;
+            public uint scanCode;
+            public uint flags;
+            public uint time;
+            public IntPtr dwExtraInfo;
+        }
+
+        public delegate IntPtr LowLevelHookProc(int code, IntPtr wParam, IntPtr lParam);
+
+        [DllImport("user32.dll", SetLastError = true)]
+        public static extern IntPtr SetWindowsHookExW(int hookId, LowLevelHookProc proc, IntPtr module, uint threadId);
+
+        [DllImport("user32.dll", SetLastError = true)]
+        public static extern bool UnhookWindowsHookEx(IntPtr hook);
+
+        [DllImport("user32.dll")]
+        public static extern IntPtr CallNextHookEx(IntPtr hook, int code, IntPtr wParam, IntPtr lParam);
+
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode)]
+        public static extern IntPtr GetModuleHandleW(string name);
+
         // Desk contract v3 (BOFF-18560).
         public const uint WM_CLOSE = 0x0010;
         public const int SW_MAXIMIZE = 3;
@@ -545,7 +596,7 @@ namespace VibeDeskWindows
             try
             {
                 string op = GetString(request, "op");
-                if (op != "active_app" && op != "indicator" && op != "sessions")
+                if (op != "active_app" && op != "indicator" && op != "sessions" && op != "watch_input")
                 {
                     RequireUserDesktop();
                 }
@@ -553,6 +604,7 @@ namespace VibeDeskWindows
                 {
                     case "active_app": reply = OpActiveApp(); break;
                     case "indicator": reply = OpIndicator(request); break;
+                    case "watch_input": reply = OpWatchInput(request); break;
                     case "screenshot": reply = OpScreenshot(); break;
                     case "snapshot": reply = OpSnapshot(); break;
                     case "click": reply = OpClick(request); break;
@@ -1654,6 +1706,20 @@ namespace VibeDeskWindows
                 StewardControls.Show(Clip(steward.Length > 0 ? steward : "A Steward", 60));
             }
             return new Dictionary<string, object>();
+        }
+
+        /// <summary>Start or stop reporting the person's own input (S-16567).</summary>
+        private static Dictionary<string, object> OpWatchInput(Dictionary<string, object> request)
+        {
+            object on;
+            if (!request.TryGetValue("on", out on) || !(on is bool))
+            {
+                throw new OpException("DESK_OFFLINE", "watch_input needs on: true or false");
+            }
+            StewardControls.WatchInput((bool)on);
+            Dictionary<string, object> reply = new Dictionary<string, object>();
+            reply["watching"] = (bool)on;
+            return reply;
         }
 
         /// <summary>Refuses a ref or window target that another window covers at its point.</summary>
@@ -4187,6 +4253,126 @@ namespace VibeDeskWindows
     /// main thread. Pressing either sends {"event":"kill"} to the plugin,
     /// which presses the desk meta's kill switch.
     /// </summary>
+    /// <summary>
+    /// The person's own mouse and keyboard input (S-16567), seen through
+    /// low-level hooks on the controls thread. Injected input is ignored:
+    /// SendInput marks it LLMHF_INJECTED / LLKHF_INJECTED (LOWER_IL_INJECTED
+    /// when it came from a lower integrity level), and every action of this
+    /// helper, a live-view takeover included, goes through SendInput. Input
+    /// over Remote Desktop arrives from the RDP input stack, not SendInput,
+    /// and counts as the person's.
+    /// </summary>
+    internal static class UserInput
+    {
+        /// <summary>At most one event per kind in this many milliseconds.</summary>
+        public const int ReportEveryMs = 100;
+
+        // Kept in fields: the hooks call these delegates long after Watch returns,
+        // so the garbage collector must not take them.
+        private static readonly Native.LowLevelHookProc mouseProc = MouseProc;
+        private static readonly Native.LowLevelHookProc keyProc = KeyProc;
+        private static IntPtr mouseHook = IntPtr.Zero;
+        private static IntPtr keyHook = IntPtr.Zero;
+        private static int lastPointer;
+        private static int lastKey;
+        private static bool reportedPointer;
+        private static bool reportedKey;
+
+        public static bool MouseInjected(uint flags)
+        {
+            return (flags & (Native.LLMHF_INJECTED | Native.LLMHF_LOWER_IL_INJECTED)) != 0;
+        }
+
+        public static bool KeyInjected(uint flags)
+        {
+            return (flags & (Native.LLKHF_INJECTED | Native.LLKHF_LOWER_IL_INJECTED)) != 0;
+        }
+
+        /// <summary>Install (on) or remove (off) both hooks. Returns why it failed, or null.</summary>
+        public static string Watch(bool on)
+        {
+            if (!on)
+            {
+                if (mouseHook != IntPtr.Zero)
+                {
+                    Native.UnhookWindowsHookEx(mouseHook);
+                    mouseHook = IntPtr.Zero;
+                }
+                if (keyHook != IntPtr.Zero)
+                {
+                    Native.UnhookWindowsHookEx(keyHook);
+                    keyHook = IntPtr.Zero;
+                }
+                return null;
+            }
+            IntPtr module = Native.GetModuleHandleW(null);
+            if (mouseHook == IntPtr.Zero)
+            {
+                mouseHook = Native.SetWindowsHookExW(Native.WH_MOUSE_LL, mouseProc, module, 0);
+                if (mouseHook == IntPtr.Zero)
+                {
+                    return "cannot watch the mouse (error " + Marshal.GetLastWin32Error() + ")";
+                }
+            }
+            if (keyHook == IntPtr.Zero)
+            {
+                keyHook = Native.SetWindowsHookExW(Native.WH_KEYBOARD_LL, keyProc, module, 0);
+                if (keyHook == IntPtr.Zero)
+                {
+                    int error = Marshal.GetLastWin32Error();
+                    Watch(false);
+                    return "cannot watch the keyboard (error " + error + ")";
+                }
+            }
+            return null;
+        }
+
+        private static IntPtr MouseProc(int code, IntPtr wParam, IntPtr lParam)
+        {
+            if (code >= 0)
+            {
+                Native.MSLLHOOKSTRUCT info = (Native.MSLLHOOKSTRUCT)Marshal.PtrToStructure(lParam, typeof(Native.MSLLHOOKSTRUCT));
+                if (!MouseInjected(info.flags) && Due(ref lastPointer, ref reportedPointer))
+                {
+                    Report("pointer");
+                }
+            }
+            return Native.CallNextHookEx(IntPtr.Zero, code, wParam, lParam);
+        }
+
+        private static IntPtr KeyProc(int code, IntPtr wParam, IntPtr lParam)
+        {
+            if (code >= 0)
+            {
+                Native.KBDLLHOOKSTRUCT info = (Native.KBDLLHOOKSTRUCT)Marshal.PtrToStructure(lParam, typeof(Native.KBDLLHOOKSTRUCT));
+                if (!KeyInjected(info.flags) && Due(ref lastKey, ref reportedKey))
+                {
+                    Report("keyboard");
+                }
+            }
+            return Native.CallNextHookEx(IntPtr.Zero, code, wParam, lParam);
+        }
+
+        private static bool Due(ref int last, ref bool reported)
+        {
+            int now = Environment.TickCount;
+            if (reported && unchecked(now - last) < ReportEveryMs)
+            {
+                return false;
+            }
+            last = now;
+            reported = true;
+            return true;
+        }
+
+        private static void Report(string kind)
+        {
+            // Off the hook: Windows drops a low-level hook that takes too long,
+            // and writing to stdout can wait on the agent.
+            ThreadPool.QueueUserWorkItem(delegate { Helper.Emit("input", "kind", kind); });
+        }
+    }
+
     internal static class StewardControls
     {
         public const string HotkeyLabel = "Ctrl+Alt+Shift+K";
@@ -4214,7 +4400,7 @@ namespace VibeDeskWindows
         {
             try
             {
-                Post(delegate { window.HideIndicator(); Application.ExitThread(); });
+                Post(delegate { UserInput.Watch(false); window.HideIndicator(); Application.ExitThread(); });
             }
             catch (OpException)
             {
@@ -4225,6 +4411,26 @@ namespace VibeDeskWindows
         public static void Show(string steward)
         {
             Post(delegate { window.ShowIndicator(steward); });
+        }
+
+        /// <summary>
+        /// Install or remove the low-level input hooks (S-16567). Runs on the
+        /// controls thread, which pumps messages as low-level hooks need, and
+        /// waits for it, so a reply means the hooks are in place.
+        /// </summary>
+        public static void WatchInput(bool on)
+        {
+            ControlWindow current = window;
+            if (current == null || !current.IsHandleCreated)
+            {
+                throw new OpException("DESK_OFFLINE", "the Steward indicator is not running");
+            }
+            string failure = null;
+            current.Invoke((MethodInvoker)delegate { failure = UserInput.Watch(on); });
+            if (failure != null)
+            {
+                throw new OpException("DESK_OFFLINE", failure);
+            }
         }
 
         public static void Hide()

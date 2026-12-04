@@ -528,7 +528,92 @@ describe("WindowsDeskBackend", () => {
     await desk.close();
   });
 
-  test("parseHelperEvent reads kill and notice lines only", () => {
+  test("onUserInput turns the helper's input watch on and off and gets only input events", async () => {
+    const watch: unknown[] = [];
+    let starts = 0;
+    const start: HelperStarter = async (options) => {
+      starts++;
+      const helper = await fakeStarter()(options);
+      const original = helper.request.bind(helper);
+      helper.request = (op, args, signal) => {
+        if (op === "watch_input") watch.push(args?.["on"]);
+        return original(op, args, signal);
+      };
+      return helper;
+    };
+    const events: HelperEvent[] = [];
+    const desk = new WindowsDeskBackend({
+      start,
+      env: {},
+      onEvent: (event) => void events.push(event),
+    });
+    const inputs: string[] = [];
+    const other: string[] = [];
+    const stop = desk.onUserInput((input) => void inputs.push(input.kind));
+    const stopOther = desk.onUserInput(() => {
+      other.push("x");
+      throw new Error("a listener that fails");
+    });
+    await Bun.sleep(100);
+    // Watching starts once, for the first listener.
+    expect(watch).toEqual([true]);
+    const helper = await (
+      desk as unknown as { ensureHelper(): Promise<WindowsHelper> }
+    ).ensureHelper();
+    await helper.request("events");
+    expect(inputs).toEqual(["pointer", "keyboard"]);
+    expect(other).toHaveLength(2);
+    // Input never reaches onEvent (the kill switch path).
+    expect(events.some((e) => e.event === "input")).toBe(false);
+    expect(events.filter((e) => e.event === "kill")).toHaveLength(3);
+
+    // The helper dies; the restarted one watches again.
+    helper.kill();
+    expect((await desk.act({ type: "snapshot" }, context())).ok).toBe(true);
+    await Bun.sleep(50);
+    expect(starts).toBe(2);
+    expect(watch).toEqual([true, true]);
+
+    stop();
+    stop(); // twice is harmless
+    await Bun.sleep(50);
+    expect(watch).toEqual([true, true]);
+    stopOther();
+    await Bun.sleep(100);
+    expect(watch).toEqual([true, true, false]);
+    await desk.close();
+    // After close nothing is sent, and nothing throws.
+    desk.onUserInput(() => undefined)();
+    await Bun.sleep(20);
+    expect(watch).toEqual([true, true, false]);
+  });
+
+  test("a watch that cannot start is a notice, so the person can see it", async () => {
+    const events: HelperEvent[] = [];
+    const desk = new WindowsDeskBackend({
+      start: fakeStarter("fatal"),
+      env: {},
+      onEvent: (event) => void events.push(event),
+    });
+    const stop = desk.onUserInput(() => undefined);
+    await Bun.sleep(150);
+    expect(events).toHaveLength(1);
+    expect(events[0]).toMatchObject({ event: "notice" });
+    stop(); // turning it off fails quietly
+    await Bun.sleep(150);
+    expect(events).toHaveLength(1);
+    await desk.close();
+  });
+
+  test("onUserInput does not throw when the helper cannot start", async () => {
+    const desk = backend("fatal");
+    const stop = desk.onUserInput(() => undefined);
+    await Bun.sleep(100);
+    stop();
+    await desk.close();
+  });
+
+  test("parseHelperEvent reads kill, notice and input lines only", () => {
     expect(parseHelperEvent({ event: "kill", source: "tray" })).toEqual({
       event: "kill",
       source: "tray",
@@ -537,6 +622,11 @@ describe("WindowsDeskBackend", () => {
       parseHelperEvent({ event: "notice", message: "x".repeat(600) }),
     ).toEqual({ event: "notice", message: "x".repeat(500) });
     expect(parseHelperEvent({ event: "notice", message: 3 })).toBeNull();
+    expect(parseHelperEvent({ event: "input", kind: "keyboard" })).toEqual({
+      event: "input",
+      kind: "keyboard",
+    });
+    expect(parseHelperEvent({ event: "input", kind: "touch" })).toBeNull();
     expect(parseHelperEvent({ id: 1, ok: true })).toBeNull();
   });
 });

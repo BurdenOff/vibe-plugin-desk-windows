@@ -165,6 +165,9 @@ export function createDeskWindowsPlugin(
             log.warn(event.message);
             return;
           }
+          // The person's input goes to the desk meta through the backend's
+          // onUserInput hook (S-16567), never here.
+          if (event.event !== "kill") return;
           const kill = host.serviceRegistry?.getService?.<DeskKillService>(
             "desk",
             "kill",
@@ -254,6 +257,7 @@ export {
   type WindowsAppInfo,
   WindowsDeskBackend,
   type WindowsIndicatorState,
+  type WindowsUserInput,
 } from "./backend.js";
 export {
   defaultPowerShell,

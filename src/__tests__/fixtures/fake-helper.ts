@@ -20,7 +20,8 @@
  * FAKE_ACTIVE=none, an app without a name when FAKE_ACTIVE=nameless, and
  * no exe when FAKE_ACTIVE=noexe. `indicator` records its state on stderr.
  * `events` sends event lines (a kill from the hotkey and the tray, a notice,
- * and lines that are not events) before answering.
+ * the person's pointer and keyboard input, and lines that are not events)
+ * before answering. `watch_input` records `on` on stderr.
  *
  * Desk contract v3 (BOFF-18560): a request with `v3: true` is answered from a
  * small Notepad-like model (`handleV3`): selectors resolve along direct
@@ -597,7 +598,14 @@ process.stdin.on("data", (chunk: Buffer) => {
         write({ event: "notice", message: "the kill hotkey is taken" });
         write({ event: "notice" });
         write({ event: "unknown" });
+        write({ event: "input", kind: "pointer" });
+        write({ event: "input", kind: "keyboard" });
+        write({ event: "input", kind: "touch" });
         write({ id: req.id, ok: true });
+        break;
+      case "watch_input":
+        process.stderr.write(`watch_input ${JSON.stringify(req["on"])}\n`);
+        write({ id: req.id, ok: true, watching: req["on"] });
         break;
       case "focus_window":
         write({ id: req.id, ok: true, title: `${String(req["app"])} window` });
