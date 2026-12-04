@@ -588,6 +588,23 @@ describe("WindowsDeskBackend", () => {
     expect(watch).toEqual([true, true, false]);
   });
 
+  test("a watch that cannot start is a notice, so the person can see it", async () => {
+    const events: HelperEvent[] = [];
+    const desk = new WindowsDeskBackend({
+      start: fakeStarter("fatal"),
+      env: {},
+      onEvent: (event) => void events.push(event),
+    });
+    const stop = desk.onUserInput(() => undefined);
+    await Bun.sleep(150);
+    expect(events).toHaveLength(1);
+    expect(events[0]).toMatchObject({ event: "notice" });
+    stop(); // turning it off fails quietly
+    await Bun.sleep(150);
+    expect(events).toHaveLength(1);
+    await desk.close();
+  });
+
   test("onUserInput does not throw when the helper cannot start", async () => {
     const desk = backend("fatal");
     const stop = desk.onUserInput(() => undefined);
