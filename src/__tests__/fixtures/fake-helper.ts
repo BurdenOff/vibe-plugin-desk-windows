@@ -21,6 +21,14 @@
  * no exe when FAKE_ACTIVE=noexe. `indicator` records its state on stderr.
  * `events` sends event lines (a kill from the hotkey and the tray, a notice,
  * and lines that are not events) before answering.
+ *
+ * Desk contract v3 (BOFF-18560): a request with `v3: true` is answered from a
+ * small Notepad-like model (`handleV3`): selectors resolve along direct
+ * children with exact matching, text targets match names, refs come from the
+ * last find or tree, and refusals carry `detail`. FAKE_LOCKED=1 answers every
+ * v3 screen request DESK_UNAVAILABLE, FAKE_UAC=1 UNEXPECTED_WINDOW, as the
+ * real helper does on the secure desktop. `sessions` reports one console
+ * session (locked with FAKE_LOCKED; `rdp` with FAKE_RDP).
  */
 const mode = process.env.FAKE_MODE ?? "ready";
 
@@ -58,6 +66,383 @@ const PNG = process.env.FAKE_EMPTY_PNG
   : Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]).toString("base64");
 let buffer = "";
 
+interface FakeNode {
+  ref: string;
+  parent: string | null;
+  role: string;
+  name?: string;
+  automationId?: string;
+  className?: string;
+  value?: string;
+  password?: boolean;
+  toggle?: "on" | "off";
+  expand?: "expanded" | "collapsed";
+  enabled: boolean;
+  items?: string[];
+}
+
+const WINDOW = {
+  app: "notepad.exe",
+  processName: "notepad",
+  title: "Untitled - Notepad",
+  pid: 4242,
+  bounds: { x: 10, y: 10, w: 800, h: 600 },
+  state: "normal",
+  focused: true,
+};
+
+const nodes: FakeNode[] = [
+  {
+    ref: "w1",
+    parent: null,
+    role: "Window",
+    name: WINDOW.title,
+    enabled: true,
+  },
+  {
+    ref: "n1",
+    parent: "w1",
+    role: "MenuBar",
+    name: "Application",
+    enabled: true,
+  },
+  { ref: "n2", parent: "n1", role: "MenuItem", name: "File", enabled: true },
+  {
+    ref: "n3",
+    parent: "w1",
+    role: "Button",
+    name: "OK",
+    automationId: "okButton",
+    enabled: true,
+  },
+  {
+    ref: "n4",
+    parent: "w1",
+    role: "Edit",
+    name: "Name",
+    automationId: "nameBox",
+    value: "abc",
+    enabled: true,
+  },
+  {
+    ref: "n5",
+    parent: "w1",
+    role: "Edit",
+    name: "Password",
+    automationId: "secretBox",
+    password: true,
+    enabled: true,
+  },
+  {
+    ref: "n6",
+    parent: "w1",
+    role: "CheckBox",
+    name: "Agree",
+    toggle: "off",
+    enabled: true,
+  },
+  { ref: "n7", parent: "w1", role: "Button", name: "Dup", enabled: true },
+  { ref: "n8", parent: "w1", role: "Button", name: "Dup", enabled: true },
+  {
+    ref: "n9",
+    parent: "w1",
+    role: "ComboBox",
+    name: "Size",
+    items: ["Small", "Large"],
+    enabled: true,
+  },
+  {
+    ref: "n10",
+    parent: "w1",
+    role: "TreeItem",
+    name: "Folder",
+    expand: "collapsed",
+    enabled: true,
+  },
+  { ref: "n11", parent: "w1", role: "Button", name: "Later", enabled: false },
+];
+
+let liveRefs = new Map<string, FakeNode>();
+
+const roleKey = (role: string) => role.replace(/[\s_-]/g, "").toLowerCase();
+
+const matchOf = (n: FakeNode, ref?: string) => ({
+  ...(ref ? { ref } : {}),
+  role: n.role,
+  ...(n.name !== undefined ? { name: n.name } : {}),
+  ...(n.automationId !== undefined ? { automationId: n.automationId } : {}),
+  ...(n.className !== undefined ? { className: n.className } : {}),
+  ...(n.value !== undefined && !n.password ? { value: n.value } : {}),
+  enabled: n.enabled,
+  visible: true,
+  bounds: { x: 20, y: 40, w: 100, h: 24 },
+  ...(n.parent === "w1"
+    ? {
+        selector: {
+          by: "selector",
+          app: WINDOW.app,
+          window: { title: WINDOW.title },
+          path: [
+            {
+              role: n.role,
+              ...(n.name !== undefined ? { name: n.name } : {}),
+              ...(n.automationId !== undefined
+                ? { automationId: n.automationId }
+                : {}),
+            },
+          ],
+          platform: "uia",
+        },
+      }
+    : {}),
+});
+
+class Refusal extends Error {
+  constructor(
+    readonly code: string,
+    message: string,
+    readonly detail?: Record<string, unknown>,
+  ) {
+    super(message);
+  }
+}
+
+type Fields = Record<string, unknown>;
+const isFields = (v: unknown): v is Fields =>
+  typeof v === "object" && v !== null && !Array.isArray(v);
+
+function resolveAll(target: unknown): FakeNode[] {
+  if (!isFields(target)) throw new Refusal("UNSUPPORTED_ON_DESK", "no target");
+  switch (target["by"]) {
+    case "ref": {
+      const n = liveRefs.get(String(target["ref"]));
+      return n ? [n] : [];
+    }
+    case "point":
+      return Number(target["x"]) < 0 ? [] : [nodes[3]!];
+    case "window":
+      return String(target["app"]).toLowerCase().startsWith("notepad")
+        ? [nodes[0]!]
+        : [];
+    case "text":
+      return nodes.filter((n) =>
+        target["match"] === "contains"
+          ? (n.name ?? "").includes(String(target["text"]))
+          : n.name === target["text"],
+      );
+    case "selector": {
+      const app = target["app"];
+      if (app !== undefined && String(app).toLowerCase() !== WINDOW.app)
+        return [];
+      let current: FakeNode[] = [nodes[0]!];
+      const path = Array.isArray(target["path"]) ? target["path"] : [];
+      for (const step of path) {
+        if (!isFields(step)) return [];
+        const parents = new Set(current.map((n) => n.ref));
+        const matching = nodes.filter(
+          (n) =>
+            n.parent !== null &&
+            parents.has(n.parent) &&
+            roleKey(n.role) === roleKey(String(step["role"])) &&
+            (step["name"] === undefined || n.name === step["name"]) &&
+            (step["automationId"] === undefined ||
+              n.automationId === step["automationId"]),
+        );
+        const index = step["index"];
+        current =
+          typeof index === "number"
+            ? matching.slice(index, index + 1)
+            : matching;
+      }
+      return current;
+    }
+    default:
+      throw new Refusal("UNSUPPORTED_ON_DESK", "unknown target kind");
+  }
+}
+
+function resolveOne(target: unknown): FakeNode {
+  const found = resolveAll(target);
+  if (found.length === 1) return found[0]!;
+  throw new Refusal(
+    "TARGET_NOT_FOUND",
+    found.length === 0
+      ? "no element matches the target"
+      : `${found.length} elements match the target`,
+    {
+      matches: found.length,
+      ...(found.length > 1
+        ? { candidates: found.slice(0, 5).map((n) => matchOf(n)) }
+        : {}),
+    },
+  );
+}
+
+function handleV3(req: Fields & { op: string }): Fields {
+  if (req.op !== "sessions") {
+    if (process.env.FAKE_LOCKED) {
+      throw new Refusal("DESK_UNAVAILABLE", "the screen is locked", {
+        reason: "locked",
+      });
+    }
+    if (process.env.FAKE_UAC) {
+      throw new Refusal("UNEXPECTED_WINDOW", "a UAC prompt is showing", {
+        reason: "secure_desktop",
+      });
+    }
+  }
+  switch (req.op) {
+    case "find": {
+      const found = resolveAll(req["target"]);
+      const max = typeof req["max"] === "number" ? req["max"] : 10;
+      liveRefs = new Map();
+      const matches = found.slice(0, max).map((n, i) => {
+        liveRefs.set(`e${i + 1}`, n);
+        return matchOf(n, `e${i + 1}`);
+      });
+      // One malformed entry, which the backend drops.
+      return {
+        matches: [...matches, { ref: 7 }],
+        truncated: found.length > max,
+      };
+    }
+    case "get": {
+      const n = resolveOne(req["target"]);
+      switch (req["what"]) {
+        case "name":
+          return { value: n.name ?? "" };
+        case "text":
+        case "value":
+          return { value: n.password ? null : (n.value ?? null) };
+        case "state":
+          return {
+            value: {
+              enabled: String(n.enabled),
+              ...(n.toggle ? { checked: n.toggle } : {}),
+            },
+          };
+        case "bounds":
+          return { value: { x: 20, y: 40, w: 100, h: 24 } };
+        default:
+          return { value: { role: n.role, nested: { no: true } } };
+      }
+    }
+    case "invoke": {
+      const n = resolveOne(req["target"]);
+      if (!n.enabled) {
+        throw new Refusal("TARGET_NOT_FOUND", "the element is disabled", {
+          matches: 0,
+          reason: "disabled",
+        });
+      }
+      if (n.role !== "Button" && n.role !== "MenuItem") {
+        throw new Refusal("UNSUPPORTED_ON_DESK", "no Invoke pattern", {
+          reason: "no_pattern",
+          pattern: "Invoke",
+        });
+      }
+      return { via: "uia" };
+    }
+    case "set_value": {
+      const n = resolveOne(req["target"]);
+      if (n.password) {
+        throw new Refusal(
+          "UNSUPPORTED_ON_DESK",
+          "set_value never fills a password field",
+          {
+            reason: "password_field",
+          },
+        );
+      }
+      n.value = String(req["value"]);
+      return { via: "uia" };
+    }
+    case "toggle": {
+      const n = resolveOne(req["target"]);
+      if (!n.toggle)
+        throw new Refusal("UNSUPPORTED_ON_DESK", "no Toggle pattern");
+      n.toggle =
+        req["state"] === "on" || req["state"] === "off"
+          ? req["state"]
+          : n.toggle === "on"
+            ? "off"
+            : "on";
+      return { value: n.toggle };
+    }
+    case "select": {
+      const n = resolveOne(req["target"]);
+      if (
+        req["item"] !== undefined &&
+        !(n.items ?? []).includes(String(req["item"]))
+      ) {
+        throw new Refusal("TARGET_NOT_FOUND", "no such item", {
+          matches: 0,
+          item: req["item"],
+        });
+      }
+      return { via: "uia" };
+    }
+    case "expand": {
+      const n = resolveOne(req["target"]);
+      n.expand = req["state"] === "collapsed" ? "collapsed" : "expanded";
+      return { via: "uia" };
+    }
+    case "highlight":
+      return { matches: [matchOf(resolveOne(req["target"]), "e99")] };
+    case "list_windows":
+      return {
+        windows:
+          req["app"] === undefined || String(req["app"]).startsWith("notepad")
+            ? [WINDOW, { app: "broken" }]
+            : [],
+      };
+    case "window_state":
+      return { windows: [{ ...WINDOW, state: String(req["state"]) }] };
+    case "open_app":
+      if (String(req["app"]).toLowerCase().startsWith("cmd")) {
+        throw new Refusal("SHELL_NOT_ALLOWED", "cmd runs commands", {
+          reason: "command_runner",
+        });
+      }
+      return { windows: [WINDOW], echo: req };
+    case "close_app":
+      return { text: "closed 1 window(s)" };
+    case "tree": {
+      const max = typeof req["maxNodes"] === "number" ? req["maxNodes"] : 2000;
+      const kept = nodes.slice(0, max);
+      liveRefs = new Map(kept.map((n) => [n.ref, n]));
+      return {
+        snapshot: {
+          format: "desk-tree-v1",
+          nodes: [
+            ...kept.map((n) => ({
+              ...matchOf(n, n.ref),
+              depth: n.parent === null ? 0 : n.parent === "w1" ? 1 : 2,
+              ...(n.parent ? { parentRef: n.parent } : {}),
+              ...(req["attributes"]
+                ? { attributes: { role: n.role, bad: 1 } }
+                : {}),
+            })),
+            { ref: "x", depth: "deep" },
+          ],
+          truncated: nodes.length > max,
+          ...(req["scope"] ? { window: WINDOW } : {}),
+          echo: req,
+        },
+      };
+    }
+    case "click":
+    case "type":
+    case "scroll":
+      if (isFields(req["target"])) resolveOne(req["target"]);
+      return { via: "uia", echo: req };
+    case "malformed-tree":
+      return { snapshot: { format: "other" } };
+    default:
+      throw new Refusal("DESK_OFFLINE", `unknown operation ${req.op}`);
+  }
+}
+
 process.stdin.on("data", (chunk: Buffer) => {
   buffer += chunk.toString("utf8");
   let newline = buffer.indexOf("\n");
@@ -69,6 +454,42 @@ process.stdin.on("data", (chunk: Buffer) => {
       id: number;
       op: string;
     };
+    if (req.op === "sessions") {
+      write({
+        id: req.id,
+        ok: true,
+        session: {
+          kind: process.env.FAKE_RDP ? "rdp" : "console",
+          user: "rpatest",
+          interactive: true,
+          locked: Boolean(process.env.FAKE_LOCKED),
+          secureDesktop: Boolean(process.env.FAKE_LOCKED),
+          width: process.env.FAKE_BAD_SESSION ? -1 : 1920,
+          height: 1080,
+          scale: 1.25,
+          missingPermissions: mode === "no-uia" ? ["ui-automation", 3] : [],
+        },
+      });
+      continue;
+    }
+    if (req["v3"] === true) {
+      try {
+        write({ id: req.id, ok: true, ...handleV3(req) });
+      } catch (err) {
+        const refusal =
+          err instanceof Refusal
+            ? err
+            : new Refusal("DESK_OFFLINE", String(err));
+        write({
+          id: req.id,
+          ok: false,
+          code: refusal.code,
+          message: refusal.message,
+          ...(refusal.detail ? { detail: refusal.detail } : {}),
+        });
+      }
+      continue;
+    }
     switch (req.op) {
       case "hang":
         break;

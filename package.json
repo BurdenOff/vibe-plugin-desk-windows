@@ -31,7 +31,7 @@
     "test:windows": "DESK_WINDOWS_TEST=1 bun test ./src/__tests__/windows.test.ts"
   },
   "dependencies": {
-    "@vibecontrols/plugin-sdk": "2026.1125.1"
+    "@vibecontrols/plugin-sdk": "2026.1203.4"
   },
   "devDependencies": {
     "@burdenoff/toolchain": "2026.1123.1",

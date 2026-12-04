@@ -102,13 +102,50 @@ Both return `DESK_OFFLINE`; they are not silently ignored, and nothing is report
 
 **What the helper and commands inherit.** The helper and `shell` commands get a short allow-list of the agent's environment (`SystemRoot`, `PATH`, `TEMP`, `USERPROFILE`, ...), never the agent's own tokens.
 
+## Desk contract v3
+
+The provider implements desk contract v3 (fluidgrids-specs `product/specs/rpa/contracts/desk-contract-v3.md`, BOFF-18560) on UI Automation, for FluidGrids desktop robots. `capabilities()` reports every action, the target kinds `ref`, `point`, `window`, `selector` and `text`, and the selector platform `uia`. Without UI Automation it offers only point and window targets and the window actions. `sessions()` reports the session the agent runs in: console or Remote Desktop, connected or not, locked or not, the screen size and the scale.
+
+**Version 2 requests are unchanged.** A request is a v3 request when it uses a v3 action, a `selector`, `text` or `image` target, or `snapshot` options. Only v3 requests get the v3 error codes and `error.detail`. Every other request gets exactly the codes and shapes it got before, whatever guard version the desk meta runs.
+
+**Selectors.** `app` (the exe name, `notepad.exe`) and `window` (`title`, exact or with `*` and `?` when `titleMatch` is `wildcard`; `class`; `processName`) pick top-level windows. Each `path` node is a direct child, in the UI Automation control view, of the element the previous node matched; the first node is a child of the window. A node matches exactly on `role` (the UIA ControlType name, such as `Button` or `CheckBox`; spaces and case in the role are ignored), `name`, `automationId` and `className`. `index` picks one of the siblings that match the node's other conditions, in tree order. `find` and `highlight` return, for each match, the selector that finds it on its own.
+
+**Text targets** match element names (`exact` by default, or `contains`) in the window in front, or in every window inside `region`. `source: "ocr"` and image targets need the desk-vision provider and are refused with `UNSUPPORTED_ON_DESK`.
+
+**One match or nothing.** An action whose target matches no element, or more than one, is refused `TARGET_NOT_FOUND` with `detail.matches` and, for several, up to five `detail.candidates` (`detail.more: true` when there were more than five). A disabled element is `TARGET_NOT_FOUND` with `detail.reason: "disabled"`. Nothing is acted on.
+
+| Action         | What it does                                                                                                                                                                                                                                                                  |
+| -------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `find`         | Up to `max` (default 10, at most 50) matches with refs, never acting. The refs replace the snapshot's.                                                                                                                                                                        |
+| `get`          | `name`, `text` (a document's text, else the value, else the name), `value` (Value, RangeValue, Toggle or the selection), `state` (enabled, visible, focused, checked, expanded, selected, readOnly), `bounds`, `attributes`. Password and secret-named fields read as `null`. |
+| `invoke`       | UI Automation Invoke. An element without it is `UNSUPPORTED_ON_DESK` with `detail.reason: "no_pattern"`; use `click`.                                                                                                                                                         |
+| `set_value`    | UI Automation Value. Refused on password fields (`detail.reason: "password_field"`): secrets go through `secret_fill`.                                                                                                                                                        |
+| `toggle`       | Toggle, to `state` when given; returns `on`, `off` or `indeterminate`.                                                                                                                                                                                                        |
+| `select`       | Selects `item` by name inside a list or combo box (opening the combo box while it looks), or the target itself.                                                                                                                                                               |
+| `expand`       | ExpandCollapse, to `expanded` (default) or `collapsed`.                                                                                                                                                                                                                       |
+| `list_windows` | Up to 200 titled windows, optionally of one app.                                                                                                                                                                                                                              |
+| `open_app`     | Opens a **registered** application by name: App Paths, a Start menu shortcut, or a program in the Windows folder; never a path or a command line. See below.                                                                                                                  |
+| `close_app`    | Sends `WM_CLOSE` to the app's windows (optionally only those whose title contains `title`). The app may ask to save. The desktop and taskbar are never closed.                                                                                                                |
+| `window_state` | Minimizes, maximizes or restores the front-most window of an app.                                                                                                                                                                                                             |
+| `highlight`    | Draws a blue outline around the element on the machine's screen for `durationMs` (default 1,000, at most 3,000). Never acts.                                                                                                                                                  |
+| `snapshot`     | With `scope`, `depth`, `attributes` or `maxNodes`: the `desk-tree-v1` tree (default 2,000 nodes, at most 5,000), each node with a ref, `depth` and `parentRef`. Without options: the version 2 result, unchanged.                                                             |
+
+`click`, `type` and `scroll` also take `selector` and `text` targets.
+
+**`open_app` rules.** The program is started with `CreateProcess` and an argument vector, never through a shell or a file association. A program that needs administrator rights is refused with `UNEXPECTED_WINDOW` (`detail.reason: "elevation_required"`) instead of raising a UAC prompt. Programs that run commands from their arguments (`cmd`, `powershell`, `pwsh`, `wscript`, `mshta`, `rundll32`, `explorer`, `python`, `node` and others) are refused with `SHELL_NOT_ALLOWED`, so `open_app` never stands in for `shell`. Arguments that are program switches (they start with `-` or `/`) pass only to an app listed in `desk-windows.open-apps`, because some switches start other programs; files and URLs always pass. When `desk-windows.open-apps` is set, only the listed apps open at all (`LOCAL_CONSENT_OFF`, `app '<name>' is not on the allow list`). The desk meta applies the consent subject's own app list on top.
+
+**Locked screen and the secure desktop.** A v3 request on a locked screen is `DESK_UNAVAILABLE` (`detail.reason: "locked"`); while a UAC prompt shows (on the secure desktop, or on the desktop when UAC does not dim it) it is `UNEXPECTED_WINDOW`. A target window behind its own modal dialog, or covered by another window for an input action, is `UNEXPECTED_WINDOW` too. A version 2 request keeps `DESK_OFFLINE` and `TARGET_NOT_FOUND` for these.
+
+**Coordinates.** Bounds in matches, tree nodes and windows, and text-target regions, are pixels of the screenshot, like point targets.
+
 ## Configuration
 
 Set with `vibe config --set <key>=<value>`:
 
-| Key                       | Default                                                       | Meaning                                                         |
-| ------------------------- | ------------------------------------------------------------- | --------------------------------------------------------------- |
-| `desk-windows.powershell` | `%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe` | Windows PowerShell 5.1, as an absolute path to `powershell.exe` |
+| Key                       | Default                                                       | Meaning                                                                                                                       |
+| ------------------------- | ------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------- |
+| `desk-windows.powershell` | `%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe` | Windows PowerShell 5.1, as an absolute path to `powershell.exe`                                                               |
+| `desk-windows.open-apps`  | unset: any registered application that does not run commands  | Comma-separated app names (`notepad,mspaint`). Only these may be opened with `open_app`, and only these take program switches |
 
 PowerShell 7 (`pwsh`) does not work: the helper needs the .NET Framework.
 
