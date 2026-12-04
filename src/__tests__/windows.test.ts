@@ -466,6 +466,83 @@ describe.skipIf(!RUN)("the common desk API on a real Windows desktop", () => {
     expect(clicked.ok).toBe(true);
   }, 60_000);
 
+  test("activeApp names the app in front for the app allow list", async () => {
+    const focused = await act({
+      type: "focus_window",
+      app: "powershell",
+      title: "Desk test app",
+    });
+    expect(focused.ok).toBe(true);
+    const active = await desk.activeApp(AbortSignal.timeout(5_000));
+    expect(active?.name.toLowerCase()).toBe("powershell");
+    expect(active?.bundleId?.toLowerCase()).toBe("powershell.exe");
+  }, 60_000);
+
+  test("the indicator stays out of snapshots and lets actions through", async () => {
+    desk.showIndicator({
+      stewardId: "s1",
+      stewardName: "Desk test Steward",
+      since: new Date().toISOString(),
+    });
+    await Bun.sleep(1_000);
+    const snap = await snapshot();
+    expect(
+      snap.windows.some((w) => w.title.includes("Desk test Steward")),
+    ).toBe(false);
+    expect(
+      snap.elements.some((e) => e.name.includes("Desk test Steward")),
+    ).toBe(false);
+    const shot = await act({ type: "screenshot" });
+    expect(shot.ok).toBe(true);
+    const button = element(snap, "Press me", "button");
+    app.clear();
+    const clicked = await act({
+      type: "click",
+      target: { by: "point", ...center(button.bounds) },
+    });
+    expect(clicked.ok).toBe(true);
+    await app.waitFor((e) => e.event === "pressed");
+    desk.showIndicator(null);
+    await Bun.sleep(500);
+  }, 60_000);
+
+  test("Notepad's text area reads back what was typed into it", async () => {
+    const notepad = spawn("notepad.exe", [], { stdio: "ignore" });
+    try {
+      let edit: SnapshotElement | undefined;
+      for (let i = 0; i < 20 && !edit; i++) {
+        await Bun.sleep(500);
+        const snap = await snapshot();
+        edit = snap.elements.find(
+          (e) =>
+            e.app.toLowerCase() === "notepad" &&
+            (e.role === "edit" || e.role === "document"),
+        );
+      }
+      expect(edit).toBeDefined();
+      const text = "desk read-back check";
+      expect(
+        (
+          await act({
+            type: "type",
+            target: { by: "ref", ref: edit!.ref },
+            text,
+          })
+        ).ok,
+      ).toBe(true);
+      await Bun.sleep(300);
+      const after = (await snapshot()).elements.find(
+        (e) =>
+          e.ref !== undefined &&
+          e.app.toLowerCase() === "notepad" &&
+          e.role === edit!.role,
+      );
+      expect(after?.value).toBe(text);
+    } finally {
+      notepad.kill();
+    }
+  }, 60_000);
+
   test("unknown refs and points off the screen are TARGET_NOT_FOUND", async () => {
     await snapshot();
     expect(

@@ -10,18 +10,18 @@
  * fencing, idempotency, workspace-folder confinement, timeouts, local
  * consent and the kill switch.
  *
- * Release gate: this plugin hands a person's own machine to a Steward, so
- * it is not published and not offered until plugin signing ships
- * (BOFF-16561; spec §8 T7). `package.json` is `private` until then, which
- * makes `npm publish` refuse it, and it is in neither the agent's plugin
- * catalog nor the desk meta's provider list.
+ * Signing: this plugin hands a person's own machine to a Steward, so every
+ * release is signed (BOFF-16561; spec §8 T7) and the agent loads it only
+ * with a valid `vibe-plugin.sig.json`. It is offered opt-in: the agent's
+ * plugin catalog pins it (untrusted, not a default) and the desk meta lists
+ * it in `DESK_PROVIDERS` without `defaultOn` (BOFF-16566).
  *
  * At start the plugin launches its helper (Windows PowerShell running
  * UI Automation). On another platform, or when the helper cannot start (no
  * interactive desktop, PowerShell missing or blocked), it refuses to start
  * with a clear error and registers nothing.
  *
- * Configuration (`vibe config set <key> <value>`):
+ * Configuration (`vibe config --set <key>=<value>`):
  *   desk-windows.powershell   Windows PowerShell 5.1 for the helper
  *                             (default: %SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe)
  */
@@ -40,7 +40,7 @@ import { createLifecycleHooks } from "@vibecontrols/plugin-sdk/lifecycle";
 import { BoundLogger } from "@vibecontrols/plugin-sdk/log";
 
 import { type HelperStarter, WindowsDeskBackend } from "./backend.js";
-import type { HelperInfo } from "./helper.js";
+import type { HelperEvent, HelperInfo } from "./helper.js";
 
 const PLUGIN_NAME = "desk-windows";
 const PLUGIN_PACKAGE_NAME = "@vibecontrols/vibe-plugin-desk-windows";
@@ -48,6 +48,11 @@ const PLUGIN_VERSION = getPluginVersion();
 
 /** The provider type the `vibe-plugin-desk` meta routes to. */
 export const DESK_PROVIDER_TYPE = "desk";
+
+/** The desk meta's `desk`/`kill` service (vibe-plugin-desk, BOFF-16567). */
+interface DeskKillService {
+  kill(source: string): void;
+}
 
 export const DESK_WINDOWS_CONFIG = {
   powershell: "desk-windows.powershell",
@@ -144,7 +149,29 @@ export function createDeskWindowsPlugin(
             `${DESK_WINDOWS_CONFIG.powershell} is not an absolute path to powershell.exe; using the default`,
           );
         }
+        // The kill hotkey and the tray's "Stop Steward" press the desk
+        // meta's kill switch. Only pressing is offered: releasing it stays
+        // with the person (`vibe desk` on the CLI).
+        const onEvent = (event: HelperEvent) => {
+          if (event.event === "notice") {
+            log.warn(event.message);
+            return;
+          }
+          const kill = host.serviceRegistry?.getService?.<DeskKillService>(
+            "desk",
+            "kill",
+          );
+          if (!kill) {
+            log.error(
+              "Stop Steward was pressed but the desk plugin is not loaded; run `vibe desk kill`",
+            );
+            return;
+          }
+          log.warn(`kill switch pressed on this PC (${event.source})`);
+          kill.kill(`windows-${event.source}`);
+        };
         const candidate = new WindowsDeskBackend({
+          onEvent,
           ...(powershell ? { powershell } : {}),
           ...(options.env ? { env: options.env } : {}),
           ...(options.start ? { start: options.start } : {}),
@@ -207,7 +234,9 @@ export {
   UNMASKED_WARNING,
   WINDOWS_ACTIONS,
   WINDOWS_LIMITS,
+  type WindowsAppInfo,
   WindowsDeskBackend,
+  type WindowsIndicatorState,
 } from "./backend.js";
 export {
   defaultPowerShell,
@@ -217,7 +246,9 @@ export {
 } from "./env.js";
 export {
   HelperError,
+  type HelperEvent,
   type HelperInfo,
+  parseHelperEvent,
   WindowsHelper,
   WindowsUnavailableError,
 } from "./helper.js";

@@ -14,7 +14,12 @@ import {
   WINDOWS_ACTIONS,
   WindowsDeskBackend,
 } from "../backend.js";
-import { WindowsHelper, WindowsUnavailableError } from "../helper.js";
+import {
+  type HelperEvent,
+  parseHelperEvent,
+  WindowsHelper,
+  WindowsUnavailableError,
+} from "../helper.js";
 import { fakeStarter, posixShell, tempDir } from "./helpers.js";
 
 const context = (paths = {}) => ({
@@ -422,5 +427,116 @@ describe("WindowsDeskBackend", () => {
     });
     expect(browser.error?.code).toBe("DESK_OFFLINE");
     await desk.close();
+  });
+
+  test("activeApp names the app in front, or null when there is none", async () => {
+    const desk = backend();
+    const signal = new AbortController().signal;
+    expect(await desk.activeApp(signal)).toEqual({
+      name: "notepad",
+      bundleId: "notepad.exe",
+    });
+    await desk.close();
+    for (const [active, expected] of [
+      ["none", null],
+      ["nameless", null],
+      ["noexe", { name: "notepad" }],
+    ] as const) {
+      const other = backend("ready", [], { FAKE_ACTIVE: active });
+      expect(await other.activeApp(signal)).toEqual(expected);
+      await other.close();
+    }
+  });
+
+  test("activeApp throws when the helper cannot tell", async () => {
+    const desk = backend("fatal");
+    await expect(desk.activeApp(new AbortController().signal)).rejects.toThrow(
+      "no interactive desktop",
+    );
+    await desk.close();
+  });
+
+  test("showIndicator sends the state, hides it with null, and shows it again after a restart", async () => {
+    const sent: unknown[] = [];
+    let starts = 0;
+    const start: HelperStarter = async (options) => {
+      starts++;
+      const helper = await fakeStarter()(options);
+      const original = helper.request.bind(helper);
+      helper.request = (op, args, signal) => {
+        if (op === "indicator") sent.push(args?.["state"]);
+        return original(op, args, signal);
+      };
+      return helper;
+    };
+    const desk = new WindowsDeskBackend({ start, env: {} });
+    const state = {
+      stewardId: "s1",
+      stewardName: "Ops Steward",
+      since: "2026-12-03T10:00:00.000Z",
+    };
+    desk.showIndicator(state);
+    await Bun.sleep(100);
+    expect(sent).toEqual([
+      { stewardName: "Ops Steward", since: "2026-12-03T10:00:00.000Z" },
+    ]);
+    // The helper dies; the restarted one shows the indicator again.
+    const died = await desk.act(
+      { type: "click", target: { by: "point", x: 1, y: 1 } },
+      context(),
+    );
+    expect(died.ok).toBe(true);
+    (desk as unknown as { helper: WindowsHelper }).helper.kill();
+    expect((await desk.act({ type: "snapshot" }, context())).ok).toBe(true);
+    await Bun.sleep(50);
+    expect(starts).toBe(2);
+    expect(sent).toHaveLength(2);
+    desk.showIndicator(null);
+    await Bun.sleep(100);
+    expect(sent.at(-1)).toBeNull();
+    await desk.close();
+    // After close nothing is sent, and nothing throws.
+    desk.showIndicator(state);
+    await Bun.sleep(20);
+    expect(sent).toHaveLength(3);
+  });
+
+  test("showIndicator does not throw when the helper cannot start", async () => {
+    const desk = backend("fatal");
+    desk.showIndicator({ stewardId: "s", stewardName: "S", since: "now" });
+    await Bun.sleep(100);
+    await desk.close();
+  });
+
+  test("helper events reach onEvent; other lines are ignored", async () => {
+    const events: HelperEvent[] = [];
+    const desk = new WindowsDeskBackend({
+      start: fakeStarter(),
+      env: {},
+      onEvent: (event) => void events.push(event),
+    });
+    const helper = await (
+      desk as unknown as { ensureHelper(): Promise<WindowsHelper> }
+    ).ensureHelper();
+    await helper.request("events");
+    expect(events).toEqual([
+      { event: "kill", source: "hotkey" },
+      { event: "kill", source: "tray" },
+      { event: "kill", source: "hotkey" },
+      { event: "notice", message: "the kill hotkey is taken" },
+    ]);
+    await desk.close();
+  });
+
+  test("parseHelperEvent reads kill and notice lines only", () => {
+    expect(parseHelperEvent({ event: "kill", source: "tray" })).toEqual({
+      event: "kill",
+      source: "tray",
+    });
+    expect(
+      parseHelperEvent({ event: "notice", message: "x".repeat(600) }),
+    ).toEqual({ event: "notice", message: "x".repeat(500) });
+    expect(parseHelperEvent({ event: "notice", message: 3 })).toBeNull();
+    expect(parseHelperEvent({ id: 1, ok: true })).toBeNull();
   });
 });

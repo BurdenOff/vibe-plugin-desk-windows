@@ -23,6 +23,20 @@
 //                 key of a combo are held while the last is pressed
 //   scroll        notchesX, notchesY (positive: right, down), optional target
 //   focus_window  app (process name), optional title (substring)
+//   active_app    the app of the window in front: {"app":{"name","exe","title"}}
+//                 or {"app":null} when no window is in front
+//   indicator     state {stewardName, since} shows the "Steward in control"
+//                 indicator; state null hides it
+//
+// Events the helper sends on its own, without an id (BOFF-16566):
+//
+//   {"event":"kill","source":"hotkey"|"tray"}  the person pressed the kill
+//          hotkey (Ctrl+Alt+Shift+K) or "Stop Steward" in the tray menu
+//   {"event":"notice","message":"..."}          something the person should
+//          know, for example a kill hotkey another program already holds
+//
+// The indicator, the tray icon and the hotkey live on their own UI thread
+// (StewardControls), so the hotkey works while a request is running.
 //
 // Coordinates on the wire are pixels of the screenshot: (0, 0) is the top
 // left corner of the virtual screen. The process is per-monitor DPI aware,
@@ -34,8 +48,11 @@
 // "via":"uia" or "via":"input". Everything else, and every case where the
 // element has no fitting pattern, goes through SendInput, which is subject
 // to UIPI: windows of elevated (administrator) processes and the secure
-// desktop (UAC, lock screen) cannot be driven. That is refused with
-// DESK_OFFLINE, not ignored. Text itself is always typed as keystrokes:
+// desktop (UAC, lock screen) cannot be driven. Windows drops such input
+// without an error, so the helper checks first: a target (or, for keys, the
+// window in front) whose process runs at a higher integrity level than the
+// helper, and any action while the input desktop is not the user's desktop,
+// is refused with DESK_OFFLINE, not reported as done. Text itself is always typed as keystrokes:
 // ValuePattern.SetValue would replace the whole value, not type at the caret.
 
 using System;
@@ -218,6 +235,56 @@ namespace VibeDeskWindows
         [DllImport("user32.dll")]
         public static extern bool SetProcessDpiAwarenessContext(IntPtr value);
 
+        public const int WM_HOTKEY = 0x0312;
+        public const uint MOD_ALT = 0x0001;
+        public const uint MOD_CONTROL = 0x0002;
+        public const uint MOD_SHIFT = 0x0004;
+        public const uint MOD_NOREPEAT = 0x4000;
+        public const uint PROCESS_QUERY_LIMITED_INFORMATION = 0x1000;
+        public const uint TOKEN_QUERY = 0x0008;
+        public const int TokenIntegrityLevel = 25;
+        public const int UOI_NAME = 2;
+        public const uint DESKTOP_READOBJECTS = 0x0001;
+
+        [DllImport("user32.dll", SetLastError = true)]
+        public static extern bool RegisterHotKey(IntPtr hWnd, int id, uint modifiers, uint vk);
+
+        [DllImport("user32.dll")]
+        public static extern bool UnregisterHotKey(IntPtr hWnd, int id);
+
+        [DllImport("kernel32.dll")]
+        public static extern uint GetCurrentProcessId();
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        public static extern IntPtr OpenProcess(uint access, bool inherit, uint processId);
+
+        [DllImport("kernel32.dll")]
+        public static extern bool CloseHandle(IntPtr handle);
+
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        public static extern bool QueryFullProcessImageNameW(IntPtr process, int flags, StringBuilder name, ref int size);
+
+        [DllImport("advapi32.dll", SetLastError = true)]
+        public static extern bool OpenProcessToken(IntPtr process, uint access, out IntPtr token);
+
+        [DllImport("advapi32.dll", SetLastError = true)]
+        public static extern bool GetTokenInformation(IntPtr token, int infoClass, IntPtr info, int length, out int returned);
+
+        [DllImport("advapi32.dll")]
+        public static extern IntPtr GetSidSubAuthority(IntPtr sid, uint index);
+
+        [DllImport("advapi32.dll")]
+        public static extern IntPtr GetSidSubAuthorityCount(IntPtr sid);
+
+        [DllImport("user32.dll", SetLastError = true)]
+        public static extern IntPtr OpenInputDesktop(uint flags, bool inherit, uint access);
+
+        [DllImport("user32.dll")]
+        public static extern bool CloseDesktop(IntPtr desktop);
+
+        [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        public static extern bool GetUserObjectInformationW(IntPtr obj, int index, StringBuilder info, int length, out int needed);
+
         [DllImport("dwmapi.dll")]
         public static extern int DwmGetWindowAttribute(IntPtr hWnd, int attribute, out int value, int size);
 
@@ -297,6 +364,8 @@ namespace VibeDeskWindows
         private static StreamWriter output;
         private static Dictionary<string, RefEntry> refs = new Dictionary<string, RefEntry>();
         private static string uiaError;
+        private static uint ownPid;
+        private static int ownIntegrity = -1;
 
         public static int Run()
         {
@@ -340,6 +409,9 @@ namespace VibeDeskWindows
                 ready["uiaError"] = uiaError;
             }
             Write(ready);
+            ownPid = Native.GetCurrentProcessId();
+            ownIntegrity = IntegrityOf(ownPid);
+            StewardControls.Start();
 
             string line;
             while ((line = input.ReadLine()) != null)
@@ -363,12 +435,35 @@ namespace VibeDeskWindows
                 }
                 Write(Handle(request));
             }
+            StewardControls.Stop();
             return 0;
         }
 
+        private static readonly object writeLock = new object();
+
         private static void Write(Dictionary<string, object> message)
         {
-            output.WriteLine(json.Serialize(message));
+            string line = json.Serialize(message);
+            lock (writeLock)
+            {
+                output.WriteLine(line);
+            }
+        }
+
+        /// <summary>Send an event line (no id). Called from the UI thread too.</summary>
+        internal static void Emit(string name, string key, string value)
+        {
+            Dictionary<string, object> message = new Dictionary<string, object>();
+            message["event"] = name;
+            message[key] = value;
+            try
+            {
+                Write(message);
+            }
+            catch (Exception)
+            {
+                // stdout is gone: the agent stopped, and the helper is about to exit.
+            }
         }
 
         private static Dictionary<string, object> Handle(Dictionary<string, object> request)
@@ -377,8 +472,14 @@ namespace VibeDeskWindows
             try
             {
                 string op = GetString(request, "op");
+                if (op != "active_app" && op != "indicator")
+                {
+                    RequireUserDesktop();
+                }
                 switch (op)
                 {
+                    case "active_app": reply = OpActiveApp(); break;
+                    case "indicator": reply = OpIndicator(request); break;
                     case "screenshot": reply = OpScreenshot(); break;
                     case "snapshot": reply = OpSnapshot(); break;
                     case "click": reply = OpClick(request); break;
@@ -544,6 +645,10 @@ namespace VibeDeskWindows
                 }
                 uint pid;
                 Native.GetWindowThreadProcessId(hWnd, out pid);
+                if (pid == ownPid)
+                {
+                    return true; // the indicator and the tray window are not the person's apps
+                }
                 string app;
                 if (!apps.TryGetValue(pid, out app))
                 {
@@ -983,6 +1088,13 @@ namespace VibeDeskWindows
                 {
                     return ((ValuePattern)pattern).Current.Value ?? "";
                 }
+                // Rich edit and document controls (Notepad's "Text Editor",
+                // WordPad, many editors) expose their text through the Text
+                // pattern only. Read just enough for the snapshot's value.
+                if (element.TryGetCurrentPattern(TextPattern.Pattern, out pattern))
+                {
+                    return ((TextPattern)pattern).DocumentRange.GetText(MaxValue + 1) ?? "";
+                }
             }
             catch (ElementNotAvailableException)
             {
@@ -1095,6 +1207,210 @@ namespace VibeDeskWindows
                 return point;
             }
             throw new OpException("TARGET_NOT_FOUND", "unknown target kind");
+        }
+
+        // ------------------------------------------------------------------
+        // UIPI and the secure desktop
+
+        /// <summary>
+        /// The mandatory integrity level (the RID of the token's integrity
+        /// SID: 0x2000 medium, 0x3000 high, 0x4000 system) of a process, or
+        /// int.MaxValue when it cannot be read, which is the case for
+        /// processes of other users and of SYSTEM.
+        /// </summary>
+        private static int IntegrityOf(uint pid)
+        {
+            IntPtr process = Native.OpenProcess(Native.PROCESS_QUERY_LIMITED_INFORMATION, false, pid);
+            if (process == IntPtr.Zero)
+            {
+                return int.MaxValue;
+            }
+            try
+            {
+                IntPtr token;
+                if (!Native.OpenProcessToken(process, Native.TOKEN_QUERY, out token))
+                {
+                    return int.MaxValue;
+                }
+                try
+                {
+                    int length;
+                    Native.GetTokenInformation(token, Native.TokenIntegrityLevel, IntPtr.Zero, 0, out length);
+                    if (length <= 0)
+                    {
+                        return int.MaxValue;
+                    }
+                    IntPtr buffer = Marshal.AllocHGlobal(length);
+                    try
+                    {
+                        if (!Native.GetTokenInformation(token, Native.TokenIntegrityLevel, buffer, length, out length))
+                        {
+                            return int.MaxValue;
+                        }
+                        IntPtr sid = Marshal.ReadIntPtr(buffer); // TOKEN_MANDATORY_LABEL.Label.Sid
+                        int count = Marshal.ReadByte(Native.GetSidSubAuthorityCount(sid));
+                        if (count <= 0)
+                        {
+                            return int.MaxValue;
+                        }
+                        return Marshal.ReadInt32(Native.GetSidSubAuthority(sid, (uint)(count - 1)));
+                    }
+                    finally
+                    {
+                        Marshal.FreeHGlobal(buffer);
+                    }
+                }
+                finally
+                {
+                    Native.CloseHandle(token);
+                }
+            }
+            finally
+            {
+                Native.CloseHandle(process);
+            }
+        }
+
+        /// <summary>
+        /// Refuses input to a window whose process runs at a higher integrity
+        /// level than the helper (an administrator program, or another
+        /// user's): Windows (UIPI) drops that input without an error.
+        /// </summary>
+        private static void RequireDrivable(IntPtr window)
+        {
+            if (window == IntPtr.Zero)
+            {
+                return;
+            }
+            IntPtr root = Native.GetAncestor(window, Native.GA_ROOT);
+            uint pid;
+            Native.GetWindowThreadProcessId(root == IntPtr.Zero ? window : root, out pid);
+            if (pid == 0 || pid == ownPid)
+            {
+                return;
+            }
+            if (IntegrityOf(pid) > ownIntegrity)
+            {
+                throw new OpException("DESK_OFFLINE",
+                    "the window belongs to a program running as administrator or as another user; Windows does not let this desk send it input");
+            }
+        }
+
+        /// <summary>The window under a resolved target: its own window, or the one at its point.</summary>
+        private static void RequireDrivableAt(TargetPoint point)
+        {
+            if (point.Window != IntPtr.Zero)
+            {
+                RequireDrivable(point.Window);
+                return;
+            }
+            Native.POINT at;
+            at.X = point.X;
+            at.Y = point.Y;
+            RequireDrivable(Native.WindowFromPoint(at));
+        }
+
+        /// <summary>
+        /// Refuses every screen action while the input desktop is not the
+        /// user's desktop: a UAC prompt or the lock screen (the secure
+        /// desktop) is showing, and nothing can be seen or driven.
+        /// </summary>
+        private static void RequireUserDesktop()
+        {
+            IntPtr desktop = Native.OpenInputDesktop(0, false, Native.DESKTOP_READOBJECTS);
+            if (desktop == IntPtr.Zero)
+            {
+                throw new OpException("DESK_OFFLINE",
+                    "a UAC prompt or the lock screen is showing; the person must deal with it before the desk can continue");
+            }
+            try
+            {
+                StringBuilder name = new StringBuilder(64);
+                int needed;
+                if (Native.GetUserObjectInformationW(desktop, Native.UOI_NAME, name, name.Capacity * 2, out needed)
+                    && !string.Equals(name.ToString(), "Default", StringComparison.OrdinalIgnoreCase))
+                {
+                    throw new OpException("DESK_OFFLINE",
+                        "a UAC prompt or the lock screen is showing; the person must deal with it before the desk can continue");
+                }
+            }
+            finally
+            {
+                Native.CloseDesktop(desktop);
+            }
+        }
+
+        // ------------------------------------------------------------------
+        // own-machine safety (BOFF-16567): the app in front and the indicator
+
+        private static Dictionary<string, object> OpActiveApp()
+        {
+            Dictionary<string, object> reply = new Dictionary<string, object>();
+            reply["app"] = null;
+            IntPtr front = Native.GetForegroundWindow();
+            if (front == IntPtr.Zero)
+            {
+                return reply;
+            }
+            IntPtr root = Native.GetAncestor(front, Native.GA_ROOT);
+            if (root != IntPtr.Zero)
+            {
+                front = root;
+            }
+            uint pid;
+            Native.GetWindowThreadProcessId(front, out pid);
+            if (pid == 0 || pid == ownPid)
+            {
+                return reply;
+            }
+            string name;
+            try
+            {
+                name = Process.GetProcessById((int)pid).ProcessName;
+            }
+            catch (Exception)
+            {
+                return reply;
+            }
+            string exe = name + ".exe";
+            IntPtr process = Native.OpenProcess(Native.PROCESS_QUERY_LIMITED_INFORMATION, false, pid);
+            if (process != IntPtr.Zero)
+            {
+                try
+                {
+                    StringBuilder path = new StringBuilder(1024);
+                    int size = path.Capacity;
+                    if (Native.QueryFullProcessImageNameW(process, 0, path, ref size))
+                    {
+                        exe = Path.GetFileName(path.ToString());
+                    }
+                }
+                finally
+                {
+                    Native.CloseHandle(process);
+                }
+            }
+            Dictionary<string, object> app = new Dictionary<string, object>();
+            app["name"] = Clip(name, MaxName);
+            app["exe"] = Clip(exe, MaxName);
+            app["title"] = Clip(WindowTitle(front), MaxName);
+            reply["app"] = app;
+            return reply;
+        }
+
+        private static Dictionary<string, object> OpIndicator(Dictionary<string, object> request)
+        {
+            Dictionary<string, object> state = GetMap(request, "state");
+            if (state == null)
+            {
+                StewardControls.Hide();
+            }
+            else
+            {
+                string steward = (GetString(state, "stewardName") ?? "").Trim();
+                StewardControls.Show(Clip(steward.Length > 0 ? steward : "A Steward", 60));
+            }
+            return new Dictionary<string, object>();
         }
 
         /// <summary>Refuses a ref or window target that another window covers at its point.</summary>
@@ -1348,6 +1664,7 @@ namespace VibeDeskWindows
         private static Dictionary<string, object> OpClick(Dictionary<string, object> request)
         {
             TargetPoint point = Resolve(GetMap(request, "target"));
+            RequireDrivableAt(point);
             bool right = GetString(request, "button") == "right";
             int count = GetInt(request, "count", 1) == 2 ? 2 : 1;
             // A right or double click has no control pattern: it is input.
@@ -1374,6 +1691,7 @@ namespace VibeDeskWindows
             if (target != null)
             {
                 TargetPoint point = Resolve(target);
+                RequireDrivableAt(point);
                 bool focused = false;
                 if (point.Element != null)
                 {
@@ -1397,6 +1715,8 @@ namespace VibeDeskWindows
                     Send(click);
                 }
             }
+            // The keystrokes go to the window in front, whatever was focused.
+            RequireDrivable(Native.GetForegroundWindow());
             List<Native.INPUT> inputs = new List<Native.INPUT>();
             foreach (char unit in text)
             {
@@ -1444,6 +1764,7 @@ namespace VibeDeskWindows
                 }
                 presses.Add(ComboInputs(combo));
             }
+            RequireDrivable(Native.GetForegroundWindow());
             foreach (List<Native.INPUT> press in presses)
             {
                 Send(press);
@@ -1549,6 +1870,7 @@ namespace VibeDeskWindows
             if (target != null)
             {
                 TargetPoint point = Resolve(target);
+                RequireDrivableAt(point);
                 if (point.Element != null && (notchesX != 0 || notchesY != 0)
                     && TryScrollPattern(point.Element, notchesX, notchesY))
                 {
@@ -1556,6 +1878,14 @@ namespace VibeDeskWindows
                 }
                 RequireUncovered(point);
                 MovePointer(point.X, point.Y);
+            }
+            else
+            {
+                Native.POINT cursor;
+                if (Native.GetCursorPos(out cursor))
+                {
+                    RequireDrivable(Native.WindowFromPoint(cursor));
+                }
             }
             List<Native.INPUT> inputs = new List<Native.INPUT>();
             // A positive wheel delta scrolls up, so "down" is negative.
@@ -1581,6 +1911,289 @@ namespace VibeDeskWindows
             Dictionary<string, object> reply = new Dictionary<string, object>();
             reply["title"] = Clip(WindowTitle(window.Handle), MaxName);
             return reply;
+        }
+    }
+
+    /// <summary>
+    /// The person's controls while a Steward drives this PC (BOFF-16567,
+    /// BOFF-16566): an orange border around every screen and a label naming
+    /// the Steward (both click-through, never focused, never in a snapshot),
+    /// a tray icon with "Stop Steward", and the kill hotkey Ctrl+Alt+Shift+K.
+    /// The hotkey is registered for as long as the helper runs; the border,
+    /// label and tray icon show only while a Steward is in control.
+    ///
+    /// Everything runs on one STA thread with its own message loop, so the
+    /// hotkey and the tray menu answer while a request is running on the
+    /// main thread. Pressing either sends {"event":"kill"} to the plugin,
+    /// which presses the desk meta's kill switch.
+    /// </summary>
+    internal static class StewardControls
+    {
+        public const string HotkeyLabel = "Ctrl+Alt+Shift+K";
+        private const int HotkeyId = 0x5D31;
+        private const uint VK_K = 0x4B;
+        private const int BorderWidth = 4;
+
+        private static Thread thread;
+        private static ControlWindow window;
+        private static readonly ManualResetEvent started = new ManualResetEvent(false);
+
+        public static void Start()
+        {
+            thread = new Thread(Loop);
+            thread.IsBackground = true;
+            thread.Name = "steward-controls";
+            thread.SetApartmentState(ApartmentState.STA);
+            thread.Start();
+            // The hotkey must be live before the first action; the thread
+            // creates one invisible window, which takes milliseconds.
+            started.WaitOne(5000);
+        }
+
+        public static void Stop()
+        {
+            try
+            {
+                Post(delegate { window.HideIndicator(); Application.ExitThread(); });
+            }
+            catch (OpException)
+            {
+                // never started
+            }
+        }
+
+        public static void Show(string steward)
+        {
+            Post(delegate { window.ShowIndicator(steward); });
+        }
+
+        public static void Hide()
+        {
+            Post(delegate { window.HideIndicator(); });
+        }
+
+        private static void Post(MethodInvoker call)
+        {
+            ControlWindow current = window;
+            if (current == null || !current.IsHandleCreated)
+            {
+                throw new OpException("DESK_OFFLINE", "the Steward indicator is not running");
+            }
+            current.BeginInvoke(call);
+        }
+
+        private static void Loop()
+        {
+            try
+            {
+                window = new ControlWindow();
+                IntPtr handle = window.Handle; // creates the window on this thread
+                if (!Native.RegisterHotKey(handle, HotkeyId, Native.MOD_CONTROL | Native.MOD_ALT | Native.MOD_SHIFT | Native.MOD_NOREPEAT, VK_K))
+                {
+                    Helper.Emit("notice", "message",
+                        "the kill hotkey " + HotkeyLabel + " is taken by another program (error " + Marshal.GetLastWin32Error()
+                        + "); stop the Steward from the tray icon or with `vibe desk kill`");
+                }
+                started.Set();
+                Application.Run();
+                Native.UnregisterHotKey(handle, HotkeyId);
+            }
+            catch (Exception ex)
+            {
+                started.Set();
+                Helper.Emit("notice", "message", "the Steward indicator and kill hotkey could not start: " + ex.Message);
+            }
+        }
+
+        /// <summary>Invisible window that owns the hotkey and the indicator.</summary>
+        private sealed class ControlWindow : Form
+        {
+            private readonly List<Form> overlays = new List<Form>();
+            private NotifyIcon tray;
+
+            public ControlWindow()
+            {
+                ShowInTaskbar = false;
+                FormBorderStyle = FormBorderStyle.None;
+                Opacity = 0;
+            }
+
+            protected override void SetVisibleCore(bool value)
+            {
+                base.SetVisibleCore(false); // never shown
+            }
+
+            protected override void WndProc(ref Message m)
+            {
+                if (m.Msg == Native.WM_HOTKEY && m.WParam.ToInt32() == HotkeyId)
+                {
+                    Helper.Emit("kill", "source", "hotkey");
+                    return;
+                }
+                base.WndProc(ref m);
+            }
+
+            public void ShowIndicator(string steward)
+            {
+                HideIndicator();
+                string text = "Steward " + steward + " is in control. Stop: " + HotkeyLabel;
+                foreach (Screen screen in Screen.AllScreens)
+                {
+                    Rectangle b = screen.Bounds;
+                    overlays.Add(Overlay.Bar(new Rectangle(b.Left, b.Top, b.Width, BorderWidth)));
+                    overlays.Add(Overlay.Bar(new Rectangle(b.Left, b.Bottom - BorderWidth, b.Width, BorderWidth)));
+                    overlays.Add(Overlay.Bar(new Rectangle(b.Left, b.Top, BorderWidth, b.Height)));
+                    overlays.Add(Overlay.Bar(new Rectangle(b.Right - BorderWidth, b.Top, BorderWidth, b.Height)));
+                }
+                Rectangle primary = Screen.PrimaryScreen.Bounds;
+                overlays.Add(Overlay.Label(text, primary));
+                foreach (Form overlay in overlays)
+                {
+                    overlay.Show();
+                }
+
+                tray = new NotifyIcon();
+                tray.Icon = SystemIcons.Shield;
+                tray.Text = Clip63("Steward " + steward + " is in control");
+                ContextMenu menu = new ContextMenu();
+                menu.MenuItems.Add(new MenuItem("Stop Steward (" + HotkeyLabel + ")", delegate { Helper.Emit("kill", "source", "tray"); }));
+                tray.ContextMenu = menu;
+                tray.Visible = true;
+            }
+
+            public void HideIndicator()
+            {
+                foreach (Form overlay in overlays)
+                {
+                    overlay.Close();
+                    overlay.Dispose();
+                }
+                overlays.Clear();
+                if (tray != null)
+                {
+                    tray.Visible = false;
+                    tray.Dispose();
+                    tray = null;
+                }
+            }
+
+            private static string Clip63(string text)
+            {
+                return text.Length <= 63 ? text : text.Substring(0, 62) + "…";
+            }
+        }
+
+        /// <summary>A topmost, click-through, never-activated window.</summary>
+        private sealed class Overlay : Form
+        {
+            private const int WS_EX_TOPMOST = 0x00000008;
+            private const int WS_EX_TRANSPARENT = 0x00000020;
+            private const int WS_EX_TOOLWINDOW = 0x00000080;
+            private const int WS_EX_NOACTIVATE = 0x08000000;
+
+            private const int WM_GETMINMAXINFO = 0x0024;
+
+            private static readonly Color Orange = Color.FromArgb(255, 140, 0);
+
+            /// <summary>The size asked for; Windows otherwise widens a thin bar to its minimum window size.</summary>
+            private readonly Rectangle wanted;
+
+            private Overlay(Rectangle bounds)
+            {
+                wanted = bounds;
+                FormBorderStyle = FormBorderStyle.None;
+                ShowInTaskbar = false;
+                StartPosition = FormStartPosition.Manual;
+                TopMost = true;
+                MinimumSize = new Size(1, 1);
+                Bounds = bounds;
+                // Opacity below 1 makes the window layered, which together
+                // with WS_EX_TRANSPARENT lets every click pass through it and
+                // keeps it out of WindowFromPoint (the cover check).
+                Opacity = 0.9;
+            }
+
+            public static Overlay Bar(Rectangle bounds)
+            {
+                Overlay bar = new Overlay(bounds);
+                bar.BackColor = Orange;
+                return bar;
+            }
+
+            public static Overlay Label(string text, Rectangle screen)
+            {
+                Font font = new Font("Segoe UI", 10f, FontStyle.Bold);
+                Size size = TextRenderer.MeasureText(text, font);
+                int width = size.Width + 24;
+                int height = size.Height + 10;
+                Overlay label = new Overlay(new Rectangle(
+                    screen.Left + (screen.Width - width) / 2, screen.Top + BorderWidth, width, height));
+                label.BackColor = Orange;
+                label.caption = text;
+                label.captionFont = font;
+                return label;
+            }
+
+            // Drawn, not a child Label control: a child window would not be
+            // click-through like its layered, transparent parent.
+            private string caption;
+            private Font captionFont;
+
+            protected override void OnPaint(PaintEventArgs e)
+            {
+                base.OnPaint(e);
+                if (caption != null)
+                {
+                    TextRenderer.DrawText(e.Graphics, caption, captionFont, ClientRectangle, Color.Black,
+                        TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine);
+                }
+            }
+
+            protected override void Dispose(bool disposing)
+            {
+                if (disposing && captionFont != null)
+                {
+                    captionFont.Dispose();
+                    captionFont = null;
+                }
+                base.Dispose(disposing);
+            }
+
+            protected override bool ShowWithoutActivation
+            {
+                get { return true; }
+            }
+
+            // A 4-pixel bar is smaller than the minimum tracking size Windows
+            // reports by default (the real desk showed 16-pixel bars), so the
+            // minimum is lowered for these windows, and the bounds are set
+            // again once the window exists.
+            protected override void WndProc(ref Message m)
+            {
+                base.WndProc(ref m);
+                if (m.Msg == WM_GETMINMAXINFO)
+                {
+                    // MINMAXINFO: ptReserved, ptMaxSize, ptMaxPosition, ptMinTrackSize, ptMaxTrackSize.
+                    Marshal.WriteInt32(m.LParam, 24, 1);
+                    Marshal.WriteInt32(m.LParam, 28, 1);
+                }
+            }
+
+            protected override void OnShown(EventArgs e)
+            {
+                base.OnShown(e);
+                Bounds = wanted;
+            }
+
+            protected override CreateParams CreateParams
+            {
+                get
+                {
+                    CreateParams cp = base.CreateParams;
+                    cp.ExStyle |= WS_EX_TOPMOST | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
+                    return cp;
+                }
+            }
         }
     }
 }

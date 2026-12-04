@@ -13,7 +13,11 @@
  *             or `{"fatal":"why"}` once at start;
  *   agent  -> `{"id":1,"op":"click",...}`;
  *   helper -> `{"id":1,"ok":true,...}` or
- *             `{"id":1,"ok":false,"code":"TARGET_NOT_FOUND","message":"..."}`.
+ *             `{"id":1,"ok":false,"code":"TARGET_NOT_FOUND","message":"..."}`;
+ *   helper -> `{"event":"kill","source":"hotkey"}` or
+ *             `{"event":"notice","message":"..."}` at any time, without an id:
+ *             the person pressed the kill hotkey or "Stop Steward" in the tray
+ *             menu, or something they should know (see {@link HelperEvent}).
  *
  * Requests run one at a time, in order. A request whose signal aborts is
  * answered at once with an error; if the helper has not answered it within
@@ -63,6 +67,35 @@ export interface HelperInfo {
 
 export type HelperReply = Record<string, unknown>;
 
+/** A line the helper sends on its own, not as an answer. */
+export type HelperEvent =
+  | {
+      event: "kill";
+      /** The kill hotkey, or "Stop Steward" in the tray menu. */
+      source: "hotkey" | "tray";
+    }
+  | {
+      /** Something the person should know, for example a taken kill hotkey. */
+      event: "notice";
+      message: string;
+    };
+
+/** The event in a protocol line, or null when the line is not one. */
+export function parseHelperEvent(
+  line: Record<string, unknown>,
+): HelperEvent | null {
+  if (line["event"] === "kill") {
+    return {
+      event: "kill",
+      source: line["source"] === "tray" ? "tray" : "hotkey",
+    };
+  }
+  if (line["event"] === "notice" && typeof line["message"] === "string") {
+    return { event: "notice", message: line["message"].slice(0, 500) };
+  }
+  return null;
+}
+
 export interface HelperOptions {
   /** The command that starts the helper, e.g. [powershell.exe, "-NoProfile", ..., "-File", script]. */
   command: readonly string[];
@@ -72,6 +105,8 @@ export interface HelperOptions {
   startTimeoutMs?: number;
   /** After an abort, how long to wait for the late answer before killing the helper. */
   abortGraceMs?: number;
+  /** Called for every event line (kill hotkey, tray menu, notices). */
+  onEvent?: (event: HelperEvent) => void;
 }
 
 export const HELPER_LIMITS = {
@@ -283,7 +318,11 @@ export class WindowsHelper {
       return;
     }
     const id = parsed["id"];
-    if (typeof id !== "number") return;
+    if (typeof id !== "number") {
+      const event = parseHelperEvent(parsed);
+      if (event) this.options.onEvent?.(event);
+      return;
+    }
     const entry = this.pending.get(id);
     if (!entry) return;
     this.pending.delete(id);

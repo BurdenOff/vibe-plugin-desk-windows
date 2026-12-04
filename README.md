@@ -4,18 +4,55 @@ The Windows provider for BotManor Stewards desks. It lets a Steward use a person
 
 Install it next to the desk meta plugin. The meta routes actions here and enforces fencing, idempotency, timeouts, the workspace folder, local consent and the kill switch. This plugin drives the desktop.
 
+## Install
+
+**What the PC needs.**
+
+- Windows 10 or 11, or Windows Server 2019 or later, with a person signed in to the desktop. The agent must run as that person, not as a service: a service has no desktop to drive.
+- Windows PowerShell 5.1 and the .NET Framework 4.x, both built into Windows. PowerShell must run in Full Language mode, and no application control policy may block `Add-Type`: the helper compiles `helper/DeskWindowsHelper.cs` when it starts.
+- The VibeControls agent with the desk meta plugin, `@vibecontrols/vibe-plugin-desk`.
+
+**Install both plugins** as the signed-in person:
+
+```powershell
+vibe plugin install @vibecontrols/vibe-plugin-desk
+vibe plugin install @vibecontrols/vibe-plugin-desk-windows
+```
+
+Desk plugins are never trusted by default, so each install asks for confirmation (`--yes` confirms in a non-interactive run). The agent loads a desk plugin only when its `vibe-plugin.sig.json` verifies against a key in the agent's trust root; a changed or unsigned package is refused.
+
+**Turn remote control on.** It stays off after the install. The person at the PC turns it on with `vibe config --set desk.remote-control=on`, and can stop everything at any time with `vibe desk kill`, the kill hotkey **Ctrl+Alt+Shift+K**, or **Stop Steward** in the tray icon's menu.
+
+**Status.** Published, signed and offered opt-in: the agent's plugin catalog lists it as untrusted (install asks) and not a default, pinned to a signed release's integrity, and the desk meta lists it in `DESK_PROVIDERS` without `defaultOn`. Nothing installs it for anyone; the person installs it on purpose. It was checked on a real Windows Server 2025 desktop through the desk meta (BOFF-16566, algoshred/audit `products/botmanor/BOFF-16566/`).
+
+## While a Steward is in control
+
+- **Indicator.** An orange border around every screen and a label at the top of the main screen, "Steward <name> is in control. Stop: Ctrl+Alt+Shift+K". Both let clicks through, never take the focus and never appear in a snapshot. A tray icon (a shield) carries the same text and a **Stop Steward** menu item. The indicator comes back by itself if the helper restarts.
+- **Kill hotkey.** Ctrl+Alt+Shift+K works for as long as the agent runs, also while an action is running, and presses the desk meta's kill switch (source `windows-hotkey`; `windows-tray` for the tray menu). Releasing the kill switch stays with the person, on the CLI. If another program already holds the hotkey, the agent log says so and the tray menu and `vibe desk kill` still work.
+- **App allow list.** The plugin tells the desk meta which app is in front (the process name, such as `notepad`, and the executable, `notepad.exe`), so the person's per-app allow list is enforced on every action.
+
 ## Release and signing
 
-This plugin hands a person's own machine to a Steward, so every release is signed (BOFF-16561, BotManor spec 10 §8 T7). The agent loads a desk plugin only with a valid `vibe-plugin.sig.json` from a key in its trust root.
+This plugin hands a person's own machine to a Steward, so every release is signed (BOFF-16561, BotManor spec 10 §8 T7).
 
-- Every push to `main` runs `.github/workflows/release.yml`. It stamps the next free CalVer version, runs `boff sanity --force`, builds, signs the package with the `VIBE_PLUGIN_SIGNING_KEY` secret under the key id in the `VIBE_PLUGIN_SIGNING_KEY_ID` variable, checks the packed tarball the way the agent does, and publishes it to npm through npm trusted publishing (GitHub Actions OIDC, no npm token).
-- npm trusts the calling file: `@vibecontrols/vibe-plugin-desk-windows` needs a trusted publisher for `Algoshred/vibe-plugin-desk-windows` and `release.yml`. A package that was never published needs its first publish by hand before the trusted publisher can be added.
-- `npm-unpublish.yml` documents unpublish and deprecate; npm tokens can no longer perform them, so a maintainer runs them from their own npm session.
+- Every push to `main` runs `.github/workflows/release.yml`. It stamps the next free CalVer version, runs `boff sanity --force`, builds, signs the package with the `VIBE_PLUGIN_SIGNING_KEY` secret under the key id in the `VIBE_PLUGIN_SIGNING_KEY_ID` variable (`vc-plugins-2026-11`), checks the packed tarball the way the agent does, and publishes it to npm under `latest` through npm trusted publishing (GitHub Actions OIDC, no npm token).
+- npm trusts the calling file: the trusted publisher of `@vibecontrols/vibe-plugin-desk-windows` is `Algoshred/vibe-plugin-desk-windows` with `release.yml`. Renaming the file, or publishing from another workflow, breaks the publish until the registration on npmjs.com is changed.
+- Never clear the `VIBE_PLUGIN_SIGNING_KEY_ID` variable to get a release through: an unsigned desk plugin does not load.
+- Unpublish and deprecate are not trusted-publishing operations. A maintainer runs them from their own npm session with 2FA (`npm-unpublish.yml` documents the commands). To withdraw a bad release, deprecate it (`npm deprecate @vibecontrols/vibe-plugin-desk-windows@<version> "<reason>"`); a catalog pin keeps agents on the release it names.
 
-Publishing does not offer the plugin to anyone. It is not in the agent's plugin catalog, and not in the desk meta's provider list. Enabling it is a separate change that:
+The one-time bootstrap is done: the signing key is a repository secret, `2026.1202.1` was published by hand with the npm token, and `2026.1202.2` was the first release published through OIDC (BOFF-16566).
 
-1. catalogues the package in the agent as `trusted: false` with a pinned `integrity`;
-2. adds it to the desk meta's `DESK_PROVIDERS` as opt-in, with no `defaultOn`.
+**Check a published release** the way the agent does, with the agent's verifier and trust root (a clone of `Algoshred/vibecontrols-agent` next to this one):
+
+```bash
+mkdir -p ../desk-windows-check && cd ../desk-windows-check
+npm pack @vibecontrols/vibe-plugin-desk-windows@<version> && tar -xzf *.tgz
+bun -e 'import { verifyPluginPackage } from "../vibecontrols-agent/src/core/plugin-signature.ts";
+import { PLUGIN_SIGNING_KEYS } from "../vibecontrols-agent/src/config/plugin-trust-root.ts";
+console.log(verifyPluginPackage("package", "@vibecontrols/vibe-plugin-desk-windows", PLUGIN_SIGNING_KEYS));'
+```
+
+It prints `{ ok: true, keyId: "vc-plugins-2026-11", ... }` for a good release and `ok: false` with a reason, such as `FILE_CHANGED`, otherwise.
 
 ## How it works
 
@@ -32,18 +69,18 @@ Starting PowerShell costs one to three seconds, so it happens once. A helper tha
 
 ## Actions
 
-| Action         | What it does                                                                                                                                 |
-| -------------- | -------------------------------------------------------------------------------------------------------------------------------------------- |
-| `screenshot`   | PNG of every monitor. Password fields and fields labelled as secrets are boxed out in black before the image leaves the helper.              |
-| `snapshot`     | The windows, and the controls on screen, each with a ref (`e1`, `e2`, ...). Password values are never read.                                  |
-| `click`        | Clicks a ref, a point or a window. Takes `button` and a double-click `count`.                                                                |
-| `type`         | Types text, after focusing a ref, point or window if one is given. Newline is Enter, tab is Tab.                                             |
-| `key`          | Presses keys in Playwright syntax, for example `Enter`, `Control+a` or `Shift+ArrowDown`.                                                    |
-| `scroll`       | Turns the wheel by `dx`/`dy` pixels (100 pixels a notch), over a ref, point or window if one is given.                                       |
-| `focus_window` | Brings the front-most window of a process to the front. `app` is the process name (`notepad` or `notepad.exe`), `title` a part of the title. |
-| `shell`        | Runs a command with `cmd.exe /d /s /c` in the workspace folder. A command that overruns is ended with its whole process tree.                |
-| `read_file`    | Reads a file in the workspace folder.                                                                                                        |
-| `write_file`   | Writes a file in the workspace folder.                                                                                                       |
+| Action         | What it does                                                                                                                                                                                                                                  |
+| -------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `screenshot`   | PNG of every monitor. Password fields and fields labelled as secrets are boxed out in black before the image leaves the helper. The Steward indicator (border and label) is in the image, as the person sees it.                              |
+| `snapshot`     | The windows, and the controls on screen, each with a ref (`e1`, `e2`, ...). Text fields and documents carry the start of their text (UI Automation Value or Text pattern, so Notepad's document is read too). Password values are never read. |
+| `click`        | Clicks a ref, a point or a window. Takes `button` and a double-click `count`.                                                                                                                                                                 |
+| `type`         | Types text, after focusing a ref, point or window if one is given. Newline is Enter, tab is Tab.                                                                                                                                              |
+| `key`          | Presses keys in Playwright syntax, for example `Enter`, `Control+a` or `Shift+ArrowDown`.                                                                                                                                                     |
+| `scroll`       | Turns the wheel by `dx`/`dy` pixels (100 pixels a notch), over a ref, point or window if one is given.                                                                                                                                        |
+| `focus_window` | Brings the front-most window of a process to the front. `app` is the process name (`notepad` or `notepad.exe`), `title` a part of the title.                                                                                                  |
+| `shell`        | Runs a command with `cmd.exe /d /s /c` in the workspace folder. A command that overruns is ended with its whole process tree.                                                                                                                 |
+| `read_file`    | Reads a file in the workspace folder.                                                                                                                                                                                                         |
+| `write_file`   | Writes a file in the workspace folder.                                                                                                                                                                                                        |
 
 `navigate` and `secret_fill` are browser actions. The meta refuses them for this provider.
 
@@ -58,16 +95,16 @@ Starting PowerShell costs one to three seconds, so it happens once. A helper tha
 
 **What Windows does not allow.**
 
-- Input to windows of programs running as administrator is blocked by Windows (UIPI).
-- Nothing can be driven while the screen is locked or a UAC prompt is showing.
+- Input to windows of programs running as administrator, or as another user, is blocked by Windows (UIPI). Windows drops such input without an error, so the helper compares the target's integrity level with its own first: a click, scroll or typing aimed at such a window, and keys or text while such a window is in front, are refused.
+- Nothing can be seen or driven while a UAC prompt or the lock screen (the secure desktop) is showing. The helper checks the input desktop before every screen action.
 
-Both return `DESK_OFFLINE`; they are not silently ignored.
+Both return `DESK_OFFLINE`; they are not silently ignored, and nothing is reported as done that did not happen. The agent never elevates: it runs as the signed-in person, so a UAC prompt is the person's to answer.
 
 **What the helper and commands inherit.** The helper and `shell` commands get a short allow-list of the agent's environment (`SystemRoot`, `PATH`, `TEMP`, `USERPROFILE`, ...), never the agent's own tokens.
 
 ## Configuration
 
-Set with `vibe config set <key> <value>`:
+Set with `vibe config --set <key>=<value>`:
 
 | Key                       | Default                                                       | Meaning                                                         |
 | ------------------------- | ------------------------------------------------------------- | --------------------------------------------------------------- |

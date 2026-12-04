@@ -115,6 +115,65 @@ describe("the desk-windows plugin", () => {
     );
   });
 
+  test("the kill hotkey and the tray press the desk meta's kill switch", async () => {
+    const kills: string[] = [];
+    const { host, providers } = fakeHost();
+    host.serviceRegistry = {
+      ...host.serviceRegistry,
+      getService: <T>(plugin: string, name: string) =>
+        (plugin === "desk" && name === "kill"
+          ? { kill: (source: string) => void kills.push(source) }
+          : undefined) as T | undefined,
+    };
+    const { logger, lines } = recordingLogger();
+    const plugin = createDeskWindowsPlugin({
+      platform: "win32",
+      start: fakeStarter(),
+      env: { SystemRoot: "C:\\Windows" },
+    })(profile(logger));
+    await plugin.onServerStart?.({}, host);
+    const desk = providers[0]!.provider as WindowsDeskBackend;
+    const helper = await (
+      desk as unknown as {
+        ensureHelper(): Promise<{ request(op: string): Promise<unknown> }>;
+      }
+    ).ensureHelper();
+    await helper.request("events");
+    expect(kills).toEqual(["windows-hotkey", "windows-tray", "windows-hotkey"]);
+    expect(
+      lines.some(
+        (l) =>
+          l.level === "warn" && l.message.includes("the kill hotkey is taken"),
+      ),
+    ).toBe(true);
+    await plugin.onServerStop?.();
+  });
+
+  test("a kill without the desk meta is logged, not lost silently", async () => {
+    const { host, providers } = fakeHost();
+    const { logger, lines } = recordingLogger();
+    const plugin = createDeskWindowsPlugin({
+      platform: "win32",
+      start: fakeStarter(),
+      env: { SystemRoot: "C:\\Windows" },
+    })(profile(logger));
+    await plugin.onServerStart?.({}, host);
+    const desk = providers[0]!.provider as WindowsDeskBackend;
+    const helper = await (
+      desk as unknown as {
+        ensureHelper(): Promise<{ request(op: string): Promise<unknown> }>;
+      }
+    ).ensureHelper();
+    await helper.request("events");
+    expect(
+      lines.some(
+        (l) =>
+          l.level === "error" && l.message.includes("run `vibe desk kill`"),
+      ),
+    ).toBe(true);
+    await plugin.onServerStop?.();
+  });
+
   test("uses a valid configured PowerShell and ignores an invalid one", async () => {
     const commands: string[][] = [];
     const good = fakeHost({
