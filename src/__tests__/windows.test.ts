@@ -924,6 +924,9 @@ describe.skipIf(!RUN)("desk contract v3 on a real Windows desktop", () => {
     });
     expect(switches.error?.code).toBe("SHELL_NOT_ALLOWED");
     expect(switches.error?.detail?.["reason"]).toBe("switch_argument");
+    const consoleProgram = await act({ type: "open_app", app: "ping" });
+    expect(consoleProgram.error?.code).toBe("SHELL_NOT_ALLOWED");
+    expect(consoleProgram.error?.detail?.["reason"]).toBe("console_program");
     const shell = await act({ type: "open_app", app: "cmd" });
     expect(shell.error?.code).toBe("SHELL_NOT_ALLOWED");
     const ps = await act({ type: "open_app", app: "powershell.exe" });

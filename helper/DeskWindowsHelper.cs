@@ -332,6 +332,17 @@ namespace VibeDeskWindows
         [DllImport("wtsapi32.dll")]
         public static extern void WTSFreeMemory(IntPtr memory);
 
+        public const int STD_INPUT_HANDLE = -10;
+        public const int STD_OUTPUT_HANDLE = -11;
+        public const int STD_ERROR_HANDLE = -12;
+        public const uint HANDLE_FLAG_INHERIT = 0x00000001;
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        public static extern IntPtr GetStdHandle(int which);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        public static extern bool SetHandleInformation(IntPtr handle, uint mask, uint flags);
+
         public static long ExStyle(IntPtr hWnd)
         {
             if (IntPtr.Size == 8)
@@ -415,6 +426,18 @@ namespace VibeDeskWindows
         public static int Run()
         {
             SetDpiAwareness();
+            // The protocol pipes stay with this process: an application that
+            // open_app starts must not inherit them (it could write into the
+            // reply stream, or keep the pipes open after the helper exits).
+            int[] standard = { Native.STD_INPUT_HANDLE, Native.STD_OUTPUT_HANDLE, Native.STD_ERROR_HANDLE };
+            foreach (int which in standard)
+            {
+                IntPtr handle = Native.GetStdHandle(which);
+                if (handle != IntPtr.Zero && handle != new IntPtr(-1))
+                {
+                    Native.SetHandleInformation(handle, Native.HANDLE_FLAG_INHERIT, 0);
+                }
+            }
             json = new JavaScriptSerializer();
             json.MaxJsonLength = int.MaxValue;
             json.RecursionLimit = 32;
@@ -2150,7 +2173,9 @@ namespace VibeDeskWindows
             "cmstp", "odbcconf", "msdt", "python", "pythonw", "py", "pyw", "node", "bun", "deno", "perl",
             "ruby", "java", "javaw", "runas", "sc", "net", "net1", "netsh", "taskkill", "curl", "ftp",
             "ssh", "scp", "sftp", "tar", "expand", "extrac32", "makecab", "winrm", "winrs", "psexec",
-            "vibe", "vibecontrols"
+            "vibe", "vibecontrols", "presentationhost", "infdefaultinstall", "scriptrunner",
+            "syncappvpublishingserver", "appvlp", "pcwrun", "mavinject", "dfsvc", "ieexec", "msxsl",
+            "wsreset", "launch-vsdevshell", "devenv", "code", "cursor"
         };
 
         /// <summary>The desktop and taskbar windows of the shell: never closed or resized.</summary>
@@ -3477,7 +3502,49 @@ namespace VibeDeskWindows
                     Detail("reason", "not_a_program"));
             }
             RefuseCommandRunner(Path.GetFileName(spec.Exe));
+            if (SubsystemOf(spec.Exe) != 2)
+            {
+                // Console programs (shutdown.exe, robocopy.exe, ...) act on
+                // their arguments, which is what the shell action is for.
+                throw new OpException("SHELL_NOT_ALLOWED",
+                    Clip(Path.GetFileName(spec.Exe), 60) + " is a console program; use the shell action, which needs allowShell",
+                    Detail("reason", "console_program"));
+            }
             return spec;
+        }
+
+        /// <summary>The PE optional header's Subsystem (2: Windows GUI, 3: console), or 0 when unreadable.</summary>
+        private static int SubsystemOf(string exe)
+        {
+            try
+            {
+                using (FileStream file = new FileStream(exe, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
+                using (BinaryReader reader = new BinaryReader(file))
+                {
+                    if (file.Length < 0x40 || reader.ReadUInt16() != 0x5A4D)
+                    {
+                        return 0;
+                    }
+                    file.Seek(0x3C, SeekOrigin.Begin);
+                    int peOffset = reader.ReadInt32();
+                    if (peOffset <= 0 || peOffset > file.Length - 4 - 20 - 70)
+                    {
+                        return 0;
+                    }
+                    file.Seek(peOffset, SeekOrigin.Begin);
+                    if (reader.ReadUInt32() != 0x00004550)
+                    {
+                        return 0;
+                    }
+                    // COFF header (20 bytes), then the optional header: Subsystem at offset 68 for PE32 and PE32+.
+                    file.Seek(peOffset + 4 + 20 + 68, SeekOrigin.Begin);
+                    return reader.ReadUInt16();
+                }
+            }
+            catch (Exception)
+            {
+                return 0;
+            }
         }
 
         private static void RefuseCommandRunner(string name)
