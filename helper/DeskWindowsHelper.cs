@@ -1789,7 +1789,7 @@ namespace VibeDeskWindows
         // list" ("none" when no app's window is there), so the meta audits it.
 
         private const int MaxScopeApps = 64;
-        private const int MaxScopeApp = 200;
+        private const int MaxScopeApp = 256;
         /// <summary>Keystrokes typed between two checks of the app in front, under a scope.</summary>
         private const int ScopedTypeChunk = 16;
         /// <summary>How long a targeted type waits for the focus to reach the clicked app.</summary>
