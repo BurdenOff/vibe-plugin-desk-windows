@@ -1975,7 +1975,7 @@ namespace VibeDeskWindows
                     "the pointer did not reach the target, so the app that would get the input is not known; nothing was done");
             }
             RequireScopeAt(x, y);
-            RequireInputOwnersInScope();
+            RequireInputOwnersInScope(false);
         }
 
         /// <summary>The process of the window in front (its root), 0 when none.</summary>
@@ -2033,17 +2033,17 @@ namespace VibeDeskWindows
             {
                 throw NotOnAllowList(ScopeLabel(now));
             }
-            RequireInputOwnersInScope();
+            RequireInputOwnersInScope(true);
         }
 
         /// <summary>
-        /// With a scope, refuse when the keyboard focus or the mouse capture
+        /// With a scope, refuse when the keyboard focus (for keystrokes) or the mouse capture
         /// of the thread in front belongs to another app's process: a child
         /// window of another process inside an approved window gets the
         /// keystrokes, and a window holding the capture gets the mouse
         /// wherever the pointer is.
         /// </summary>
-        private static void RequireInputOwnersInScope()
+        private static void RequireInputOwnersInScope(bool keyboard)
         {
             if (appScope == null)
             {
@@ -2055,7 +2055,7 @@ namespace VibeDeskWindows
             {
                 return; // no thread in front: the foreground checks already refused
             }
-            foreach (IntPtr window in new IntPtr[] { info.hwndFocus, info.hwndCapture })
+            foreach (IntPtr window in new IntPtr[] { keyboard ? info.hwndFocus : IntPtr.Zero, info.hwndCapture })
             {
                 if (window == IntPtr.Zero)
                 {
