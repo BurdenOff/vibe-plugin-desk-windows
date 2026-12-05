@@ -30,6 +30,11 @@
  * v3 screen request DESK_UNAVAILABLE, FAKE_UAC=1 UNEXPECTED_WINDOW, as the
  * real helper does on the secure desktop. `sessions` reports one console
  * session (locked with FAKE_LOCKED; `rdp` with FAKE_RDP).
+ *
+ * App scope (BOFF-18648): a request with `appScope` whose apps do not hold
+ * "notepad" (or "notepad.exe") is refused LOCAL_CONSENT_OFF with
+ * `app 'notepad' is not on the allow list`, like the real helper refuses a
+ * target outside the approved apps.
  */
 const mode = process.env.FAKE_MODE ?? "ready";
 
@@ -494,6 +499,27 @@ process.stdin.on("data", (chunk: Buffer) => {
         },
       });
       continue;
+    }
+    // App scope (BOFF-18648): the fake's screen is Notepad, so a scope
+    // without "notepad" or "notepad.exe" refuses as the real helper does;
+    // a scope that holds it echoes the scope and, for key, the labels.
+    if ("appScope" in req) {
+      const scope = req["appScope"] as { apps?: unknown } | null;
+      const apps = Array.isArray(scope?.apps) ? scope.apps : [];
+      if (!apps.includes("notepad") && !apps.includes("notepad.exe")) {
+        write({
+          id: req.id,
+          ok: false,
+          code: "LOCAL_CONSENT_OFF",
+          message: "app 'notepad' is not on the allow list",
+          ...(req["v3"] === true ? { detail: { app: "notepad" } } : {}),
+        });
+        continue;
+      }
+      if (req.op === "key") {
+        write({ id: req.id, ok: true, echo: req });
+        continue;
+      }
     }
     if (req["v3"] === true) {
       try {

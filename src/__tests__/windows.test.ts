@@ -23,6 +23,7 @@ import {
   createDeskGuard,
   type DeskAction,
   type DeskActResult,
+  type DeskBackendResult,
   type DeskGuard,
   type DeskSelectorTarget,
   type DeskTreeSnapshot,
@@ -970,5 +971,304 @@ describe.skipIf(!RUN)("desk contract v3 on a real Windows desktop", () => {
     });
     expect(v2.error?.code).toBe("TARGET_NOT_FOUND");
     expect(v2.error?.detail).toBeUndefined();
+  }, 60_000);
+});
+
+/**
+ * The desk meta's app scope (BOFF-18648) against the real helper: a TopMost
+ * PowerShell fixture window ("powershell", not approved unless a test says
+ * so) over a maximized Notepad ("notepad"). The backend is called directly
+ * with `appScope` in its context, as the desk meta's manager calls it.
+ */
+describe.skipIf(!RUN)("the app scope on a real Windows desktop", () => {
+  const app = new TestApp("test_app_v3.ps1");
+  let plugin: VibePlugin;
+  let desk: WindowsDeskBackend;
+  let notepad: ChildProcess | null = null;
+  let press: Bounds;
+
+  const run = (action: DeskAction, apps?: string[]) => {
+    // The SDK context does not declare `appScope`; the desk meta adds it.
+    const context = {
+      deskId: "desk-scope",
+      signal: AbortSignal.timeout(30_000),
+      paths: {},
+      ...(apps ? { appScope: { apps } } : {}),
+    };
+    return desk.act(action, context);
+  };
+
+  const refusedFor = (app: string): DeskBackendResult => ({
+    ok: false,
+    error: {
+      code: "LOCAL_CONSENT_OFF",
+      message: `app '${app}' is not on the allow list`,
+    },
+  });
+
+  const pressSelector = (app?: string): DeskSelectorTarget => ({
+    by: "selector",
+    ...(app ? { app } : {}),
+    path: [{ role: "Button", automationId: "pressButton" }],
+    platform: "uia",
+  });
+
+  const show = (state: "normal" | "minimized") =>
+    run({
+      type: "window_state",
+      app: "powershell",
+      title: "Desk v3 app",
+      state,
+    });
+
+  const v2Snapshot = async (apps?: string[]): Promise<Snapshot> => {
+    const result = await run({ type: "snapshot" }, apps);
+    expect(result.error).toBeUndefined();
+    return result.snapshot as Snapshot;
+  };
+
+  beforeAll(async () => {
+    await app.start();
+    const { host, providers } = fakeHost();
+    plugin = createDeskWindowsPlugin()(profile());
+    await plugin.onServerStart?.({}, host);
+    desk = providers.find((p) => p.type === DESK_PROVIDER_TYPE)!
+      .provider as WindowsDeskBackend;
+    notepad = spawn("notepad.exe", [], { stdio: "ignore" });
+    for (let i = 0; i < 40; i++) {
+      const listed = await run({ type: "list_windows", app: "notepad" });
+      if ((listed.windows?.length ?? 0) > 0) break;
+      await Bun.sleep(250);
+    }
+    expect(
+      (await run({ type: "window_state", app: "notepad", state: "maximized" }))
+        .ok,
+    ).toBe(true);
+    expect((await show("normal")).ok).toBe(true);
+    const found = await run({
+      type: "find",
+      target: pressSelector("powershell"),
+    });
+    expect(found.matches?.length).toBe(1);
+    const b = found.matches![0]!.bounds;
+    press = { x: b.x, y: b.y, width: b.w, height: b.h };
+  }, 120_000);
+
+  afterAll(async () => {
+    notepad?.kill();
+    await plugin?.onServerStop?.({ reason: "reload" });
+    app.stop();
+  });
+
+  test("the backend declares the app scope", () => {
+    expect(desk.enforcesAppScope).toBe(true);
+  });
+
+  test("a point in another app's window is refused before the click; an approved app's is clicked", async () => {
+    app.clear();
+    expect(
+      await run({ type: "click", target: { by: "point", ...center(press) } }, [
+        "notepad",
+      ]),
+    ).toEqual(refusedFor("powershell"));
+    await Bun.sleep(500);
+    expect(app.events.some((e) => e.event === "pressed")).toBe(false);
+    expect(
+      await run({ type: "click", target: { by: "point", ...center(press) } }, [
+        "powershell.exe",
+      ]),
+    ).toEqual({ ok: true });
+    await app.waitFor((e) => e.event === "pressed");
+  }, 60_000);
+
+  test("a ref, a window, a selector and a text target in another app are refused; patterns too", async () => {
+    const unscoped = await v2Snapshot();
+    const button = unscoped.elements.find(
+      (e) => e.name === "Press me" && e.window === "Desk v3 app",
+    );
+    expect(button).toBeDefined();
+    app.clear();
+    expect(
+      await run({ type: "click", target: { by: "ref", ref: button!.ref } }, [
+        "notepad",
+      ]),
+    ).toEqual(refusedFor("powershell"));
+    expect(
+      await run(
+        { type: "click", target: { by: "window", app: "powershell" } },
+        ["notepad"],
+      ),
+    ).toEqual(refusedFor("powershell"));
+    expect(
+      (
+        await run({ type: "invoke", target: pressSelector("powershell") }, [
+          "notepad",
+        ])
+      ).error?.code,
+    ).toBe("LOCAL_CONSENT_OFF");
+    // A selector without an app searches only approved apps' windows.
+    const unnamed = await run({ type: "find", target: pressSelector() }, [
+      "notepad",
+    ]);
+    expect(unnamed.ok).toBe(true);
+    expect(unnamed.matches).toEqual([]);
+    expect(
+      (
+        await run(
+          {
+            type: "find",
+            target: {
+              by: "text",
+              text: "Press me",
+              region: {
+                x: press.x,
+                y: press.y,
+                w: press.width,
+                h: press.height,
+              },
+            },
+          },
+          ["notepad"],
+        )
+      ).matches,
+    ).toEqual([]);
+    expect(
+      (
+        await run(
+          { type: "get", target: pressSelector("powershell"), what: "name" },
+          ["notepad"],
+        )
+      ).error?.code,
+    ).toBe("LOCAL_CONSENT_OFF");
+    await Bun.sleep(500);
+    expect(app.events.some((e) => e.event === "pressed")).toBe(false);
+    // The same selector runs for an approved app.
+    expect(
+      (await run({ type: "invoke", target: pressSelector() }, ["powershell"]))
+        .ok,
+    ).toBe(true);
+    await app.waitFor((e) => e.event === "pressed");
+  }, 60_000);
+
+  test("snapshots leave out other apps and covered elements", async () => {
+    const listed = await run({ type: "list_windows", app: "powershell" });
+    const w = listed.windows!.find((x) => x.title === "Desk v3 app")!.bounds;
+    const scoped = await v2Snapshot(["notepad"]);
+    expect(
+      scoped.elements.some((e) => e.app.toLowerCase() === "powershell"),
+    ).toBe(false);
+    expect(
+      scoped.windows.some((x) => x.app.toLowerCase() === "powershell"),
+    ).toBe(false);
+    // Nothing of Notepad that the TopMost fixture covers.
+    for (const e of scoped.elements) {
+      const c = center(e.bounds);
+      expect({
+        name: e.name,
+        covered: c.x >= w.x && c.x < w.x + w.w && c.y >= w.y && c.y < w.y + w.h,
+      }).toEqual({ name: e.name, covered: false });
+    }
+    const own = await v2Snapshot(["powershell"]);
+    expect(own.elements.some((e) => e.name === "Press me")).toBe(true);
+    expect(own.elements.some((e) => e.app.toLowerCase() === "notepad")).toBe(
+      false,
+    );
+    const tree = await run({ type: "snapshot", maxNodes: 500 }, ["notepad"]);
+    expect(tree.error).toBeUndefined();
+    const nodes = (tree.snapshot as DeskTreeSnapshot).nodes;
+    expect(nodes.some((n) => n.automationId === "pressButton")).toBe(false);
+    expect(
+      (
+        await run(
+          { type: "snapshot", scope: { app: "powershell" }, maxNodes: 50 },
+          ["notepad"],
+        )
+      ).error?.code,
+    ).toBe("LOCAL_CONSENT_OFF");
+  }, 60_000);
+
+  test("a screenshot shows only approved apps on top", async () => {
+    const listed = await run({ type: "list_windows", app: "powershell" });
+    const w = listed.windows!.find((x) => x.title === "Desk v3 app")!.bounds;
+    const shot = await run({ type: "screenshot" }, ["notepad"]);
+    expect(shot.ok).toBe(true);
+    const png = shot.screenshotPng!;
+    const p = center(press);
+    expect(pixelAt(png, p.x, p.y)).toEqual([0, 0, 0]);
+    // Notepad's text area to the right of the fixture shows.
+    const free = {
+      x: Math.min(w.x + w.w + 150, (await desk.connect()).width - 60),
+      y: w.y + 200,
+    };
+    expect(pixelAt(png, free.x, free.y)).not.toEqual([0, 0, 0]);
+    const other = await run({ type: "screenshot" }, ["powershell"]);
+    expect(pixelAt(other.screenshotPng!, p.x, p.y)).not.toEqual([0, 0, 0]);
+    expect(pixelAt(other.screenshotPng!, free.x, free.y)).toEqual([0, 0, 0]);
+  }, 60_000);
+
+  test("window actions and list_windows hold the scope", async () => {
+    const listed = await run({ type: "list_windows" }, ["notepad"]);
+    expect(listed.ok).toBe(true);
+    expect(
+      listed.windows!.every((x) => x.processName?.toLowerCase() === "notepad"),
+    ).toBe(true);
+    for (const action of [
+      { type: "list_windows", app: "powershell" },
+      { type: "focus_window", app: "powershell" },
+      { type: "close_app", app: "powershell" },
+      { type: "window_state", app: "powershell", state: "minimized" },
+      { type: "open_app", app: "mspaint" },
+    ] as DeskAction[]) {
+      const result = await run(action, ["notepad"]);
+      expect({ action: action.type, code: result.error?.code }).toEqual({
+        action: action.type,
+        code: "LOCAL_CONSENT_OFF",
+      });
+    }
+  }, 60_000);
+
+  test("typing reaches only an approved app in front; system keys are refused", async () => {
+    expect((await show("minimized")).ok).toBe(true);
+    try {
+      expect(
+        (await run({ type: "focus_window", app: "notepad" }, ["notepad"])).ok,
+      ).toBe(true);
+      const snap = await v2Snapshot(["notepad"]);
+      const edit = snap.elements.find(
+        (e) => e.role === "edit" || e.role === "document",
+      );
+      expect(edit).toBeDefined();
+      const text = "scoped typing";
+      expect(
+        await run(
+          { type: "type", target: { by: "ref", ref: edit!.ref }, text },
+          ["notepad"],
+        ),
+      ).toEqual({ ok: true });
+      await Bun.sleep(300);
+      const after = (await v2Snapshot(["notepad"])).elements.find(
+        (e) => e.role === edit!.role,
+      );
+      expect(after?.value).toContain(text);
+      // The app in front is Notepad, so a scope without it types nothing.
+      expect(await run({ type: "type", text: "x" }, ["powershell"])).toEqual(
+        refusedFor("notepad"),
+      );
+      for (const keys of [
+        ["Meta+r"],
+        ["Control+Alt+t"],
+        ["AltRight+t"],
+        ["Alt+Tab"],
+      ]) {
+        expect(
+          (await run({ type: "key", keys }, ["notepad"])).error?.code,
+        ).toBe("LOCAL_CONSENT_OFF");
+      }
+      expect(
+        await run({ type: "key", keys: ["Control+a", "Delete"] }, ["notepad"]),
+      ).toEqual({ ok: true });
+    } finally {
+      expect((await show("normal")).ok).toBe(true);
+    }
   }, 60_000);
 });
