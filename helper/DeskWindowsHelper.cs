@@ -4167,8 +4167,12 @@ namespace VibeDeskWindows
         /// different element after the refs were replaced: it is unknown, and
         /// the action is refused TARGET_NOT_FOUND. (Version 2 snapshots keep
         /// their "e1", "e2", ... refs.)
+        /// Each helper starts its generations at a random point (BOFF-18393):
+        /// the counter restarts with the helper, and a ref the caller kept from
+        /// the previous helper ("g1e1") must not name an element of the new
+        /// one; it is unknown and refused instead.
         /// </summary>
-        private static int refGeneration;
+        private static int refGeneration = new Random(Guid.NewGuid().GetHashCode()).Next(1, 1000000000);
 
         private static string NextGeneration()
         {
