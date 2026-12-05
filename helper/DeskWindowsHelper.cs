@@ -333,6 +333,23 @@ namespace VibeDeskWindows
         [DllImport("user32.dll")]
         public static extern short GetAsyncKeyState(int vk);
 
+        [StructLayout(LayoutKind.Sequential)]
+        public struct GUITHREADINFO
+        {
+            public int cbSize;
+            public uint flags;
+            public IntPtr hwndActive;
+            public IntPtr hwndFocus;
+            public IntPtr hwndCapture;
+            public IntPtr hwndMenuOwner;
+            public IntPtr hwndMoveSize;
+            public IntPtr hwndCaret;
+            public RECT rcCaret;
+        }
+
+        [DllImport("user32.dll", SetLastError = true)]
+        public static extern bool GetGUIThreadInfo(uint threadId, ref GUITHREADINFO info);
+
         // Pause on the person's input (S-16567): low-level input hooks.
         public const int WH_KEYBOARD_LL = 13;
         public const int WH_MOUSE_LL = 14;
@@ -1010,31 +1027,54 @@ namespace VibeDeskWindows
                     // after the capture, and only what approved apps show on
                     // top in both is kept: a window that moved meanwhile is
                     // never shown where it was not checked (BOFF-18648).
-                    Region before = appScope != null ? VisibleInScope(Layers()) : null;
-                    try
+                    // With an app scope the frame is kept only when the
+                    // window layout (each window, its place and its order) is
+                    // the same before and after the capture; otherwise it is
+                    // taken again, up to three times (BOFF-18648).
+                    Region keep = null;
+                    for (int attempt = 0; ; attempt++)
                     {
-                        graphics.CopyFromScreen(screen.Left, screen.Top, 0, 0, screen.Size, CopyPixelOperation.SourceCopy);
-                    }
-                    catch (Win32Exception ex)
-                    {
-                        if (before != null)
+                        string layoutBefore = null;
+                        List<Layer> layers = null;
+                        if (appScope != null)
                         {
-                            before.Dispose();
+                            layers = Layers();
+                            layoutBefore = LayoutKey(layers);
                         }
-                        throw new OpException("DESK_OFFLINE",
-                            "the screen cannot be captured (it is locked, or the secure desktop is showing): " + Clip(ex.Message, 100));
+                        try
+                        {
+                            graphics.CopyFromScreen(screen.Left, screen.Top, 0, 0, screen.Size, CopyPixelOperation.SourceCopy);
+                        }
+                        catch (Win32Exception ex)
+                        {
+                            throw new OpException("DESK_OFFLINE",
+                                "the screen cannot be captured (it is locked, or the secure desktop is showing): " + Clip(ex.Message, 100));
+                        }
+                        if (layers == null)
+                        {
+                            break;
+                        }
+                        if (LayoutKey(Layers()) == layoutBefore)
+                        {
+                            keep = VisibleInScope(layers);
+                            break;
+                        }
+                        if (attempt >= 2)
+                        {
+                            throw new OpException("DESK_OFFLINE",
+                                "the windows kept moving while the screen was captured, so what the approved apps show cannot be told apart; try again");
+                        }
+                        Thread.Sleep(100);
                     }
-                    if (before != null)
+                    if (keep != null)
                     {
-                        using (Region after = VisibleInScope(Layers()))
                         using (Region hidden = new Region(screen))
                         {
-                            before.Intersect(after);
-                            hidden.Exclude(before);
+                            hidden.Exclude(keep);
                             hidden.Translate(-screen.Left, -screen.Top);
                             graphics.FillRegion(Brushes.Black, hidden);
                         }
-                        before.Dispose();
+                        keep.Dispose();
                         reply["scoped"] = true;
                     }
                     if (uiaError == null)
@@ -1916,6 +1956,28 @@ namespace VibeDeskWindows
             }
         }
 
+        /// <summary>
+        /// With a scope, right before mouse input: the pointer must really be
+        /// at the checked point (a cursor clip can hold it elsewhere), the
+        /// window there must be approved, and no other app may hold the
+        /// mouse capture.
+        /// </summary>
+        private static void RequirePointerInScope(int x, int y)
+        {
+            if (appScope == null)
+            {
+                return;
+            }
+            Native.POINT cursor;
+            if (!Native.GetCursorPos(out cursor) || cursor.X != x || cursor.Y != y)
+            {
+                throw new OpException("LOCAL_CONSENT_OFF",
+                    "the pointer did not reach the target, so the app that would get the input is not known; nothing was done");
+            }
+            RequireScopeAt(x, y);
+            RequireInputOwnersInScope();
+        }
+
         /// <summary>The process of the window in front (its root), 0 when none.</summary>
         private static uint FrontPid()
         {
@@ -1970,6 +2032,41 @@ namespace VibeDeskWindows
             if (now != pid || !PidInScope(now))
             {
                 throw NotOnAllowList(ScopeLabel(now));
+            }
+            RequireInputOwnersInScope();
+        }
+
+        /// <summary>
+        /// With a scope, refuse when the keyboard focus or the mouse capture
+        /// of the thread in front belongs to another app's process: a child
+        /// window of another process inside an approved window gets the
+        /// keystrokes, and a window holding the capture gets the mouse
+        /// wherever the pointer is.
+        /// </summary>
+        private static void RequireInputOwnersInScope()
+        {
+            if (appScope == null)
+            {
+                return;
+            }
+            Native.GUITHREADINFO info = new Native.GUITHREADINFO();
+            info.cbSize = Marshal.SizeOf(typeof(Native.GUITHREADINFO));
+            if (!Native.GetGUIThreadInfo(0, ref info))
+            {
+                return; // no thread in front: the foreground checks already refused
+            }
+            foreach (IntPtr window in new IntPtr[] { info.hwndFocus, info.hwndCapture })
+            {
+                if (window == IntPtr.Zero)
+                {
+                    continue;
+                }
+                uint pid;
+                Native.GetWindowThreadProcessId(window, out pid);
+                if (!PidInScope(pid))
+                {
+                    throw NotOnAllowList(ScopeLabel(pid));
+                }
             }
         }
 
@@ -2029,6 +2126,18 @@ namespace VibeDeskWindows
                 layers.Add(layer);
             }
             return layers;
+        }
+
+        /// <summary>The window layout as text: each window's handle, frame and kind, front to back.</summary>
+        private static string LayoutKey(List<Layer> layers)
+        {
+            StringBuilder key = new StringBuilder();
+            foreach (Layer layer in layers)
+            {
+                key.Append(layer.Handle.ToInt64()).Append(':').Append(layer.Box.ToString())
+                    .Append(layer.SeeThrough ? 't' : 'o').Append(';');
+            }
+            return key.ToString();
         }
 
         /// <summary>The window on top at a screen point, or null when only the desktop is there.</summary>
@@ -2687,7 +2796,7 @@ namespace VibeDeskWindows
             RequireUncovered(point);
             MovePointer(point.X, point.Y);
             // The window that receives the click, checked right before it (BOFF-18648).
-            RequireScopeAt(point.X, point.Y);
+            RequirePointerInScope(point.X, point.Y);
             List<Native.INPUT> inputs = new List<Native.INPUT>();
             for (int i = 0; i < count; i++)
             {
@@ -2731,7 +2840,7 @@ namespace VibeDeskWindows
                 {
                     RequireUncovered(point);
                     MovePointer(point.X, point.Y);
-                    RequireScopeAt(point.X, point.Y);
+                    RequirePointerInScope(point.X, point.Y);
                     List<Native.INPUT> click = new List<Native.INPUT>();
                     click.Add(Mouse(Native.MOUSEEVENTF_LEFTDOWN, 0));
                     click.Add(Mouse(Native.MOUSEEVENTF_LEFTUP, 0));
@@ -2939,14 +3048,14 @@ namespace VibeDeskWindows
                 }
                 RequireUncovered(point);
                 MovePointer(point.X, point.Y);
-                RequireScopeAt(point.X, point.Y);
+                RequirePointerInScope(point.X, point.Y);
             }
             else
             {
                 Native.POINT cursor;
                 if (Native.GetCursorPos(out cursor))
                 {
-                    RequireScopeAt(cursor.X, cursor.Y);
+                    RequirePointerInScope(cursor.X, cursor.Y);
                     RequireDrivable(Native.WindowFromPoint(cursor));
                 }
                 else if (appScope != null)
@@ -3484,6 +3593,12 @@ namespace VibeDeskWindows
                     break;
                 }
             }
+            if (appScope != null)
+            {
+                // Before the limit: another app's provider never takes the
+                // place of an approved match (BOFF-18648).
+                current = current.FindAll(delegate (RefEntry entry) { return ProviderInScope(entry.Element); });
+            }
             return current.Count <= limit ? current : current.GetRange(0, limit);
         }
 
@@ -3563,6 +3678,10 @@ namespace VibeDeskWindows
                     {
                         continue;
                     }
+                    if (!ProviderInScope(element))
+                    {
+                        continue;
+                    }
                     found.Add(Entry(element, window));
                     if (found.Count >= wanted)
                     {
@@ -3619,6 +3738,23 @@ namespace VibeDeskWindows
                 }
             }
             return kept;
+        }
+
+        /// <summary>Whether the process that provides an element is approved (always, without a scope).</summary>
+        private static bool ProviderInScope(AutomationElement element)
+        {
+            if (appScope == null)
+            {
+                return true;
+            }
+            try
+            {
+                return PidInScope(ElementPid(element));
+            }
+            catch (ElementNotAvailableException)
+            {
+                return false;
+            }
         }
 
         private static List<RefEntry> ResolveAllUnscoped(Dictionary<string, object> target, int limit)
@@ -3855,9 +3991,19 @@ namespace VibeDeskWindows
                 CacheRequest cache = MatchCache();
                 List<object> path = new List<object>();
                 AutomationElement parentOfNode = top;
+                if (appScope != null && !ProviderInScope(top))
+                {
+                    return null;
+                }
                 foreach (AutomationElement link in chain)
                 {
                     AutomationElement node = link.GetUpdatedCache(cache);
+                    // Under an app scope no other app's names travel in a
+                    // generated selector (BOFF-18648).
+                    if (!ProviderInScope(node))
+                    {
+                        return null;
+                    }
                     string role = ControlTypeName(CachedControlType(node));
                     if (role.Length == 0)
                     {
@@ -4552,7 +4698,8 @@ namespace VibeDeskWindows
             {
                 try
                 {
-                    writable = UserCanModify(full, false) || UserCanModify(Path.GetDirectoryName(full), true);
+                    writable = UserCanModify(full, false) || UserCanModify(Path.GetDirectoryName(full), true)
+                        || PathReplaceable(full);
                 }
                 catch (Exception)
                 {
@@ -4569,6 +4716,36 @@ namespace VibeDeskWindows
         }
 
         /// <summary>
+        /// Whether the person could swap a folder on the program's path for
+        /// another one: a folder on the path is a link (junction or symbolic
+        /// link), or the person may rename or delete one, or delete entries
+        /// in its parent, or change its permissions or owner.
+        /// </summary>
+        private static bool PathReplaceable(string program)
+        {
+            FileSystemRights replace = FileSystemRights.Delete | FileSystemRights.ChangePermissions | FileSystemRights.TakeOwnership;
+            FileSystemRights replaceChild = FileSystemRights.DeleteSubdirectoriesAndFiles | FileSystemRights.ChangePermissions
+                | FileSystemRights.TakeOwnership;
+            string current = program;
+            for (int depth = 0; depth < 64; depth++)
+            {
+                string parent = Path.GetDirectoryName(current);
+                if (string.IsNullOrEmpty(parent))
+                {
+                    return false;
+                }
+                if ((File.GetAttributes(current) & FileAttributes.ReparsePoint) != 0
+                    || HasRights(current, current != program, replace)
+                    || HasRights(parent, true, replaceChild))
+                {
+                    return true;
+                }
+                current = parent;
+            }
+            return true;
+        }
+
+        /// <summary>
         /// Whether this process's user (or a group enabled in its token) may
         /// change the file, or create files in the folder, by the object's
         /// access list or by owning it. Deny entries are ignored, so the
@@ -4580,6 +4757,19 @@ namespace VibeDeskWindows
             {
                 return true;
             }
+            FileSystemRights change = FileSystemRights.WriteData | FileSystemRights.AppendData
+                | FileSystemRights.ChangePermissions | FileSystemRights.TakeOwnership
+                | (folder ? FileSystemRights.DeleteSubdirectoriesAndFiles : FileSystemRights.Delete);
+            return HasRights(path, folder, change);
+        }
+
+        /// <summary>
+        /// Whether this process's user, or a group enabled in its token, owns
+        /// the object or has any of `rights` on it by an allow entry that
+        /// applies to the object itself. Deny entries are ignored.
+        /// </summary>
+        private static bool HasRights(string path, bool folder, FileSystemRights rights)
+        {
             WindowsIdentity me = WindowsIdentity.GetCurrent();
             HashSet<SecurityIdentifier> sids = new HashSet<SecurityIdentifier>();
             if (me.User != null)
@@ -4605,9 +4795,6 @@ namespace VibeDeskWindows
             {
                 return true;
             }
-            FileSystemRights change = FileSystemRights.WriteData | FileSystemRights.AppendData
-                | FileSystemRights.ChangePermissions | FileSystemRights.TakeOwnership
-                | (folder ? FileSystemRights.DeleteSubdirectoriesAndFiles : FileSystemRights.Delete);
             foreach (FileSystemAccessRule rule in security.GetAccessRules(true, true, typeof(SecurityIdentifier)))
             {
                 if (rule.AccessControlType != AccessControlType.Allow
@@ -4616,7 +4803,7 @@ namespace VibeDeskWindows
                     continue;
                 }
                 SecurityIdentifier sid = rule.IdentityReference as SecurityIdentifier;
-                if (sid != null && sids.Contains(sid) && (rule.FileSystemRights & change) != 0)
+                if (sid != null && sids.Contains(sid) && (rule.FileSystemRights & rights) != 0)
                 {
                     return true;
                 }
