@@ -190,3 +190,84 @@ export function scrollNotches(pixels: number): number {
     Math.min(MAX_SCROLL_NOTCHES, atLeastOne),
   );
 }
+
+const CTRL_VKS = new Set([0x11, 0xa2, 0xa3]);
+const ALT_VKS = new Set([0x12, 0xa4, 0xa5]);
+const SHIFT_VKS = new Set([0x10, 0xa0, 0xa1]);
+const WIN_VKS = new Set([0x5b, 0x5c]);
+/** VK_RMENU: AltGr on layouts that have it, where Windows adds a left Ctrl. */
+const ALT_GR_VK = 0xa5;
+const VK_TAB = 0x09;
+const VK_ESCAPE = 0x1b;
+const VK_SNAPSHOT = 0x2c;
+
+const isLauncherVk = (code: number) =>
+  (code >= 0xa6 && code <= 0xb7) || code === 0x5f;
+
+/**
+ * Why Windows handles pressing `key` while `held` is down instead of the app
+ * in front, or null (BOFF-18641, BOFF-18648). Mirrors `ChordReason` in
+ * helper/DeskWindowsHelper.cs and the Windows list of the desk meta's
+ * `systemShortcut`. A character key counts as an ordinary key here; the
+ * helper also checks the Shift, Ctrl and Alt the keyboard layout adds for a
+ * character (an AltGr character is Ctrl+Alt), which only it can see.
+ */
+function chordReason(
+  held: readonly KeyStroke[],
+  key: KeyStroke,
+): string | null {
+  let ctrl = false;
+  let alt = false;
+  let shift = false;
+  let win = false;
+  // The pressed key counts too: tapping the Windows key opens Start.
+  for (const stroke of [...held, key]) {
+    if (!("vk" in stroke)) continue;
+    if (CTRL_VKS.has(stroke.vk) || stroke.vk === ALT_GR_VK) ctrl = true;
+    if (ALT_VKS.has(stroke.vk)) alt = true;
+    if (SHIFT_VKS.has(stroke.vk)) shift = true;
+    if (WIN_VKS.has(stroke.vk)) win = true;
+  }
+  const code = "vk" in key ? key.vk : -1;
+  if (isLauncherVk(code)) return "a launcher or system key";
+  if (code === VK_SNAPSHOT) return "the screenshot key";
+  if (win) return "a Windows key shortcut";
+  const modifier =
+    CTRL_VKS.has(code) || ALT_VKS.has(code) || SHIFT_VKS.has(code);
+  if (ctrl && alt && !modifier) return "a Ctrl+Alt shortcut";
+  if (alt && !ctrl && (code === VK_TAB || code === VK_ESCAPE)) {
+    return "the window switcher";
+  }
+  if (ctrl && code === VK_ESCAPE) {
+    return shift ? "the task manager shortcut" : "the start menu shortcut";
+  }
+  return null;
+}
+
+/**
+ * The reason one parsed combination is a system shortcut, or null. The
+ * helper holds every stroke but the last down, in order, and a shortcut
+ * fires on the key-down that completes it, so every prefix is checked.
+ */
+export function systemShortcut(strokes: readonly KeyStroke[]): string | null {
+  for (let i = 0; i < strokes.length; i++) {
+    const reason = chordReason(strokes.slice(0, i), strokes[i]!);
+    if (reason) return reason;
+  }
+  return null;
+}
+
+/**
+ * The first combination of a `key` action that Windows handles instead of
+ * the app in front, with its reason, or null. Used under an app scope only.
+ */
+export function firstSystemShortcut(
+  keys: readonly string[],
+  parsed: readonly (readonly KeyStroke[])[],
+): { combo: string; reason: string } | null {
+  for (let i = 0; i < parsed.length; i++) {
+    const reason = systemShortcut(parsed[i]!);
+    if (reason) return { combo: keys[i] ?? "", reason };
+  }
+  return null;
+}

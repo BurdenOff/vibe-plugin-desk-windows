@@ -42,6 +42,20 @@
  * `LLKHF_INJECTED`): this desk's own `SendInput` and a live-view takeover
  * never count as the person's.
  *
+ * App scope (BOFF-18648, the desk meta's `enforcesAppScope` from
+ * BOFF-18156): on a person's own machine the meta passes the apps the person
+ * approved as `context.appScope`, and every screen request carries it to the
+ * helper as `appScope`. The helper then refuses any target outside the
+ * approved apps (points by the window that receives the input there, refs,
+ * windows, selectors, text, and the control pattern actions that reach
+ * background windows), types and presses keys only into an approved app in
+ * front that does not change, leaves other apps out of snapshots and blacks
+ * them out of screenshots. Every such refusal is `LOCAL_CONSENT_OFF` with
+ * `app '<name>' is not on the allow list`, so the meta audits the app. A
+ * `key` combination that Windows handles instead of the app in front (the
+ * Windows key, Ctrl+Alt and AltGr chords, Alt+Tab, Ctrl+Esc, Print Screen,
+ * launcher keys) is refused before anything is pressed.
+ *
  * There is one screen, so every desk id served by one backend shares it.
  *
  * Desk contract v3 (BOFF-18560): `capabilities()` reports the actions, the
@@ -92,7 +106,12 @@ import {
   WindowsHelper,
   WindowsUnavailableError,
 } from "./helper.js";
-import { checkTypedText, parseKeys, scrollNotches } from "./keys.js";
+import {
+  checkTypedText,
+  firstSystemShortcut,
+  parseKeys,
+  scrollNotches,
+} from "./keys.js";
 import {
   asGetValue,
   asMatches,
@@ -288,6 +307,59 @@ function unresolvable(target: DeskTarget): DeskBackendResult | null {
 /** The meta's refusal text for an app outside an allow list (vibe-plugin-desk `notOnAllowList`). */
 const notOnAllowList = (app: string) => `app '${app}' is not on the allow list`;
 
+/** Most approved apps a scope may hold (the meta accepts 64). */
+const MAX_SCOPE_APPS = 64;
+/** Longest app name in a scope. */
+const MAX_SCOPE_APP = 200;
+/** Longest key combination a refusal names. */
+const MAX_REFUSED_COMBO = 64;
+
+/** The app scope as the helper takes it: `{ apps: [...] }`, lower-cased. */
+export interface HelperScope {
+  apps: string[];
+}
+
+/**
+ * Read `context.appScope` (the desk meta's `DeskAppScope`, BOFF-18156).
+ * Undefined when there is none, null when it is malformed: a malformed scope
+ * must refuse the action, never run it unscoped.
+ */
+export function readAppScope(context: object): HelperScope | undefined | null {
+  // The SDK's act() context does not declare `appScope` (the desk meta adds
+  // it), so it is read as unknown and checked field by field below.
+  const scope = (context as { appScope?: unknown }).appScope;
+  if (scope === undefined) return undefined;
+  if (typeof scope !== "object" || scope === null) return null;
+  // Narrowed to a non-null object above; `apps` is still checked as unknown.
+  const apps = (scope as { apps?: unknown }).apps;
+  if (!Array.isArray(apps) || apps.length > MAX_SCOPE_APPS) return null;
+  const names: string[] = [];
+  for (const app of apps) {
+    if (typeof app !== "string" || app.length > MAX_SCOPE_APP) return null;
+    const name = app.trim().toLowerCase();
+    if (name) names.push(name);
+  }
+  return { apps: names };
+}
+
+/** `value` with control and invisible formatting characters shown as `?`. */
+function printable(value: string): string {
+  return [...value]
+    .map((ch) => {
+      const c = ch.codePointAt(0) ?? 0;
+      const unsafe =
+        c < 0x20 ||
+        (c >= 0x7f && c <= 0x9f) ||
+        (c >= 0x200b && c <= 0x200f) ||
+        (c >= 0x2028 && c <= 0x202e) ||
+        (c >= 0x2060 && c <= 0x2069) ||
+        c === 0xfeff;
+      return unsafe ? "?" : ch;
+    })
+    .join("")
+    .slice(0, MAX_REFUSED_COMBO);
+}
+
 /** The `screenshot` warning when secret fields could not be masked. */
 export const UNMASKED_WARNING =
   "secret fields were not masked: UI Automation is unavailable";
@@ -298,6 +370,8 @@ const RESTART_EVERY_MS = 5_000;
 export class WindowsDeskBackend implements DeskBackend {
   readonly kind = "windows";
   readonly actions: readonly DeskActionType[] = WINDOWS_ACTIONS;
+  /** Honours the desk meta's `context.appScope` (BOFF-18156, BOFF-18648). */
+  readonly enforcesAppScope = true;
 
   private helper: WindowsHelper | null = null;
   private starting: Promise<WindowsHelper> | null = null;
@@ -402,17 +476,28 @@ export class WindowsDeskBackend implements DeskBackend {
             signal: context.signal,
             ...(this.options.shell ? { launcher: this.options.shell } : {}),
           });
-        default:
+        default: {
+          const scope = readAppScope(context);
+          if (scope === null) {
+            return fail(
+              "LOCAL_CONSENT_OFF",
+              "the app scope is malformed, so the app allow list cannot be held",
+            );
+          }
           return v3
-            ? await this.v3Action(action, context.signal)
-            : await this.screenAction(action, context.signal);
+            ? await this.v3Action(action, context.signal, scope)
+            : await this.screenAction(action, context.signal, scope);
+        }
       }
     } catch (err) {
       if (err instanceof HelperError) {
         if (v3) return fail(err.code, err.message, err.detail);
-        // Version 2: exactly the two codes the helper has always answered.
+        // Version 2: the two codes the helper has always answered, and the
+        // app scope's refusal, which the desk meta audits (BOFF-18648).
         return fail(
-          err.code === "TARGET_NOT_FOUND" ? "TARGET_NOT_FOUND" : "DESK_OFFLINE",
+          err.code === "TARGET_NOT_FOUND" || err.code === "LOCAL_CONSENT_OFF"
+            ? err.code
+            : "DESK_OFFLINE",
           err.message,
         );
       }
@@ -624,6 +709,7 @@ export class WindowsDeskBackend implements DeskBackend {
   private async v3Action(
     action: Exclude<DeskAction, { type: "read_file" | "write_file" | "shell" }>,
     signal: AbortSignal,
+    scope: HelperScope | undefined,
   ): Promise<DeskBackendResult> {
     for (const target of targetsOf(action)) {
       const refused = unresolvable(target);
@@ -651,7 +737,11 @@ export class WindowsDeskBackend implements DeskBackend {
       op: string,
       args: Record<string, unknown> = {},
     ): Promise<HelperReply> =>
-      helper.request(op, { ...args, v3: true }, signal);
+      helper.request(
+        op,
+        { ...args, v3: true, ...(scope ? { appScope: scope } : {}) },
+        signal,
+      );
 
     switch (action.type) {
       case "snapshot": {
@@ -820,16 +910,30 @@ export class WindowsDeskBackend implements DeskBackend {
   private async screenAction(
     action: Exclude<DeskAction, { type: "read_file" | "write_file" | "shell" }>,
     signal: AbortSignal,
+    scope: HelperScope | undefined,
   ): Promise<DeskBackendResult> {
     // Checked before the helper starts, so a bad request never waits for it.
     const keys = action.type === "key" ? parseKeys(action.keys) : null;
     const text = action.type === "type" ? checkTypedText(action.text) : null;
+    if (scope && keys && action.type === "key") {
+      // With an app scope, a combination Windows handles instead of the app
+      // in front is refused before anything is pressed (BOFF-18641). The
+      // helper checks again with the keyboard layout's own modifiers.
+      const hit = firstSystemShortcut(action.keys, keys);
+      if (hit) {
+        return fail(
+          "LOCAL_CONSENT_OFF",
+          `key combination '${printable(hit.combo)}' is ${hit.reason} that the system handles, not the app in front`,
+        );
+      }
+    }
 
     const helper = await this.ensureHelper();
     const call = (
       op: string,
       args: Record<string, unknown> = {},
-    ): Promise<HelperReply> => helper.request(op, args, signal);
+    ): Promise<HelperReply> =>
+      helper.request(op, scope ? { ...args, appScope: scope } : args, signal);
 
     switch (action.type) {
       case "screenshot": {
@@ -872,7 +976,10 @@ export class WindowsDeskBackend implements DeskBackend {
       }
 
       case "key": {
-        await call("key", { combos: keys });
+        await call("key", {
+          combos: keys,
+          ...(scope ? { labels: action.keys.map(printable) } : {}),
+        });
         return { ok: true };
       }
 
