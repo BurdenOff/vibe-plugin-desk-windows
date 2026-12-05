@@ -1042,7 +1042,7 @@ namespace VibeDeskWindows
                         if (appScope != null)
                         {
                             layers = Layers();
-                            layoutBefore = LayoutKey(layers);
+                            layoutBefore = LayoutKey(layers) + ChildrenKey(ForeignChildren(layers));
                         }
                         try
                         {
@@ -1057,7 +1057,8 @@ namespace VibeDeskWindows
                         {
                             break;
                         }
-                        if (LayoutKey(Layers()) == layoutBefore)
+                        List<Layer> layersAfter = Layers();
+                        if (LayoutKey(layersAfter) + ChildrenKey(ForeignChildren(layersAfter)) == layoutBefore)
                         {
                             keep = VisibleInScope(layers);
                             // Child windows that another app's process draws
@@ -2184,6 +2185,17 @@ namespace VibeDeskWindows
             return found;
         }
 
+        /// <summary>The foreign child windows' rectangles as text, for the layout comparison.</summary>
+        private static string ChildrenKey(List<Rectangle> children)
+        {
+            StringBuilder key = new StringBuilder("|");
+            foreach (Rectangle child in children)
+            {
+                key.Append(child.ToString()).Append(';');
+            }
+            return key.ToString();
+        }
+
         /// <summary>The window layout as text: each window's handle, frame and kind, front to back.</summary>
         private static string LayoutKey(List<Layer> layers)
         {
@@ -2851,6 +2863,8 @@ namespace VibeDeskWindows
                 return Via("uia");
             }
             RequireUncovered(point);
+            // Checked before the pointer moves into it, and again right before the click.
+            RequireScopeAt(point.X, point.Y);
             MovePointer(point.X, point.Y);
             // The window that receives the click, checked right before it (BOFF-18648).
             RequirePointerInScope(point.X, point.Y);
@@ -2896,6 +2910,7 @@ namespace VibeDeskWindows
                 if (!focused)
                 {
                     RequireUncovered(point);
+                    RequireScopeAt(point.X, point.Y);
                     MovePointer(point.X, point.Y);
                     RequirePointerInScope(point.X, point.Y);
                     List<Native.INPUT> click = new List<Native.INPUT>();
@@ -3104,6 +3119,7 @@ namespace VibeDeskWindows
                     return Via("uia");
                 }
                 RequireUncovered(point);
+                RequireScopeAt(point.X, point.Y);
                 MovePointer(point.X, point.Y);
                 RequirePointerInScope(point.X, point.Y);
             }
@@ -5195,7 +5211,13 @@ namespace VibeDeskWindows
             // elevation is refused instead of raising a UAC prompt.
             ProcessStartInfo info = new ProcessStartInfo(spec.Exe, line.ToString());
             info.UseShellExecute = false;
-            if (!string.IsNullOrEmpty(spec.WorkingDirectory) && Directory.Exists(spec.WorkingDirectory))
+            if (appScope != null)
+            {
+                // Under an app scope the program starts in its own (checked)
+                // folder, never a registered folder the person could change.
+                info.WorkingDirectory = Path.GetDirectoryName(Path.GetFullPath(spec.Exe));
+            }
+            else if (!string.IsNullOrEmpty(spec.WorkingDirectory) && Directory.Exists(spec.WorkingDirectory))
             {
                 info.WorkingDirectory = spec.WorkingDirectory;
             }
