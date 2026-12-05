@@ -2032,6 +2032,11 @@ namespace VibeDeskWindows
                 }
                 if (clock.ElapsedMilliseconds >= waitMs)
                 {
+                    if (PidInScope(pid))
+                    {
+                        // Another approved app is in front: not an allow-list refusal.
+                        throw new OpException("LOCAL_CONSENT_OFF", "the target's app did not come to the front; nothing was typed");
+                    }
                     throw NotOnAllowList(ScopeLabel(pid));
                 }
                 Thread.Sleep(25);
@@ -2046,9 +2051,14 @@ namespace VibeDeskWindows
                 return;
             }
             uint now = FrontPid();
-            if (now != pid || !PidInScope(now))
+            if (!PidInScope(now))
             {
                 throw NotOnAllowList(ScopeLabel(now));
+            }
+            if (now != pid)
+            {
+                // Another approved app came to the front: not an allow-list refusal.
+                throw new OpException("LOCAL_CONSENT_OFF", "the app in front changed; nothing more was sent");
             }
             RequireInputOwnersInScope(true);
         }
