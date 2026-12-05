@@ -4163,21 +4163,23 @@ namespace VibeDeskWindows
 
         /// <summary>
         /// v3 refs carry the generation of the find or tree that made them
-        /// ("g7e3"), so a ref from an earlier snapshot or find never names a
+        /// ("g<instance>n7e3"), so a ref from an earlier snapshot or find never names a
         /// different element after the refs were replaced: it is unknown, and
         /// the action is refused TARGET_NOT_FOUND. (Version 2 snapshots keep
         /// their "e1", "e2", ... refs.)
-        /// Each helper starts its generations at a random point (BOFF-18393):
-        /// the counter restarts with the helper, and a ref the caller kept from
-        /// the previous helper ("g1e1") must not name an element of the new
-        /// one; it is unknown and refused instead.
+        /// Each generation also names this helper instance (BOFF-18393): the
+        /// counter restarts with the helper, and a ref the caller kept from a
+        /// previous helper must never name an element of the new one; it is
+        /// unknown and refused instead. Refs stay opaque to callers.
         /// </summary>
-        private static int refGeneration = new Random(Guid.NewGuid().GetHashCode()).Next(1, 1000000000);
+        private static int refGeneration;
+
+        private static readonly string helperInstance = Guid.NewGuid().ToString("N");
 
         private static string NextGeneration()
         {
             refGeneration++;
-            return "g" + refGeneration.ToString(System.Globalization.CultureInfo.InvariantCulture);
+            return "g" + helperInstance + "n" + refGeneration.ToString(System.Globalization.CultureInfo.InvariantCulture);
         }
 
         private static string RefName(string generation, int number)
