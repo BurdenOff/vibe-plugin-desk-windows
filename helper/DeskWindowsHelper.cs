@@ -350,6 +350,9 @@ namespace VibeDeskWindows
         [DllImport("user32.dll", SetLastError = true)]
         public static extern bool GetGUIThreadInfo(uint threadId, ref GUITHREADINFO info);
 
+        [DllImport("user32.dll")]
+        public static extern bool EnumChildWindows(IntPtr parent, EnumWindowsProc callback, IntPtr lParam);
+
         // Pause on the person's input (S-16567): low-level input hooks.
         public const int WH_KEYBOARD_LL = 13;
         public const int WH_MOUSE_LL = 14;
@@ -1057,6 +1060,12 @@ namespace VibeDeskWindows
                         if (LayoutKey(Layers()) == layoutBefore)
                         {
                             keep = VisibleInScope(layers);
+                            // Child windows that another app's process draws
+                            // inside an approved window are black too.
+                            foreach (Rectangle foreign in ForeignChildren(layers))
+                            {
+                                keep.Exclude(foreign);
+                            }
                             break;
                         }
                         if (attempt >= 2)
@@ -1954,6 +1963,14 @@ namespace VibeDeskWindows
             {
                 throw NotOnAllowList(ScopeLabel(pid));
             }
+            // A child window of another process inside an approved window
+            // gets the input itself.
+            uint child;
+            Native.GetWindowThreadProcessId(hit, out child);
+            if (!PidInScope(child))
+            {
+                throw NotOnAllowList(ScopeLabel(child));
+            }
         }
 
         /// <summary>
@@ -2126,6 +2143,35 @@ namespace VibeDeskWindows
                 layers.Add(layer);
             }
             return layers;
+        }
+
+        /// <summary>
+        /// The screen rectangles of visible child windows that a process
+        /// outside the scope owns, inside the approved top-level windows.
+        /// </summary>
+        private static List<Rectangle> ForeignChildren(List<Layer> layers)
+        {
+            List<Rectangle> found = new List<Rectangle>();
+            foreach (Layer layer in layers)
+            {
+                if (!layer.InScope)
+                {
+                    continue;
+                }
+                Native.EnumChildWindows(layer.Handle, delegate (IntPtr child, IntPtr unused)
+                {
+                    uint pid;
+                    Native.GetWindowThreadProcessId(child, out pid);
+                    Native.RECT rect;
+                    if (pid != layer.Pid && !PidInScope(pid) && Native.IsWindowVisible(child)
+                        && Native.GetWindowRect(child, out rect) && rect.Right > rect.Left && rect.Bottom > rect.Top)
+                    {
+                        found.Add(Rectangle.FromLTRB(rect.Left, rect.Top, rect.Right, rect.Bottom));
+                    }
+                    return found.Count < 1000;
+                }, IntPtr.Zero);
+            }
+            return found;
         }
 
         /// <summary>The window layout as text: each window's handle, frame and kind, front to back.</summary>
@@ -2711,7 +2757,8 @@ namespace VibeDeskWindows
             AutomationElement current = element;
             for (int depth = 0; depth < 6 && current != null && scroll == null; depth++)
             {
-                ScrollPattern candidate = PatternOf(current, ScrollPattern.Pattern) as ScrollPattern;
+                // Under an app scope an ancestor another process provides is never used.
+                ScrollPattern candidate = ProviderInScope(current) ? PatternOf(current, ScrollPattern.Pattern) as ScrollPattern : null;
                 if (candidate != null
                     && (notchesY == 0 || candidate.Current.VerticallyScrollable)
                     && (notchesX == 0 || candidate.Current.HorizontallyScrollable))
@@ -3074,6 +3121,8 @@ namespace VibeDeskWindows
                 inputs.Add(Mouse(Native.MOUSEEVENTF_HWHEEL, notchesX > 0 ? Native.WHEEL_DELTA : -Native.WHEEL_DELTA));
             }
             RequireFrontInScope(0);
+            // Windows can send the wheel to the keyboard focus, so its owner counts too.
+            RequireInputOwnersInScope(true);
             Send(inputs);
             return Via("input");
         }
@@ -4438,7 +4487,15 @@ namespace VibeDeskWindows
                     Automation.ControlViewCondition,
                     new PropertyCondition(AutomationElement.NameProperty, item),
                     new PropertyCondition(AutomationElement.IsSelectionItemPatternAvailableProperty, true));
-                AutomationElementCollection items = entry.Element.FindAll(TreeScope.Descendants, condition);
+                List<AutomationElement> items = new List<AutomationElement>();
+                foreach (AutomationElement found in entry.Element.FindAll(TreeScope.Descendants, condition))
+                {
+                    // Under an app scope another process's items are never counted or used.
+                    if (ProviderInScope(found))
+                    {
+                        items.Add(found);
+                    }
+                }
                 if (items.Count != 1)
                 {
                     Dictionary<string, object> detail = new Dictionary<string, object>();
@@ -4934,6 +4991,25 @@ namespace VibeDeskWindows
                 if (!string.Equals(Path.GetFileNameWithoutExtension(shortcut), bare, StringComparison.OrdinalIgnoreCase))
                 {
                     continue;
+                }
+                if (appScope != null)
+                {
+                    // Under an app scope a shortcut the person could change
+                    // (or reach through a link) is not trusted for its
+                    // program, arguments or folder (BOFF-18648).
+                    bool changeable;
+                    try
+                    {
+                        changeable = UserCanModify(shortcut, false) || PathReplaceable(shortcut);
+                    }
+                    catch (Exception)
+                    {
+                        changeable = true;
+                    }
+                    if (changeable)
+                    {
+                        continue;
+                    }
                 }
                 LaunchSpec spec = ReadShortcut(shortcut);
                 if (spec != null)
