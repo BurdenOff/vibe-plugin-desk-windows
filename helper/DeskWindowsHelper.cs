@@ -81,6 +81,8 @@ using System.Drawing;
 using System.Drawing.Imaging;
 using System.IO;
 using System.Runtime.InteropServices;
+using System.Security.AccessControl;
+using System.Security.Principal;
 using System.Text;
 using System.Text.RegularExpressions;
 using System.Threading;
@@ -316,6 +318,20 @@ namespace VibeDeskWindows
 
         [DllImport("dwmapi.dll", EntryPoint = "DwmGetWindowAttribute")]
         public static extern int DwmGetWindowRect(IntPtr hWnd, int attribute, out RECT value, int size);
+
+        // App scope (BOFF-18648): see-through windows, the DPI for rounded
+        // corners, and keys the person already holds.
+        public const long WS_EX_LAYERED = 0x00080000L;
+        public const int ERROR_REGION = 0;
+
+        [DllImport("user32.dll")]
+        public static extern int GetWindowRgnBox(IntPtr hWnd, out RECT rect);
+
+        [DllImport("user32.dll")]
+        public static extern uint GetDpiForWindow(IntPtr hWnd);
+
+        [DllImport("user32.dll")]
+        public static extern short GetAsyncKeyState(int vk);
 
         // Pause on the person's input (S-16567): low-level input hooks.
         public const int WH_KEYBOARD_LL = 13;
@@ -1386,6 +1402,14 @@ namespace VibeDeskWindows
                 if (Native.IsWindow(entry.Window))
                 {
                     RequireWindowInScope(entry.Window);
+                    if (appScope != null)
+                    {
+                        uint provider = ElementPid(entry.Element);
+                        if (!PidInScope(provider))
+                        {
+                            throw NotOnAllowList(ScopeLabel(provider));
+                        }
+                    }
                 }
                 return PointOf(entry, "ref " + reference);
             }
@@ -1905,6 +1929,16 @@ namespace VibeDeskWindows
         /// </summary>
         private static uint RequireFrontInScope(int waitMs)
         {
+            return RequireFrontInScope(waitMs, 0);
+        }
+
+        /// <summary>
+        /// As above, but when `wanted` is not 0 only that process counts as
+        /// arrived: a targeted type never starts in the approved app that
+        /// was in front before the target's app came forward.
+        /// </summary>
+        private static uint RequireFrontInScope(int waitMs, uint wanted)
+        {
             if (appScope == null)
             {
                 return 0;
@@ -1913,7 +1947,7 @@ namespace VibeDeskWindows
             for (;;)
             {
                 uint pid = FrontPid();
-                if (PidInScope(pid))
+                if (PidInScope(pid) && (wanted == 0 || pid == wanted))
                 {
                     return pid;
                 }
@@ -1946,6 +1980,10 @@ namespace VibeDeskWindows
             public Rectangle Box;
             public uint Pid;
             public bool InScope;
+            /// <summary>Layered or shaped: what lies beneath can show through it.</summary>
+            public bool SeeThrough;
+            /// <summary>The radius of the corners Windows 11 rounds, in pixels.</summary>
+            public int Corner;
         }
 
         /// <summary>
@@ -1984,6 +2022,10 @@ namespace VibeDeskWindows
                 layer.Box = FrameOf(window);
                 layer.Pid = window.Pid;
                 layer.InScope = PidInScope(window.Pid);
+                Native.RECT shape;
+                layer.SeeThrough = (Native.ExStyle(window.Handle) & Native.WS_EX_LAYERED) != 0
+                    || Native.GetWindowRgnBox(window.Handle, out shape) != Native.ERROR_REGION;
+                layer.Corner = CornerOf(window.Handle);
                 layers.Add(layer);
             }
             return layers;
@@ -2027,7 +2069,48 @@ namespace VibeDeskWindows
             return top != null && top.Pid == pid;
         }
 
-        /// <summary>The part of the screen that approved apps' windows show on top.</summary>
+        /// <summary>
+        /// The radius of the rounded corners Windows 11 draws around a
+        /// window (8 pixels at 96 DPI), or 8 when the DPI is unknown. A
+        /// corner shows whatever lies beneath it.
+        /// </summary>
+        private static int CornerOf(IntPtr window)
+        {
+            try
+            {
+                uint dpi = Native.GetDpiForWindow(window);
+                return dpi > 0 ? (int)Math.Ceiling(8 * dpi / 96.0) : 8;
+            }
+            catch (EntryPointNotFoundException)
+            {
+                return 8;
+            }
+        }
+
+        /// <summary>A window's frame without its four corner squares, which may be rounded off.</summary>
+        private static Region Opaque(Layer layer)
+        {
+            Region region = new Region(layer.Box);
+            int c = Math.Min(layer.Corner, Math.Min(layer.Box.Width, layer.Box.Height) / 2);
+            if (c > 0)
+            {
+                Rectangle b = layer.Box;
+                region.Exclude(new Rectangle(b.Left, b.Top, c, c));
+                region.Exclude(new Rectangle(b.Right - c, b.Top, c, c));
+                region.Exclude(new Rectangle(b.Left, b.Bottom - c, c, c));
+                region.Exclude(new Rectangle(b.Right - c, b.Bottom - c, c, c));
+            }
+            return region;
+        }
+
+        /// <summary>
+        /// The part of the screen that approved apps' windows show on top.
+        /// A window counts only where it is surely opaque: its frame without
+        /// the rounded corners, and not at all when it is layered or shaped
+        /// (it may be transparent anywhere), unless an approved, opaque
+        /// window lies beneath that spot with nothing else in between. What
+        /// shows through anywhere else (another app, the desktop) is black.
+        /// </summary>
         private static Region VisibleInScope(List<Layer> layers)
         {
             Region visible = new Region();
@@ -2035,14 +2118,57 @@ namespace VibeDeskWindows
             using (Region covered = new Region())
             {
                 covered.MakeEmpty();
-                foreach (Layer layer in layers)
+                for (int i = 0; i < layers.Count; i++)
                 {
+                    Layer layer = layers[i];
                     if (layer.InScope)
                     {
-                        using (Region shown = new Region(layer.Box))
+                        using (Region shown = layer.SeeThrough ? new Region() : Opaque(layer))
                         {
+                            if (layer.SeeThrough)
+                            {
+                                shown.MakeEmpty();
+                            }
                             shown.Exclude(covered);
                             visible.Union(shown);
+                            // Where the window may be see-through, keep only
+                            // what an approved opaque window directly beneath
+                            // draws.
+                            using (Region through = new Region(layer.Box))
+                            {
+                                through.Exclude(covered);
+                                if (!layer.SeeThrough)
+                                {
+                                    using (Region solid = Opaque(layer))
+                                    {
+                                        through.Exclude(solid);
+                                    }
+                                }
+                                for (int j = i + 1; j < layers.Count; j++)
+                                {
+                                    Layer below = layers[j];
+                                    if (below.SeeThrough)
+                                    {
+                                        // An approved see-through window lets
+                                        // the next one show; another app's may
+                                        // draw over it, so that spot stays black.
+                                        if (!below.InScope)
+                                        {
+                                            through.Exclude(below.Box);
+                                        }
+                                        continue;
+                                    }
+                                    using (Region part = Opaque(below))
+                                    {
+                                        part.Intersect(through);
+                                        if (below.InScope)
+                                        {
+                                            visible.Union(part);
+                                        }
+                                    }
+                                    through.Exclude(below.Box);
+                                }
+                            }
                         }
                     }
                     covered.Union(layer.Box);
@@ -2078,6 +2204,26 @@ namespace VibeDeskWindows
         private static bool IsLauncherVk(ushort vk)
         {
             return (vk >= 0xA6 && vk <= 0xB7) || vk == 0x5F;
+        }
+
+        private static readonly ushort[] ModifierVks = { 0xA0, 0xA1, 0xA2, 0xA3, 0xA4, 0xA5, 0x5B, 0x5C };
+
+        /// <summary>
+        /// The modifier keys down right now, the person's included: an
+        /// injected key combines with a key the person holds, so a held
+        /// Windows key turns an app-local key into a system shortcut.
+        /// </summary>
+        private static List<ushort> HeldModifiers()
+        {
+            List<ushort> held = new List<ushort>();
+            foreach (ushort vk in ModifierVks)
+            {
+                if ((Native.GetAsyncKeyState(vk) & 0x8000) != 0)
+                {
+                    held.Add(vk);
+                }
+            }
+            return held;
         }
 
         /// <summary>
@@ -2131,6 +2277,27 @@ namespace VibeDeskWindows
         }
 
         /// <summary>
+        /// With a scope, refuse typing while the person holds Ctrl, Alt or
+        /// the Windows key: Enter, Tab or a character would combine with it
+        /// into a shortcut.
+        /// </summary>
+        private static void RequireNoHeldModifier()
+        {
+            if (appScope == null)
+            {
+                return;
+            }
+            foreach (ushort vk in HeldModifiers())
+            {
+                if (!IsShiftVk(vk))
+                {
+                    throw new OpException("LOCAL_CONSENT_OFF",
+                        "a Ctrl, Alt or Windows key is held down on this machine; nothing was typed");
+                }
+            }
+        }
+
+        /// <summary>
         /// With a scope, refuse a key sequence in which any key-down completes
         /// a system shortcut: every key held at that moment counts, including
         /// the Shift, Ctrl and Alt that the keyboard layout adds for a
@@ -2142,7 +2309,7 @@ namespace VibeDeskWindows
             {
                 return;
             }
-            List<ushort> down = new List<ushort>();
+            List<ushort> down = HeldModifiers();
             foreach (Native.INPUT input in inputs)
             {
                 if (input.type != Native.INPUT_KEYBOARD || (input.u.ki.dwFlags & Native.KEYEVENTF_UNICODE) != 0)
@@ -2266,6 +2433,9 @@ namespace VibeDeskWindows
             IntPtr top = hit == IntPtr.Zero ? IntPtr.Zero : Native.GetAncestor(hit, Native.GA_ROOT);
             if (top != point.Window)
             {
+                // Under an app scope another app's window in the way is that
+                // app's refusal, and its title stays on this machine (BOFF-18648).
+                RequireWindowInScope(top);
                 // v3: a window in the way is an unexpected window, not a missing element.
                 throw new OpException(Code("UNEXPECTED_WINDOW", "TARGET_NOT_FOUND"),
                     "another window covers the target; take a new snapshot",
@@ -2532,10 +2702,18 @@ namespace VibeDeskWindows
         {
             string text = GetString(request, "text") ?? "";
             Dictionary<string, object> target = GetMap(request, "target");
+            uint targetPid = 0;
             if (target != null)
             {
                 TargetPoint point = Resolve(target);
                 RequireDrivableAt(point);
+                if (appScope != null)
+                {
+                    Native.POINT at;
+                    at.X = point.X;
+                    at.Y = point.Y;
+                    targetPid = point.Window != IntPtr.Zero ? RootPid(point.Window) : RootPid(Native.WindowFromPoint(at));
+                }
                 bool focused = false;
                 if (point.Element != null)
                 {
@@ -2563,7 +2741,8 @@ namespace VibeDeskWindows
             // With an app scope the keystrokes go only to the approved app in
             // front, and stop when that app changes (BOFF-18648). After a
             // click the focus may take a moment to move.
-            uint typingPid = RequireFrontInScope(target != null ? ScopeFocusWaitMs : 0);
+            uint typingPid = RequireFrontInScope(target != null ? ScopeFocusWaitMs : 0, targetPid);
+            RequireNoHeldModifier();
             int chunk = appScope != null ? ScopedTypeChunk : TypeChunk;
             // The keystrokes go to the window in front, whatever was focused.
             RequireDrivable(Native.GetForegroundWindow());
@@ -2588,12 +2767,14 @@ namespace VibeDeskWindows
                 if (inputs.Count >= chunk * 2)
                 {
                     RequireSameFront(typingPid);
+                    RequireNoHeldModifier();
                     Send(inputs);
                     inputs.Clear();
                     Thread.Sleep(5); // let the application drain its queue
                 }
             }
             RequireSameFront(typingPid);
+            RequireNoHeldModifier();
             Send(inputs);
             return new Dictionary<string, object>();
         }
@@ -2626,10 +2807,14 @@ namespace VibeDeskWindows
             }
             uint frontPid = RequireFrontInScope(0);
             RequireDrivable(Native.GetForegroundWindow());
-            foreach (List<Native.INPUT> press in presses)
+            for (int c = 0; c < presses.Count; c++)
             {
                 RequireSameFront(frontPid);
-                Send(press);
+                // Again right before the keys go out, with the keys held now.
+                RequireNoSystemChord(presses[c], labels != null && c < labels.Count && labels[c] is string
+                    ? (string)labels[c]
+                    : "combination " + (c + 1).ToString(System.Globalization.CultureInfo.InvariantCulture));
+                Send(presses[c]);
             }
             return new Dictionary<string, object>();
         }
@@ -2739,6 +2924,10 @@ namespace VibeDeskWindows
             Dictionary<string, object> target = GetMap(request, "target");
             int notchesX = Math.Max(-MaxNotches, Math.Min(MaxNotches, GetInt(request, "notchesX", 0)));
             int notchesY = Math.Max(-MaxNotches, Math.Min(MaxNotches, GetInt(request, "notchesY", 0)));
+            // Windows can route the wheel to the focused window instead of
+            // the one under the pointer, so under an app scope the app in
+            // front must be approved too (BOFF-18648).
+            RequireFrontInScope(0);
             if (target != null)
             {
                 TargetPoint point = Resolve(target);
@@ -2775,6 +2964,7 @@ namespace VibeDeskWindows
             {
                 inputs.Add(Mouse(Native.MOUSEEVENTF_HWHEEL, notchesX > 0 ? Native.WHEEL_DELTA : -Native.WHEEL_DELTA));
             }
+            RequireFrontInScope(0);
             Send(inputs);
             return Via("input");
         }
@@ -3391,8 +3581,47 @@ namespace VibeDeskWindows
             return found;
         }
 
-        /// <summary>Every element a target names, at most `limit`, without acting or bringing anything forward.</summary>
+        /// <summary>
+        /// Every element a target names, at most `limit`, without acting or
+        /// bringing anything forward. Under an app scope an element that
+        /// another app's process provides (a cross-process UI Automation
+        /// subtree hosted in an approved window) is refused for a ref or
+        /// point target and left out of a selector, text or window target's
+        /// matches (BOFF-18648).
+        /// </summary>
         private static List<RefEntry> ResolveAll(Dictionary<string, object> target, int limit)
+        {
+            List<RefEntry> found = ResolveAllUnscoped(target, limit);
+            if (appScope == null)
+            {
+                return found;
+            }
+            string by = GetString(target, "by");
+            List<RefEntry> kept = new List<RefEntry>();
+            foreach (RefEntry entry in found)
+            {
+                uint pid;
+                try
+                {
+                    pid = ElementPid(entry.Element);
+                }
+                catch (ElementNotAvailableException)
+                {
+                    continue;
+                }
+                if (PidInScope(pid))
+                {
+                    kept.Add(entry);
+                }
+                else if (by == "ref" || by == "point")
+                {
+                    throw NotOnAllowList(ScopeLabel(pid));
+                }
+            }
+            return kept;
+        }
+
+        private static List<RefEntry> ResolveAllUnscoped(Dictionary<string, object> target, int limit)
         {
             if (target == null)
             {
@@ -4311,15 +4540,88 @@ namespace VibeDeskWindows
                 Environment.GetEnvironmentVariable("TMP"),
                 Environment.GetEnvironmentVariable("PUBLIC")
             };
+            bool writable = false;
             foreach (string folder in personal)
             {
                 if (IsInside(full, folder))
                 {
-                    throw new OpException("LOCAL_CONSENT_OFF",
-                        Clip(file, 60) + " lives in a folder the person's apps can write to, so a Steward may not start it; start it yourself",
-                        Detail("reason", "user_writable_program"));
+                    writable = true;
                 }
             }
+            if (!writable)
+            {
+                try
+                {
+                    writable = UserCanModify(full, false) || UserCanModify(Path.GetDirectoryName(full), true);
+                }
+                catch (Exception)
+                {
+                    // An access list that cannot be read cannot be trusted.
+                    writable = true;
+                }
+            }
+            if (writable)
+            {
+                throw new OpException("LOCAL_CONSENT_OFF",
+                    Clip(file, 60) + " lives where the person's apps can change it, so a Steward may not start it; start it yourself",
+                    Detail("reason", "user_writable_program"));
+            }
+        }
+
+        /// <summary>
+        /// Whether this process's user (or a group enabled in its token) may
+        /// change the file, or create files in the folder, by the object's
+        /// access list or by owning it. Deny entries are ignored, so the
+        /// answer errs towards "may".
+        /// </summary>
+        private static bool UserCanModify(string path, bool folder)
+        {
+            if (string.IsNullOrEmpty(path))
+            {
+                return true;
+            }
+            WindowsIdentity me = WindowsIdentity.GetCurrent();
+            HashSet<SecurityIdentifier> sids = new HashSet<SecurityIdentifier>();
+            if (me.User != null)
+            {
+                sids.Add(me.User);
+            }
+            if (me.Groups != null)
+            {
+                foreach (IdentityReference group in me.Groups)
+                {
+                    SecurityIdentifier sid = group as SecurityIdentifier;
+                    if (sid != null)
+                    {
+                        sids.Add(sid);
+                    }
+                }
+            }
+            FileSystemSecurity security = folder
+                ? (FileSystemSecurity)Directory.GetAccessControl(path)
+                : File.GetAccessControl(path);
+            SecurityIdentifier owner = security.GetOwner(typeof(SecurityIdentifier)) as SecurityIdentifier;
+            if (owner != null && sids.Contains(owner))
+            {
+                return true;
+            }
+            FileSystemRights change = FileSystemRights.WriteData | FileSystemRights.AppendData
+                | FileSystemRights.ChangePermissions | FileSystemRights.TakeOwnership
+                | (folder ? FileSystemRights.DeleteSubdirectoriesAndFiles : FileSystemRights.Delete);
+            foreach (FileSystemAccessRule rule in security.GetAccessRules(true, true, typeof(SecurityIdentifier)))
+            {
+                if (rule.AccessControlType != AccessControlType.Allow
+                    || (rule.PropagationFlags & PropagationFlags.InheritOnly) != 0)
+                {
+                    continue;
+                }
+                SecurityIdentifier sid = rule.IdentityReference as SecurityIdentifier;
+                if (sid != null && sids.Contains(sid) && (rule.FileSystemRights & change) != 0)
+                {
+                    return true;
+                }
+            }
+            return false;
         }
 
         /// <summary>Whether `path` is `folder` or inside it, compared by whole path segments.</summary>
