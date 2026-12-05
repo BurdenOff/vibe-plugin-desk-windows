@@ -309,8 +309,8 @@ const notOnAllowList = (app: string) => `app '${app}' is not on the allow list`;
 
 /** Most approved apps a scope may hold (the meta accepts 64). */
 const MAX_SCOPE_APPS = 64;
-/** Longest app name in a scope. */
-const MAX_SCOPE_APP = 200;
+/** Longest app name in a scope (the desk meta accepts 256). */
+const MAX_SCOPE_APP = 256;
 /** Longest key combination a refusal names. */
 const MAX_REFUSED_COMBO = 64;
 

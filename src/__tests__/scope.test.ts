@@ -101,12 +101,16 @@ describe("app scope on the Windows desk (BOFF-18648)", () => {
       readAppScope({ appScope: { apps: [" Notepad ", "", "B.exe"] } }),
     ).toEqual({ apps: ["notepad", "b.exe"] });
     expect(readAppScope({ appScope: { apps: [] } })).toEqual({ apps: [] });
+    // The desk meta keeps names of up to 256 characters.
+    expect(readAppScope({ appScope: { apps: ["x".repeat(256)] } })).toEqual({
+      apps: ["x".repeat(256)],
+    });
     for (const appScope of [
       null,
       "notepad",
       { apps: "notepad" },
       { apps: [1] },
-      { apps: ["x".repeat(201)] },
+      { apps: ["x".repeat(257)] },
       { apps: Array.from({ length: 65 }, (_, i) => `a${i}`) },
       {},
     ]) {
