@@ -30,6 +30,11 @@
  *                             registered GUI application that does not run
  *                             commands, without arguments). Read at start:
  *                             `vibe restart` after a change.
+ *   desk-windows.rdp-allowed-hosts
+ *                             comma-separated `host`, `host:port`, `*.domain` or
+ *                             `*.domain:port` entries allowed for the Remote
+ *                             Desktop (`mstsc`) pack (P5-19e). Unset: no local
+ *                             host restriction beyond built-in SSRF checks.
  */
 import { existsSync, readFileSync } from "node:fs";
 import { dirname, join as joinPath, win32 } from "node:path";
@@ -47,6 +52,8 @@ import { BoundLogger } from "@vibecontrols/plugin-sdk/log";
 
 import { type HelperStarter, WindowsDeskBackend } from "./backend.js";
 import type { HelperEvent, HelperInfo } from "./helper.js";
+import type { RdpSessionManagerOptions } from "./rdp.js";
+import { ownerRdpHostCheck } from "./rdp-validate.js";
 import { parseOpenApps } from "./v3.js";
 
 const PLUGIN_NAME = "desk-windows";
@@ -64,6 +71,7 @@ interface DeskKillService {
 export const DESK_WINDOWS_CONFIG = {
   powershell: "desk-windows.powershell",
   openApps: "desk-windows.open-apps",
+  rdpAllowedHosts: "desk-windows.rdp-allowed-hosts",
 } as const;
 
 function getPluginVersion(): string {
@@ -122,6 +130,8 @@ export interface DeskWindowsPluginOptions {
   env?: NodeJS.ProcessEnv;
   /** Replaces `process.platform`. Tests only. */
   platform?: NodeJS.Platform;
+  /** Overrides for the Remote Desktop (`mstsc`) application pack. Tests only. */
+  rdp?: RdpSessionManagerOptions;
 }
 
 function describeScreen(info: HelperInfo): string {
@@ -168,6 +178,7 @@ export function createDeskWindowsPlugin(
           // The person's input goes to the desk meta through the backend's
           // onUserInput hook (S-16567), never here.
           if (event.event !== "kill") return;
+          void backend?.rdp.disconnectAll("kill_switch");
           const kill = host.serviceRegistry?.getService?.<DeskKillService>(
             "desk",
             "kill",
@@ -184,6 +195,16 @@ export function createDeskWindowsPlugin(
         const openApps = parseOpenApps(
           await host.getConfig?.(DESK_WINDOWS_CONFIG.openApps),
         );
+        const rdpHostCheck = ownerRdpHostCheck(
+          await host.getConfig?.(DESK_WINDOWS_CONFIG.rdpAllowedHosts),
+        );
+        const rdpOptions: RdpSessionManagerOptions = {
+          tempRootDir: joinPath(ctx.dataDir, "rdp-sessions"),
+          platform,
+          logger: log,
+          ...(rdpHostCheck ? { hostCheck: rdpHostCheck } : {}),
+          ...options.rdp,
+        };
         const candidate = new WindowsDeskBackend({
           onEvent,
           ...(openApps.length ? { openApps } : {}),
@@ -193,6 +214,7 @@ export function createDeskWindowsPlugin(
           ...(options.helperCommand
             ? { helperCommand: options.helperCommand }
             : {}),
+          rdp: rdpOptions,
         });
         let info: HelperInfo;
         try {
@@ -205,11 +227,33 @@ export function createDeskWindowsPlugin(
             cause: err,
           });
         }
+        try {
+          const swept = await candidate.rdp.sweepStale();
+          if (swept.cleanedSessions > 0) {
+            log.info(
+              `RDP startup sweep removed ${swept.cleanedSessions} stale session(s) (${swept.deletedTargets} cmdkey target(s), ${swept.deletedFiles} .rdp file(s))`,
+            );
+          }
+          if (swept.errors.length > 0) {
+            log.warn(
+              `RDP startup sweep reported ${swept.errors.length} warning(s)`,
+            );
+          }
+        } catch (err) {
+          log.warn(
+            `RDP startup sweep failed: ${err instanceof Error ? err.message : String(err)}`,
+          );
+        }
         backend = candidate;
         host.serviceRegistry?.registerProvider?.(
           DESK_PROVIDER_TYPE,
           candidate,
           PLUGIN_NAME,
+        );
+        host.serviceRegistry?.registerService?.(
+          PLUGIN_NAME,
+          "rdp",
+          candidate.rdp,
         );
         log.info(`Windows desk registered (${describeScreen(info)})`);
         if (!info.uia) {
@@ -262,7 +306,11 @@ export {
   type WindowsViewingState,
 } from "./backend.js";
 export {
+  defaultCmdkey,
+  defaultIcacls,
+  defaultMstsc,
   defaultPowerShell,
+  defaultWhoami,
   deskEnv,
   helperCommand,
   PASSED_ENV,
@@ -276,4 +324,55 @@ export {
   WindowsUnavailableError,
 } from "./helper.js";
 export { type KeyStroke, parseKeys } from "./keys.js";
+export {
+  RDP_ACTIONS,
+  type RdpActContext,
+  type RdpAction,
+  type RdpActionResult,
+  type RdpActionType,
+  type RdpConnectRequest,
+  type RdpLogger,
+  type RdpSessionInfo,
+  RdpSessionManager,
+  type RdpSessionManagerOptions,
+  type RdpSweepResult,
+  REMOTE_DESKTOP_UI_PACK,
+  type RemoteDesktopUiElement,
+} from "./rdp.js";
+export {
+  defaultRdpCommandRunner,
+  defaultRdpFileSystem,
+  parseWhoamiSid,
+  type RdpCommandResult,
+  type RdpCommandRunner,
+  type RdpFileSystem,
+  type RdpProcessHandle,
+} from "./rdp-runner.js";
+export {
+  buildRdpFileContent,
+  formatCmdkeyTarget,
+  hasUnsafeControlChars,
+  isSafeCmdkeyTarget,
+  ownerRdpHostCheck,
+  parseRdpAllowedHosts,
+  parseRdpHostEntry,
+  RDP_DEFAULTS,
+  RDP_ERROR_CODES,
+  type RdpAllowedHostEntry,
+  RdpError,
+  type RdpErrorCode,
+  type RdpFileSpec,
+  type RdpHostCheck,
+  type RdpHostTarget,
+  type RdpHostValidationOptions,
+  rdpHostAllowed,
+  redactSecrets,
+  type ValidatedRdpHost,
+  validateRdpDimensions,
+  validateRdpDomain,
+  validateRdpHost,
+  validateRdpPassword,
+  validateRdpPort,
+  validateRdpUsername,
+} from "./rdp-validate.js";
 export { isV3Request, parseOpenApps } from "./v3.js";

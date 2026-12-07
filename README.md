@@ -167,12 +167,24 @@ The provider implements desk contract v3 (fluidgrids-specs `product/specs/rpa/co
 
 Set with `vibe config --set <key>=<value>`:
 
-| Key                       | Default                                                       | Meaning                                                                                                                                                                                   |
-| ------------------------- | ------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `desk-windows.powershell` | `%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe` | Windows PowerShell 5.1, as an absolute path to `powershell.exe`                                                                                                                           |
-| `desk-windows.open-apps`  | unset: any registered application that does not run commands  | Comma-separated app names (`notepad,mspaint`). Only these may be opened with `open_app`, and only these take arguments. Read when the plugin starts: run `vibe restart` after changing it |
+| Key                              | Default                                                       | Meaning                                                                                                                                                                                   |
+| -------------------------------- | ------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `desk-windows.powershell`        | `%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe` | Windows PowerShell 5.1, as an absolute path to `powershell.exe`                                                                                                                           |
+| `desk-windows.open-apps`         | unset: any registered application that does not run commands  | Comma-separated app names (`notepad,mspaint`). Only these may be opened with `open_app`, and only these take arguments. Read when the plugin starts: run `vibe restart` after changing it |
+| `desk-windows.rdp-allowed-hosts` | unset: no local allow-list beyond built-in SSRF checks        | Comma-separated `host`, `host:port`, `*.domain` or `*.domain:port` entries allowed for the Remote Desktop (`mstsc`) application pack. Read at start: run `vibe restart` after changing it |
 
 PowerShell 7 (`pwsh`) does not work: the helper needs the .NET Framework.
+
+## Remote Desktop application pack (`mstsc`)
+
+This package also ships the Windows Remote Desktop application pack (`RdpSessionManager`, registered as service `desk-windows`/`rdp` and exposed on `WindowsDeskBackend.rdp`, plus the data-only `REMOTE_DESKTOP_UI_PACK` descriptor for image/OCR targeting via `vibe-plugin-desk-vision`).
+
+Security invariants (phase 5 threat review AP3):
+
+- Hosts, ports, usernames, domains and passwords are strictly validated against control characters, CRLF/directive injection, shell metacharacters, path traversal, ambiguous IP encodings and SSRF targets (cloud metadata, link-local, unspecified, multicast, reserved and loopback by default).
+- Temporary `.rdp` files never contain passwords, require NLA/CredSSP server authentication (`authentication level:i:2`, `enablecredsspsupport:i:1`), disable drive/clipboard/device redirection and bitmap persistence, are created exclusively (`O_EXCL`, mode `0600`) in a private per-session folder, and are locked with `icacls` to the current robot user's SID.
+- Credentials are staged via `cmdkey.exe /generic:TERMSRV/<host>` using an argument array (`shell: false`, never shell interpolation) and deleted via `cmdkey.exe /delete:TERMSRV/<host>` in `finally` regardless of launch outcome or cancellation, together with zero-overwriting and unlinking the temporary `.rdp` file.
+- A startup sweep (`sweepStale()`) cleans up any stale `.rdp` files and recorded `cmdkey` targets left behind by a hard crash or kill.
 
 ## When it does not start
 

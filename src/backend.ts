@@ -112,6 +112,7 @@ import {
   parseKeys,
   scrollNotches,
 } from "./keys.js";
+import { RdpSessionManager, type RdpSessionManagerOptions } from "./rdp.js";
 import {
   asGetValue,
   asMatches,
@@ -234,6 +235,8 @@ export interface WindowsDeskOptions {
    * take arguments.
    */
   openApps?: readonly string[];
+  /** Options for the Remote Desktop (`mstsc`) application pack (P5-19e). */
+  rdp?: RdpSessionManagerOptions;
 }
 
 /** The app in front, as the desk meta's app allow list reads it. */
@@ -416,6 +419,8 @@ export class WindowsDeskBackend implements DeskBackend {
   readonly actions: readonly DeskActionType[] = WINDOWS_ACTIONS;
   /** Honours the desk meta's `context.appScope` (BOFF-18156, BOFF-18648). */
   readonly enforcesAppScope = true;
+  /** Remote Desktop (`mstsc`) application pack manager (P5-19e, AP3). */
+  readonly rdp: RdpSessionManager;
 
   private helper: WindowsHelper | null = null;
   private starting: Promise<WindowsHelper> | null = null;
@@ -437,6 +442,10 @@ export class WindowsDeskBackend implements DeskBackend {
 
   constructor(private readonly options: WindowsDeskOptions = {}) {
     this.env = deskEnv(options.env ?? process.env);
+    this.rdp = new RdpSessionManager({
+      env: this.env,
+      ...options.rdp,
+    });
   }
 
   /** The helper command line. */
@@ -700,13 +709,14 @@ export class WindowsDeskBackend implements DeskBackend {
     return sanitizeViewing(this.viewing);
   }
 
-  /** Stop the helper. Safe to call twice; later actions are refused. */
+  /** Stop the helper and close any active RDP sessions. Safe to call twice; later actions are refused. */
   async close(): Promise<void> {
     this.closed = true;
     const starting = this.starting;
     this.starting = null;
     this.helper?.kill();
     this.helper = null;
+    await this.rdp.close();
     if (starting) {
       try {
         (await starting).kill();
