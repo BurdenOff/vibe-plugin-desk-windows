@@ -261,6 +261,45 @@ export interface WindowsIndicatorState {
   holderKind?: "workflow";
 }
 
+/** Holder kind of a live-view viewer (S-16552a, BOFF-19327). */
+export type WindowsViewerKind = "workflow" | "steward" | "person";
+
+/**
+ * Who is watching this screen over the live-view bridge stream (BOFF-19327,
+ * DR12); null hides the "being viewed" state. Holder kinds only: never who
+ * the viewer is by name.
+ */
+export interface WindowsViewingState {
+  since: string;
+  viewers: readonly WindowsViewerKind[];
+}
+
+const VIEWER_KINDS: ReadonlySet<WindowsViewerKind> = new Set([
+  "workflow",
+  "steward",
+  "person",
+]);
+
+function sanitizeViewing(state: WindowsViewingState): {
+  since: string;
+  viewers: WindowsViewerKind[];
+} {
+  const viewers: WindowsViewerKind[] = [];
+  const seen = new Set<WindowsViewerKind>();
+  if (Array.isArray(state.viewers)) {
+    for (const kind of state.viewers) {
+      if (VIEWER_KINDS.has(kind) && !seen.has(kind)) {
+        seen.add(kind);
+        viewers.push(kind);
+      }
+    }
+  }
+  return {
+    since: typeof state.since === "string" ? state.since : "",
+    viewers,
+  };
+}
+
 const fail = (
   code: DeskErrorCode,
   message: string,
@@ -384,6 +423,8 @@ export class WindowsDeskBackend implements DeskBackend {
   private readonly env: Record<string, string>;
   /** The indicator the meta last asked for; a restarted helper shows it again. */
   private indicator: WindowsIndicatorState | null = null;
+  /** The live-view state the meta last asked for; a restarted helper shows it again. */
+  private viewing: WindowsViewingState | null = null;
   private helperStarts = 0;
   /** When a helper was last restarted by {@link onHelperExit}. */
   private lastRestart = 0;
@@ -551,6 +592,20 @@ export class WindowsDeskBackend implements DeskBackend {
   }
 
   /**
+   * Show the "being viewed" live-view state, or hide it with null
+   * (BOFF-19327, DR12). Independent of `showIndicator`: while both are active
+   * the overlay shows both states, and hiding one leaves the other visible.
+   * Does not wait for the helper, and starts it if needed.
+   */
+  showViewing(state: WindowsViewingState | null): void {
+    this.viewing = state ? sanitizeViewing(state) : null;
+    if (this.closed) return;
+    void this.sendViewing().catch(() => {
+      /* the helper is down; a restarted one shows the viewing state again */
+    });
+  }
+
+  /**
    * Hear about the person's own mouse and keyboard input (S-16567). The
    * helper watches only while someone listens; injected input is never
    * reported. Returns the function that stops listening.
@@ -597,7 +652,8 @@ export class WindowsDeskBackend implements DeskBackend {
    */
   private onHelperExit(): void {
     if (this.closed) return;
-    if (!this.indicator && this.inputListeners.size === 0) return;
+    if (!this.indicator && !this.viewing && this.inputListeners.size === 0)
+      return;
     const now = Date.now();
     if (now - this.lastRestart < RESTART_EVERY_MS) return;
     this.lastRestart = now;
@@ -625,10 +681,23 @@ export class WindowsDeskBackend implements DeskBackend {
     await helper.request("indicator", { state: this.indicatorState() });
   }
 
+  private async sendViewing(): Promise<void> {
+    const helper = await this.ensureHelper();
+    await helper.request("viewing", { state: this.viewingState() });
+  }
+
   private indicatorState(): Omit<WindowsIndicatorState, "stewardId"> | null {
     if (!this.indicator) return null;
     const { stewardName, since, holderKind } = this.indicator;
     return { stewardName, since, ...(holderKind ? { holderKind } : {}) };
+  }
+
+  private viewingState(): {
+    since: string;
+    viewers: WindowsViewerKind[];
+  } | null {
+    if (!this.viewing) return null;
+    return sanitizeViewing(this.viewing);
   }
 
   /** Stop the helper. Safe to call twice; later actions are refused. */
@@ -685,6 +754,13 @@ export class WindowsDeskBackend implements DeskBackend {
           if (this.helperStarts > 1 && this.indicator) {
             void helper
               .request("indicator", { state: this.indicatorState() })
+              .catch(() => {
+                /* reported by the next action */
+              });
+          }
+          if (this.helperStarts > 1 && this.viewing) {
+            void helper
+              .request("viewing", { state: this.viewingState() })
               .catch(() => {
                 /* reported by the next action */
               });

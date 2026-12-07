@@ -518,8 +518,112 @@ describe("WindowsDeskBackend", () => {
   test("showIndicator does not throw when the helper cannot start", async () => {
     const desk = backend("fatal");
     desk.showIndicator({ stewardId: "s", stewardName: "S", since: "now" });
+    desk.showViewing({ since: "now", viewers: ["person"] });
     await Bun.sleep(100);
     await desk.close();
+  });
+
+  test("showViewing transitions idle -> viewing -> idle, sanitizes viewers, and replays on restart", async () => {
+    const sent: Array<[string, unknown]> = [];
+    let starts = 0;
+    const start: HelperStarter = async (options) => {
+      starts++;
+      const helper = await fakeStarter()(options);
+      const original = helper.request.bind(helper);
+      helper.request = (op, args, signal) => {
+        if (op === "indicator" || op === "viewing") {
+          sent.push([op, args?.["state"]]);
+        }
+        return original(op, args, signal);
+      };
+      return helper;
+    };
+    const desk = new WindowsDeskBackend({ start, env: {} });
+    // Idle -> viewing (deduplicates and filters unknown viewer strings).
+    desk.showViewing({
+      since: "2026-12-07T19:00:00.000Z",
+      viewers: [
+        "person",
+        "steward",
+        "person",
+        "secret@corp",
+      ] as unknown as Array<"workflow" | "steward" | "person">,
+    });
+    await Bun.sleep(100);
+    expect(sent.splice(0)).toEqual([
+      [
+        "viewing",
+        {
+          since: "2026-12-07T19:00:00.000Z",
+          viewers: ["person", "steward"],
+        },
+      ],
+    ]);
+    // Helper dies while viewing is active: restarts automatically and replays viewing.
+    (desk as unknown as { helper: WindowsHelper }).helper.kill();
+    await Bun.sleep(150);
+    expect(starts).toBe(2);
+    expect(sent.splice(0)).toEqual([
+      [
+        "viewing",
+        {
+          since: "2026-12-07T19:00:00.000Z",
+          viewers: ["person", "steward"],
+        },
+      ],
+    ]);
+    // Concurrent control + viewing: both states sent and replayed together.
+    desk.showIndicator({
+      stewardId: "workflow:inv",
+      stewardName: "FluidGrids workflow Invoices",
+      since: "2026-12-07T19:01:00.000Z",
+      holderKind: "workflow",
+    });
+    await Bun.sleep(100);
+    expect(sent.splice(0)).toEqual([
+      [
+        "indicator",
+        {
+          stewardName: "FluidGrids workflow Invoices",
+          since: "2026-12-07T19:01:00.000Z",
+          holderKind: "workflow",
+        },
+      ],
+    ]);
+    // Force another restart (bump past RESTART_EVERY_MS by triggering next action).
+    (desk as unknown as { helper: WindowsHelper }).helper.kill();
+    expect((await desk.act({ type: "snapshot" }, context())).ok).toBe(true);
+    await Bun.sleep(100);
+    expect(starts).toBe(3);
+    expect(sent).toContainEqual([
+      "indicator",
+      {
+        stewardName: "FluidGrids workflow Invoices",
+        since: "2026-12-07T19:01:00.000Z",
+        holderKind: "workflow",
+      },
+    ]);
+    expect(sent).toContainEqual([
+      "viewing",
+      {
+        since: "2026-12-07T19:00:00.000Z",
+        viewers: ["person", "steward"],
+      },
+    ]);
+    sent.length = 0;
+    // Stopping viewing clears viewing while leaving control active.
+    desk.showViewing(null);
+    await Bun.sleep(100);
+    expect(sent.splice(0)).toEqual([["viewing", null]]);
+    // Stopping control returns to idle.
+    desk.showIndicator(null);
+    await Bun.sleep(100);
+    expect(sent.splice(0)).toEqual([["indicator", null]]);
+    await desk.close();
+    // After close, showViewing does nothing and never throws.
+    desk.showViewing({ since: "now", viewers: ["person"] });
+    await Bun.sleep(30);
+    expect(sent).toHaveLength(0);
   });
 
   test("helper events reach onEvent; other lines are ignored", async () => {
