@@ -475,6 +475,20 @@ describe("WindowsDeskBackend", () => {
       stewardName: "Ops Steward",
       since: "2026-12-03T10:00:00.000Z",
     };
+    desk.showIndicator({
+      stewardId: "workflow:inv",
+      stewardName: "FluidGrids workflow Invoices",
+      since: "now",
+      holderKind: "workflow",
+    });
+    await Bun.sleep(100);
+    expect(sent.splice(0)).toEqual([
+      {
+        stewardName: "FluidGrids workflow Invoices",
+        since: "now",
+        holderKind: "workflow",
+      },
+    ]);
     desk.showIndicator(state);
     await Bun.sleep(100);
     expect(sent).toEqual([
