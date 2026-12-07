@@ -510,6 +510,37 @@ describe.skipIf(!RUN)("the common desk API on a real Windows desktop", () => {
     await Bun.sleep(500);
   }, 60_000);
 
+  test("showViewing stays out of snapshots, composes with control, and lets actions through", async () => {
+    desk.showViewing({
+      since: new Date().toISOString(),
+      viewers: ["person"],
+    });
+    await Bun.sleep(1_000);
+    const snap = await snapshot();
+    expect(
+      snap.windows.some((w) => w.title.toLowerCase().includes("being viewed")),
+    ).toBe(false);
+    // Concurrent control + viewing, then back to control only, then idle.
+    desk.showIndicator({
+      stewardId: "s1",
+      stewardName: "Desk test Steward",
+      since: new Date().toISOString(),
+    });
+    await Bun.sleep(500);
+    const button = element(snap, "Press me", "button");
+    app.clear();
+    const clicked = await act({
+      type: "click",
+      target: { by: "point", ...center(button.bounds) },
+    });
+    expect(clicked.ok).toBe(true);
+    await app.waitFor((e) => e.event === "pressed");
+    desk.showViewing(null);
+    await Bun.sleep(500);
+    desk.showIndicator(null);
+    await Bun.sleep(500);
+  }, 60_000);
+
   test("the input watch ignores the desk's own injected input (S-16567)", async () => {
     const inputs: string[] = [];
     const stop = desk.onUserInput((input) => void inputs.push(input.kind));

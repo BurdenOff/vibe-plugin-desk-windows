@@ -29,6 +29,10 @@
 //                 in control" indicator; with holderKind "workflow" the name
 //                 is the whole label ("FluidGrids workflow Invoices"); state
 //                 null hides it
+//   viewing       state {since, viewers: ["person"|"steward"|"workflow"]}
+//                 shows the purple "being viewed" live-view state (BOFF-19327,
+//                 DR12), composed with indicator when both are active; state
+//                 null clears the viewing state without hiding control
 //   watch_input   on (bool): while on, the person's own mouse and keyboard
 //                 input is reported as "input" events (S-16567)
 //
@@ -642,7 +646,7 @@ namespace VibeDeskWindows
                 object scopeValue;
                 appScope = request.TryGetValue("appScope", out scopeValue) ? ParseScope(scopeValue) : null;
                 scopeNames = appScope == null ? null : new Dictionary<uint, string[]>();
-                if (op != "active_app" && op != "indicator" && op != "sessions" && op != "watch_input")
+                if (op != "active_app" && op != "indicator" && op != "viewing" && op != "sessions" && op != "watch_input")
                 {
                     RequireUserDesktop();
                 }
@@ -650,6 +654,7 @@ namespace VibeDeskWindows
                 {
                     case "active_app": reply = OpActiveApp(); break;
                     case "indicator": reply = OpIndicator(request); break;
+                    case "viewing": reply = OpViewing(request); break;
                     case "watch_input": reply = OpWatchInput(request); break;
                     case "screenshot": reply = OpScreenshot(); break;
                     case "snapshot": reply = OpSnapshot(); break;
@@ -2589,6 +2594,62 @@ namespace VibeDeskWindows
                 }
             }
             return new Dictionary<string, object>();
+        }
+
+        private static Dictionary<string, object> OpViewing(Dictionary<string, object> request)
+        {
+            Dictionary<string, object> state = GetMap(request, "state");
+            if (state == null)
+            {
+                StewardControls.SetViewing(null);
+            }
+            else
+            {
+                StewardControls.SetViewing(FormatViewingViewers(GetList(state, "viewers")));
+            }
+            return new Dictionary<string, object>();
+        }
+
+        /// <summary>Allowed live-view holder kinds as a comma-separated display string (BOFF-19327, DR12).</summary>
+        private static string FormatViewingViewers(IList raw)
+        {
+            if (raw == null)
+            {
+                return "";
+            }
+            bool hasPerson = false;
+            bool hasSteward = false;
+            bool hasWorkflow = false;
+            foreach (object item in raw)
+            {
+                string kind = item as string;
+                if (kind == "person")
+                {
+                    hasPerson = true;
+                }
+                else if (kind == "steward")
+                {
+                    hasSteward = true;
+                }
+                else if (kind == "workflow")
+                {
+                    hasWorkflow = true;
+                }
+            }
+            List<string> labels = new List<string>();
+            if (hasPerson)
+            {
+                labels.Add("person");
+            }
+            if (hasSteward)
+            {
+                labels.Add("Steward");
+            }
+            if (hasWorkflow)
+            {
+                labels.Add("workflow");
+            }
+            return string.Join(", ", labels.ToArray());
         }
 
         /// <summary>Start or stop reporting the person's own input (S-16567).</summary>
@@ -5750,7 +5811,7 @@ namespace VibeDeskWindows
         {
             try
             {
-                Post(delegate { UserInput.Watch(false); window.HideIndicator(); Application.ExitThread(); });
+                Post(delegate { UserInput.Watch(false); window.HideAll(); Application.ExitThread(); });
             }
             catch (OpException)
             {
@@ -5762,6 +5823,12 @@ namespace VibeDeskWindows
         public static void Show(string holder, string product)
         {
             Post(delegate { window.ShowIndicator(holder, product); });
+        }
+
+        /// <summary>Show ("person", "person, Steward", or "") or clear (null) the live-view state (BOFF-19327).</summary>
+        public static void SetViewing(string viewers)
+        {
+            Post(delegate { window.SetViewing(viewers); });
         }
 
         /// <summary>
@@ -5835,6 +5902,10 @@ namespace VibeDeskWindows
             private readonly List<Form> highlight = new List<Form>();
             private System.Windows.Forms.Timer highlightTimer;
             private NotifyIcon tray;
+            private string controlHolder;
+            private string controlProduct;
+            private bool isViewing;
+            private string viewingViewers = "";
 
             private const int HighlightWidth = 3;
 
@@ -5896,18 +5967,77 @@ namespace VibeDeskWindows
 
             public void ShowIndicator(string holder, string product)
             {
-                HideIndicator();
-                string text = holder + " is in control. Stop: " + HotkeyLabel;
+                controlHolder = holder;
+                controlProduct = product;
+                RenderIndicator();
+            }
+
+            public void HideIndicator()
+            {
+                controlHolder = null;
+                controlProduct = null;
+                RenderIndicator();
+            }
+
+            public void SetViewing(string viewers)
+            {
+                isViewing = viewers != null;
+                viewingViewers = viewers ?? "";
+                RenderIndicator();
+            }
+
+            public void HideAll()
+            {
+                controlHolder = null;
+                controlProduct = null;
+                isViewing = false;
+                viewingViewers = "";
+                DestroyIndicator();
+            }
+
+            private void RenderIndicator()
+            {
+                DestroyIndicator();
+                if (controlHolder == null && !isViewing)
+                {
+                    return;
+                }
+                Color color = isViewing ? Overlay.ViewingColor : Overlay.Orange;
+                Color textColor = isViewing ? Color.White : Color.Black;
+                string viewed = viewingViewers.Length > 0
+                    ? "being viewed (" + viewingViewers + ")"
+                    : "being viewed";
+                string text;
+                string trayText;
+                string stopLabel;
+                if (controlHolder != null && !isViewing)
+                {
+                    text = controlHolder + " is in control. Stop: " + HotkeyLabel;
+                    trayText = controlHolder + " is in control";
+                    stopLabel = "Stop " + controlProduct + " (" + HotkeyLabel + ")";
+                }
+                else if (controlHolder == null)
+                {
+                    text = "Screen is " + viewed + ". Stop: " + HotkeyLabel;
+                    trayText = "Screen is " + viewed;
+                    stopLabel = "Stop live view (" + HotkeyLabel + ")";
+                }
+                else
+                {
+                    text = controlHolder + " is in control - " + viewed + ". Stop: " + HotkeyLabel;
+                    trayText = controlHolder + " is in control - being viewed";
+                    stopLabel = "Stop " + controlProduct + " (" + HotkeyLabel + ")";
+                }
                 foreach (Screen screen in Screen.AllScreens)
                 {
                     Rectangle b = screen.Bounds;
-                    overlays.Add(Overlay.Bar(new Rectangle(b.Left, b.Top, b.Width, BorderWidth)));
-                    overlays.Add(Overlay.Bar(new Rectangle(b.Left, b.Bottom - BorderWidth, b.Width, BorderWidth)));
-                    overlays.Add(Overlay.Bar(new Rectangle(b.Left, b.Top, BorderWidth, b.Height)));
-                    overlays.Add(Overlay.Bar(new Rectangle(b.Right - BorderWidth, b.Top, BorderWidth, b.Height)));
+                    overlays.Add(Overlay.Bar(new Rectangle(b.Left, b.Top, b.Width, BorderWidth), color));
+                    overlays.Add(Overlay.Bar(new Rectangle(b.Left, b.Bottom - BorderWidth, b.Width, BorderWidth), color));
+                    overlays.Add(Overlay.Bar(new Rectangle(b.Left, b.Top, BorderWidth, b.Height), color));
+                    overlays.Add(Overlay.Bar(new Rectangle(b.Right - BorderWidth, b.Top, BorderWidth, b.Height), color));
                 }
                 Rectangle primary = Screen.PrimaryScreen.Bounds;
-                overlays.Add(Overlay.Label(text, primary));
+                overlays.Add(Overlay.Label(text, primary, color, textColor));
                 foreach (Form overlay in overlays)
                 {
                     overlay.Show();
@@ -5915,14 +6045,14 @@ namespace VibeDeskWindows
 
                 tray = new NotifyIcon();
                 tray.Icon = SystemIcons.Shield;
-                tray.Text = Clip63(holder + " is in control");
+                tray.Text = Clip63(trayText);
                 ContextMenu menu = new ContextMenu();
-                menu.MenuItems.Add(new MenuItem("Stop " + product + " (" + HotkeyLabel + ")", delegate { Helper.Emit("kill", "source", "tray"); }));
+                menu.MenuItems.Add(new MenuItem(stopLabel, delegate { Helper.Emit("kill", "source", "tray"); }));
                 tray.ContextMenu = menu;
                 tray.Visible = true;
             }
 
-            public void HideIndicator()
+            private void DestroyIndicator()
             {
                 foreach (Form overlay in overlays)
                 {
@@ -5954,7 +6084,9 @@ namespace VibeDeskWindows
 
             private const int WM_GETMINMAXINFO = 0x0024;
 
-            private static readonly Color Orange = Color.FromArgb(255, 140, 0);
+            public static readonly Color Orange = Color.FromArgb(255, 140, 0);
+            /// <summary>The live-view ("being viewed") border and banner color, distinct from orange control and blue highlight (BOFF-19327).</summary>
+            public static readonly Color ViewingColor = Color.FromArgb(124, 58, 237);
             /// <summary>The `highlight` outline: a blue that stands apart from the orange "in control" border.</summary>
             public static readonly Color HighlightColor = Color.FromArgb(0, 120, 215);
 
@@ -5988,7 +6120,7 @@ namespace VibeDeskWindows
                 return bar;
             }
 
-            public static Overlay Label(string text, Rectangle screen)
+            public static Overlay Label(string text, Rectangle screen, Color color, Color textColor)
             {
                 Font font = new Font("Segoe UI", 10f, FontStyle.Bold);
                 Size size = TextRenderer.MeasureText(text, font);
@@ -5996,9 +6128,10 @@ namespace VibeDeskWindows
                 int height = size.Height + 10;
                 Overlay label = new Overlay(new Rectangle(
                     screen.Left + (screen.Width - width) / 2, screen.Top + BorderWidth, width, height));
-                label.BackColor = Orange;
+                label.BackColor = color;
                 label.caption = text;
                 label.captionFont = font;
+                label.captionColor = textColor;
                 return label;
             }
 
@@ -6006,13 +6139,14 @@ namespace VibeDeskWindows
             // click-through like its layered, transparent parent.
             private string caption;
             private Font captionFont;
+            private Color captionColor = Color.Black;
 
             protected override void OnPaint(PaintEventArgs e)
             {
                 base.OnPaint(e);
                 if (caption != null)
                 {
-                    TextRenderer.DrawText(e.Graphics, caption, captionFont, ClientRectangle, Color.Black,
+                    TextRenderer.DrawText(e.Graphics, caption, captionFont, ClientRectangle, captionColor,
                         TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine);
                 }
             }

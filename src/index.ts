@@ -258,6 +258,8 @@ export {
   WindowsDeskBackend,
   type WindowsIndicatorState,
   type WindowsUserInput,
+  type WindowsViewerKind,
+  type WindowsViewingState,
 } from "./backend.js";
 export {
   defaultPowerShell,
