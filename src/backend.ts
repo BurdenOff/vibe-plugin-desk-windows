@@ -254,6 +254,11 @@ export interface WindowsIndicatorState {
   stewardId: string;
   stewardName: string;
   since: string;
+  /**
+   * Set for a FluidGrids session (BOFF-18662): `stewardName` is then the
+   * whole label, "FluidGrids workflow Invoices".
+   */
+  holderKind?: "workflow";
 }
 
 const fail = (
@@ -617,14 +622,13 @@ export class WindowsDeskBackend implements DeskBackend {
 
   private async sendIndicator(): Promise<void> {
     const helper = await this.ensureHelper();
-    await helper.request("indicator", {
-      state: this.indicator
-        ? {
-            stewardName: this.indicator.stewardName,
-            since: this.indicator.since,
-          }
-        : null,
-    });
+    await helper.request("indicator", { state: this.indicatorState() });
+  }
+
+  private indicatorState(): Omit<WindowsIndicatorState, "stewardId"> | null {
+    if (!this.indicator) return null;
+    const { stewardName, since, holderKind } = this.indicator;
+    return { stewardName, since, ...(holderKind ? { holderKind } : {}) };
   }
 
   /** Stop the helper. Safe to call twice; later actions are refused. */
@@ -680,12 +684,7 @@ export class WindowsDeskBackend implements DeskBackend {
           // loses sight of who is in control.
           if (this.helperStarts > 1 && this.indicator) {
             void helper
-              .request("indicator", {
-                state: {
-                  stewardName: this.indicator.stewardName,
-                  since: this.indicator.since,
-                },
-              })
+              .request("indicator", { state: this.indicatorState() })
               .catch(() => {
                 /* reported by the next action */
               });

@@ -25,8 +25,10 @@
 //   focus_window  app (process name), optional title (substring)
 //   active_app    the app of the window in front: {"app":{"name","exe","title"}}
 //                 or {"app":null} when no window is in front
-//   indicator     state {stewardName, since} shows the "Steward in control"
-//                 indicator; state null hides it
+//   indicator     state {stewardName, since, holderKind?} shows the "Steward
+//                 in control" indicator; with holderKind "workflow" the name
+//                 is the whole label ("FluidGrids workflow Invoices"); state
+//                 null hides it
 //   watch_input   on (bool): while on, the person's own mouse and keyboard
 //                 input is reported as "input" events (S-16567)
 //
@@ -2577,7 +2579,14 @@ namespace VibeDeskWindows
             else
             {
                 string steward = (GetString(state, "stewardName") ?? "").Trim();
-                StewardControls.Show(Clip(steward.Length > 0 ? steward : "A Steward", 60));
+                if (GetString(state, "holderKind") == "workflow")
+                {
+                    StewardControls.Show(Clip(steward.Length > 0 ? steward : "FluidGrids", 80), "FluidGrids");
+                }
+                else
+                {
+                    StewardControls.Show("Steward " + Clip(steward.Length > 0 ? steward : "A Steward", 60), "Steward");
+                }
             }
             return new Dictionary<string, object>();
         }
@@ -5749,9 +5758,10 @@ namespace VibeDeskWindows
             }
         }
 
-        public static void Show(string steward)
+        /// <summary>holder: who is in control; product: what the menu item stops.</summary>
+        public static void Show(string holder, string product)
         {
-            Post(delegate { window.ShowIndicator(steward); });
+            Post(delegate { window.ShowIndicator(holder, product); });
         }
 
         /// <summary>
@@ -5884,10 +5894,10 @@ namespace VibeDeskWindows
                 base.WndProc(ref m);
             }
 
-            public void ShowIndicator(string steward)
+            public void ShowIndicator(string holder, string product)
             {
                 HideIndicator();
-                string text = "Steward " + steward + " is in control. Stop: " + HotkeyLabel;
+                string text = holder + " is in control. Stop: " + HotkeyLabel;
                 foreach (Screen screen in Screen.AllScreens)
                 {
                     Rectangle b = screen.Bounds;
@@ -5905,9 +5915,9 @@ namespace VibeDeskWindows
 
                 tray = new NotifyIcon();
                 tray.Icon = SystemIcons.Shield;
-                tray.Text = Clip63("Steward " + steward + " is in control");
+                tray.Text = Clip63(holder + " is in control");
                 ContextMenu menu = new ContextMenu();
-                menu.MenuItems.Add(new MenuItem("Stop Steward (" + HotkeyLabel + ")", delegate { Helper.Emit("kill", "source", "tray"); }));
+                menu.MenuItems.Add(new MenuItem("Stop " + product + " (" + HotkeyLabel + ")", delegate { Helper.Emit("kill", "source", "tray"); }));
                 tray.ContextMenu = menu;
                 tray.Visible = true;
             }
