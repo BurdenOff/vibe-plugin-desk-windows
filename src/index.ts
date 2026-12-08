@@ -52,7 +52,16 @@ import { BoundLogger } from "@vibecontrols/plugin-sdk/log";
 
 import { type HelperStarter, WindowsDeskBackend } from "./backend.js";
 import type { HelperEvent, HelperInfo } from "./helper.js";
-import type { RdpSessionManagerOptions } from "./rdp.js";
+import type {
+  RdpActContext,
+  RdpAction,
+  RdpActionResult,
+  RdpConnectRequest,
+  RdpSessionInfo,
+  RdpSessionManager,
+  RdpSessionManagerOptions,
+  RdpSweepResult,
+} from "./rdp.js";
 import { ownerRdpHostCheck } from "./rdp-validate.js";
 import { parseOpenApps } from "./v3.js";
 
@@ -141,6 +150,46 @@ function describeScreen(info: HelperInfo): string {
   return `${info.width}x${info.height} at (${info.left}, ${info.top}), ${accessibility}`;
 }
 
+/**
+ * Scoped RDP service interface registered under `desk-windows`/`rdp`.
+ * Intentionally omits `releaseKillSwitch()` so service callers cannot bypass
+ * desk kill-switch authority.
+ */
+export interface RdpService {
+  readonly activeSessionCount: number;
+  readonly isKilled: boolean;
+  listSessions(): RdpSessionInfo[];
+  getSession(sessionId: string): RdpSessionInfo | undefined;
+  connect(
+    request: RdpConnectRequest,
+    context?: RdpActContext,
+  ): Promise<RdpSessionInfo>;
+  disconnect(sessionId: string, reason?: string): Promise<RdpSessionInfo>;
+  disconnectAll(reason?: string): Promise<number>;
+  kill(reason?: string): Promise<number>;
+  sweepStale(): Promise<RdpSweepResult>;
+  act(action: RdpAction, context?: RdpActContext): Promise<RdpActionResult>;
+}
+
+function createRdpServiceView(rdp: RdpSessionManager): RdpService {
+  return {
+    get activeSessionCount() {
+      return rdp.activeSessionCount;
+    },
+    get isKilled() {
+      return rdp.isKilled;
+    },
+    listSessions: () => rdp.listSessions(),
+    getSession: (sessionId) => rdp.getSession(sessionId),
+    connect: (request, context) => rdp.connect(request, context),
+    disconnect: (sessionId, reason) => rdp.disconnect(sessionId, reason),
+    disconnectAll: (reason) => rdp.disconnectAll(reason),
+    kill: (reason) => rdp.kill(reason),
+    sweepStale: () => rdp.sweepStale(),
+    act: (action, context) => rdp.act(action, context),
+  };
+}
+
 export function createDeskWindowsPlugin(
   options: DeskWindowsPluginOptions = {},
 ): VibePluginFactory {
@@ -167,6 +216,7 @@ export function createDeskWindowsPlugin(
             `${DESK_WINDOWS_CONFIG.powershell} is not an absolute path to powershell.exe; using the default`,
           );
         }
+        let candidate: WindowsDeskBackend | null = null;
         // The kill hotkey and the tray's "Stop Steward" press the desk
         // meta's kill switch. Only pressing is offered: releasing it stays
         // with the person (`vibe desk` on the CLI).
@@ -178,7 +228,7 @@ export function createDeskWindowsPlugin(
           // The person's input goes to the desk meta through the backend's
           // onUserInput hook (S-16567), never here.
           if (event.event !== "kill") return;
-          void backend?.rdp.kill(`windows-${event.source}`);
+          void (backend ?? candidate)?.rdp.kill(`windows-${event.source}`);
           const kill = host.serviceRegistry?.getService?.<DeskKillService>(
             "desk",
             "kill",
@@ -205,7 +255,7 @@ export function createDeskWindowsPlugin(
           ...(rdpHostCheck ? { hostCheck: rdpHostCheck } : {}),
           ...options.rdp,
         };
-        const candidate = new WindowsDeskBackend({
+        candidate = new WindowsDeskBackend({
           onEvent,
           ...(openApps.length ? { openApps } : {}),
           ...(powershell ? { powershell } : {}),
@@ -253,7 +303,7 @@ export function createDeskWindowsPlugin(
         host.serviceRegistry?.registerService?.(
           PLUGIN_NAME,
           "rdp",
-          candidate.rdp,
+          createRdpServiceView(candidate.rdp),
         );
         log.info(`Windows desk registered (${describeScreen(info)})`);
         if (!info.uia) {

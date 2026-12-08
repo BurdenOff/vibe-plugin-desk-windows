@@ -1071,6 +1071,7 @@ namespace VibeDeskWindows
             if (rect.IsEmpty
                 || double.IsNaN(rect.Left) || double.IsNaN(rect.Top)
                 || double.IsNaN(rect.Width) || double.IsNaN(rect.Height)
+                || double.IsInfinity(rect.Left) || double.IsInfinity(rect.Top)
                 || double.IsInfinity(rect.Width) || double.IsInfinity(rect.Height))
             {
                 return Rectangle.Empty;
@@ -3479,7 +3480,7 @@ namespace VibeDeskWindows
             return reply;
         }
 
-        private static readonly Regex SafeCredTarget = new Regex("^TERMSRV/[A-Za-z0-9.:-]{1,253}$", RegexOptions.Compiled);
+        private static readonly Regex SafeCredTarget = new Regex("\\ATERMSRV/[A-Za-z0-9][A-Za-z0-9.:-]{0,252}\\z", RegexOptions.Compiled);
 
         private static string ValidateCredTarget(Dictionary<string, object> request)
         {
@@ -3523,6 +3524,11 @@ namespace VibeDeskWindows
                 existsReply["staged"] = false;
                 existsReply["exists"] = true;
                 return existsReply;
+            }
+            int readErr = Marshal.GetLastWin32Error();
+            if (readErr != Native.ERROR_NOT_FOUND)
+            {
+                throw new OpException("CREDENTIAL_FAILED", "CredReadW failed (win32 error " + readErr + ")");
             }
 
             byte[] blobBytes = Encoding.Unicode.GetBytes(password);

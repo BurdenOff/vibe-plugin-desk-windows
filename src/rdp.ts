@@ -10,14 +10,18 @@
  *   device redirection and bitmap persistence, are created exclusively
  *   (`O_EXCL`, mode 0600) in a private per-session directory, and are ACL'd
  *   with `icacls` to the current robot user SID only.
- * - Credentials are staged via `cmdkey.exe /generic:TERMSRV/<host> ...` using
- *   an argv array (`shell: false`), never via a shell string and never logged.
- * - A `finally` block ALWAYS removes the `cmdkey` entry (`cmdkey /delete`)
- *   and overwrites/unlinks the `.rdp` file and per-session directory, whether
- *   the launch succeeds, fails, exits early or is aborted.
- * - A crash-recovery marker (`cleanup.json`, containing only the `TERMSRV/`
- *   target and zero secrets) lets `sweepStale()` remove any stale `.rdp`
- *   files and `cmdkey` entries left by a hard kill on next startup (AP3).
+ * - Credentials are staged via Win32 `CredWriteW` over private helper stdin
+ *   JSON IPC (`TERMSRV/<host>`), never via process argv, environment variables,
+ *   or shell strings, and never logged.
+ * - A `finally` block ALWAYS removes owned staged credentials via Win32
+ *   `CredDeleteW` (with non-secret `cmdkey /delete` fallback only when no
+ *   helper stager is present) and overwrites/unlinks the `.rdp` file and
+ *   per-session directory, whether the launch succeeds, fails, exits early or
+ *   is aborted.
+ * - A crash-recovery marker (`cleanup.json`, written only for passworded
+ *   launches and containing only the `TERMSRV/` target and zero secrets) lets
+ *   `sweepStale()` remove any stale `.rdp` files and owned credentials left by
+ *   a hard kill on next startup (AP3).
  * - Targets inside the remote desktop canvas use image/text (OCR) targets
  *   provided by `vibe-plugin-desk-vision` (P2-15); the Remote Desktop UI pack
  *   descriptor is exported as {@link REMOTE_DESKTOP_UI_PACK}.
@@ -94,7 +98,7 @@ export interface RdpConnectRequest {
   port?: number;
   username?: string;
   domain?: string;
-  /** Secret password; staged via `cmdkey` argv and scrubbed in `finally`. Never logged or written to `.rdp`. */
+  /** Secret password; staged via Win32 `CredWriteW` over helper IPC and deleted in `finally`. Never logged, passed in argv/env, or written to `.rdp`. */
   password?: string;
   width?: number;
   height?: number;
@@ -646,16 +650,6 @@ export class RdpSessionManager {
             this.activeCredentialTargets.add(cmdkeyTarget);
             credentialTargetReserved = true;
 
-            const markerPayload = JSON.stringify({
-              sessionId,
-              target: cmdkeyTarget,
-              hasCredential: true,
-              createdAt: this.now().toISOString(),
-            });
-            await this.fs.writeFileExclusive(markerPath, markerPayload);
-            markerCreated = true;
-            await this.lockAcl(markerPath, userSid, false, linked.signal);
-
             credentialOwned = true;
             try {
               await this.stageCredential(
@@ -676,6 +670,19 @@ export class RdpSessionManager {
               }
               throw err;
             }
+
+            // Write crash-recovery marker ONLY AFTER staging succeeded so a
+            // failed or pre-existing credential never leaves an unauthorized
+            // delete marker on disk (M4).
+            const markerPayload = JSON.stringify({
+              sessionId,
+              target: cmdkeyTarget,
+              hasCredential: true,
+              createdAt: this.now().toISOString(),
+            });
+            await this.fs.writeFileExclusive(markerPath, markerPayload);
+            markerCreated = true;
+            await this.lockAcl(markerPath, userSid, false, linked.signal);
           });
         }
 
@@ -1007,7 +1014,7 @@ export class RdpSessionManager {
             hasCredential?: unknown;
           };
           if (
-            parsed.hasCredential !== false &&
+            parsed.hasCredential === true &&
             isSafeCmdkeyTarget(parsed.target)
           ) {
             const canonicalTarget = canonicalizeCmdkeyTarget(parsed.target);
@@ -1094,6 +1101,7 @@ export class RdpSessionManager {
           result.errors.push(
             `failed to wipe ${entry}/${file}: ${err instanceof Error ? err.message : String(err)}`,
           );
+          unsafeEntryFound = true;
         }
       }
 
@@ -1341,10 +1349,10 @@ export class RdpSessionManager {
         signal ? { signal } : undefined,
       );
     } catch (err) {
-      if (signal) this.assertLaunchActive(signal);
       if (errorCodeOf(err) === "CREDENTIAL_EXISTS") {
         throw err;
       }
+      if (signal) this.assertLaunchActive(signal);
       const redacted = redactSecrets(
         err instanceof Error ? err.message : String(err),
         [password],

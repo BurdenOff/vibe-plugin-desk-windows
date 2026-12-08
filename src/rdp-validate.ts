@@ -840,6 +840,8 @@ export function buildRdpFileContent(spec: RdpFileSpec): string {
     "authentication level:i:1",
     "enablecredsspsupport:i:1",
     "negotiate security layer:i:1",
+    "gatewayusagemethod:i:0",
+    "gatewayprofileusagemethod:i:1",
     `screen mode id:i:${spec.fullscreen ? 2 : 1}`,
     `desktopwidth:i:${spec.width}`,
     `desktopheight:i:${spec.height}`,

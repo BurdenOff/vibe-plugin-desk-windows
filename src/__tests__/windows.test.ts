@@ -1693,6 +1693,11 @@ public static class Program {
       // Second delete is idempotent.
       const again = await helper.request("cred_delete", { target });
       expect(again["notFound"]).toBe(true);
+
+      // SafeCredTarget must reject trailing newline (anchored with \A...\z).
+      await expect(
+        helper.request("cred_delete", { target: `${target}\n` }),
+      ).rejects.toThrow(/TERMSRV/);
     } finally {
       await helper.request("cred_delete", { target }).catch(() => undefined);
     }
