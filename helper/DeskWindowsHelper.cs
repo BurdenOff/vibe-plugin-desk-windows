@@ -3480,12 +3480,16 @@ namespace VibeDeskWindows
             return reply;
         }
 
-        private static readonly Regex SafeCredTarget = new Regex("\\ATERMSRV/[A-Za-z0-9][A-Za-z0-9.:-]{0,252}\\z", RegexOptions.Compiled);
+        private static readonly Regex SafeCredTarget = new Regex(
+            @"\ATERMSRV/[A-Za-z0-9][A-Za-z0-9.:-]{0,252}\z",
+            RegexOptions.CultureInvariant);
 
         private static string ValidateCredTarget(Dictionary<string, object> request)
         {
             string target = GetString(request, "target");
-            if (string.IsNullOrEmpty(target) || target.Contains("..") || !SafeCredTarget.IsMatch(target))
+            if (string.IsNullOrEmpty(target) || target.Contains("..")
+                || target.IndexOf('\n') >= 0 || target.IndexOf('\r') >= 0 || target.IndexOf('\0') >= 0
+                || !SafeCredTarget.IsMatch(target))
             {
                 throw new OpException("INVALID_INPUT", "credential target must be a valid TERMSRV/<host> name");
             }

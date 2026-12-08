@@ -1658,6 +1658,7 @@ public static class Program {
           request(
             op: string,
             args?: Record<string, unknown>,
+            signal?: AbortSignal,
           ): Promise<Record<string, unknown>>;
         }>;
       }
@@ -1665,41 +1666,72 @@ public static class Program {
     const target = `TERMSRV/vibe-test-${Date.now()}.invalid`;
     try {
       // Ensure clean slate (idempotent delete when absent).
-      const clean = await helper.request("cred_delete", { target });
+      const clean = await helper.request(
+        "cred_delete",
+        { target },
+        AbortSignal.timeout(10_000),
+      );
       expect(clean["notFound"]).toBe(true);
 
       // Stage credential via native CredWriteW (never argv or env).
-      const staged = await helper.request("cred_write", {
-        target,
-        username: "CORP\\rpabot",
-        password: "Win32CredWrite!Test#2026",
-      });
+      const staged = await helper.request(
+        "cred_write",
+        {
+          target,
+          username: "CORP\\rpabot",
+          password: "Win32CredWrite!Test#2026",
+        },
+        AbortSignal.timeout(10_000),
+      );
       expect(staged["staged"]).toBe(true);
       expect(staged["exists"]).toBe(false);
 
       // M4: second write to the same target must refuse to overwrite existing entry.
-      const dup = await helper.request("cred_write", {
-        target,
-        username: "CORP\\other",
-        password: "OtherPassword!2026",
-      });
+      const dup = await helper.request(
+        "cred_write",
+        {
+          target,
+          username: "CORP\\other",
+          password: "OtherPassword!2026",
+        },
+        AbortSignal.timeout(10_000),
+      );
       expect(dup["staged"]).toBe(false);
       expect(dup["exists"]).toBe(true);
 
       // Delete staged credential via native CredDeleteW.
-      const deleted = await helper.request("cred_delete", { target });
+      const deleted = await helper.request(
+        "cred_delete",
+        { target },
+        AbortSignal.timeout(10_000),
+      );
       expect(deleted["deleted"]).toBe(true);
 
       // Second delete is idempotent.
-      const again = await helper.request("cred_delete", { target });
+      const again = await helper.request(
+        "cred_delete",
+        { target },
+        AbortSignal.timeout(10_000),
+      );
       expect(again["notFound"]).toBe(true);
 
       // SafeCredTarget must reject trailing newline (anchored with \A...\z).
-      await expect(
-        helper.request("cred_delete", { target: `${target}\n` }),
-      ).rejects.toThrow(/TERMSRV/);
+      let badTargetErr: unknown;
+      try {
+        await helper.request(
+          "cred_delete",
+          { target: `${target}\n` },
+          AbortSignal.timeout(10_000),
+        );
+      } catch (err) {
+        badTargetErr = err;
+      }
+      expect(badTargetErr).toBeInstanceOf(Error);
+      expect((badTargetErr as Error).message).toMatch(/TERMSRV/);
     } finally {
-      await helper.request("cred_delete", { target }).catch(() => undefined);
+      await helper
+        .request("cred_delete", { target }, AbortSignal.timeout(5_000))
+        .catch(() => undefined);
     }
   }, 60_000);
 
