@@ -13,8 +13,8 @@
  * did.
  */
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { spawn, type ChildProcess } from "node:child_process";
-import { readFileSync } from "node:fs";
+import { spawn, spawnSync, type ChildProcess } from "node:child_process";
+import { readFileSync, writeFileSync } from "node:fs";
 import { basename, join } from "node:path";
 import { inflateSync } from "node:zlib";
 
@@ -75,7 +75,7 @@ class TestApp {
     private readonly args: string[] = [],
   ) {}
 
-  async start(): Promise<void> {
+  async start(): Promise<AppEvent> {
     const env = deskEnv(process.env);
     const child = spawn(
       defaultPowerShell(env),
@@ -114,7 +114,7 @@ class TestApp {
       }
     });
     // A cold runner compiles WinForms assemblies on first use; allow for it.
-    await this.waitFor((e) => e.event === "ready", 75_000);
+    return await this.waitFor((e) => e.event === "ready", 75_000);
   }
 
   /** Wait for an event that matches, among those not yet consumed. */
@@ -145,8 +145,13 @@ class TestApp {
   }
 }
 
-/** RGB of one pixel of an 8-bit RGB or RGBA PNG (what GDI+ writes). */
-function pixelAt(png: Uint8Array, x: number, y: number): number[] {
+/** Decoded 8-bit RGB/RGBA PNG image for fast pixel and region assertions. */
+function decodePng(png: Uint8Array): {
+  width: number;
+  height: number;
+  channels: number;
+  rows: Buffer[];
+} {
   const bytes = Buffer.from(png);
   let offset = 8;
   let width = 0;
@@ -172,7 +177,7 @@ function pixelAt(png: Uint8Array, x: number, y: number): number[] {
   const raw = inflateSync(Buffer.concat(idat));
   const stride = width * channels;
   const rows: Buffer[] = [];
-  for (let row = 0; row <= y && row < height; row++) {
+  for (let row = 0; row < height; row++) {
     const filter = raw[row * (stride + 1)]!;
     const line = Buffer.from(
       raw.subarray(row * (stride + 1) + 1, (row + 1) * (stride + 1)),
@@ -197,8 +202,92 @@ function pixelAt(png: Uint8Array, x: number, y: number): number[] {
     }
     rows.push(line);
   }
+  return { width, height, channels, rows };
+}
+
+/** RGB of one pixel of an 8-bit RGB or RGBA PNG (what GDI+ writes). */
+function pixelAt(png: Uint8Array, x: number, y: number): number[] {
+  const { channels, rows } = decodePng(png);
   const at = x * channels;
   return [rows[y]![at]!, rows[y]![at + 1]!, rows[y]![at + 2]!];
+}
+
+/** Count bright magenta canary pixels (R>200, G<60, B>200) inside a rectangle. */
+function countMagentaIn(png: Uint8Array, box: Bounds): number {
+  const { width, height, channels, rows } = decodePng(png);
+  const x0 = Math.max(0, Math.floor(box.x));
+  const y0 = Math.max(0, Math.floor(box.y));
+  const x1 = Math.min(width, Math.ceil(box.x + box.width));
+  const y1 = Math.min(height, Math.ceil(box.y + box.height));
+  let hits = 0;
+  for (let y = y0; y < y1; y++) {
+    const row = rows[y]!;
+    for (let x = x0; x < x1; x++) {
+      const at = x * channels;
+      if (row[at]! > 200 && row[at + 1]! < 60 && row[at + 2]! > 200) hits++;
+    }
+  }
+  return hits;
+}
+
+/**
+ * Compile and start a standalone WinForms executable with its own process
+ * name (distinct from powershell.exe) for unapproved-window canary tests
+ * (BOFF-18783 / DR10).
+ */
+async function startCanaryExe(
+  dir: string,
+  exeName: string,
+  source: string,
+): Promise<{ stop: () => void }> {
+  const csPath = join(dir, `${exeName}.cs`);
+  const exePath = join(dir, `${exeName}.exe`);
+  writeFileSync(csPath, source, "utf8");
+  const env = deskEnv(process.env);
+  const csc = join(
+    env["SystemRoot"] ?? "C:\\Windows",
+    "Microsoft.NET",
+    "Framework64",
+    "v4.0.30319",
+    "csc.exe",
+  );
+  const compiled = spawnSync(
+    csc,
+    [
+      "/nologo",
+      "/target:exe",
+      "/r:System.Windows.Forms.dll",
+      "/r:System.Drawing.dll",
+      `/out:${exePath}`,
+      csPath,
+    ],
+    { env, encoding: "utf8" },
+  );
+  if (compiled.status !== 0) {
+    throw new Error(
+      `csc failed (${compiled.status}): ${compiled.stdout} ${compiled.stderr}`,
+    );
+  }
+  const child = spawn(exePath, [], { env, stdio: ["ignore", "pipe", "pipe"] });
+  let out = "";
+  let err = "";
+  child.stdout?.on("data", (chunk: Buffer) => {
+    out += chunk.toString("utf8");
+  });
+  child.stderr?.on("data", (chunk: Buffer) => {
+    err += chunk.toString("utf8");
+  });
+  const deadline = Date.now() + 15_000;
+  while (!out.includes('"ready"')) {
+    if (Date.now() > deadline) {
+      child.kill();
+      throw new Error(
+        `${exeName}.exe did not print ready; stdout=${out} stderr=${err}`,
+      );
+    }
+    await Bun.sleep(50);
+  }
+  return { stop: () => child.kill() };
 }
 
 const center = (b: Bounds) => ({
@@ -1302,4 +1391,171 @@ describe.skipIf(!RUN)("the app scope on a real Windows desktop", () => {
       expect((await show("normal")).ok).toBe(true);
     }
   }, 60_000);
+
+  test("scoped screenshot never leaks pixels behind a transparent non-layered window (BOFF-18783 / DR10)", async () => {
+    const dir = tempDir("desk-glass-canary-");
+    const canary = await startCanaryExe(
+      dir,
+      "canary_unapproved",
+      `using System;
+using System.Drawing;
+using System.Windows.Forms;
+public static class Program {
+    [STAThread]
+    public static void Main() {
+        Form f = new Form();
+        f.FormBorderStyle = FormBorderStyle.None;
+        f.StartPosition = FormStartPosition.Manual;
+        f.Location = new Point(80, 80);
+        f.Size = new Size(560, 440);
+        f.BackColor = Color.FromArgb(255, 0, 255);
+        f.ShowInTaskbar = false;
+        f.Shown += delegate {
+            Console.WriteLine("{\\"event\\":\\"ready\\"}");
+            Console.Out.Flush();
+        };
+        Application.Run(f);
+    }
+}
+`,
+    );
+    const glass = new TestApp("glass_app.ps1");
+    try {
+      const ready = await glass.start();
+      // Prove the approved window genuinely uses compositor transparency
+      // without WS_EX_LAYERED or a window region.
+      expect(ready["dwmHr"]).toBe(0);
+      expect(ready["layered"]).toBe(false);
+      expect(ready["shaped"]).toBe(false);
+      // Minimize Desk v3 app so only glass_app (powershell, TopMost) sits over
+      // canary_unapproved (magenta, unapproved).
+      expect((await show("minimized")).ok).toBe(true);
+      await Bun.sleep(250);
+      const listed = await run({ type: "list_windows", app: "powershell" });
+      const gw = listed.windows?.find((x) => x.title === "Desk glass app");
+      expect(gw).toBeDefined();
+      const glassBox: Bounds = {
+        x: gw!.bounds.x,
+        y: gw!.bounds.y,
+        width: gw!.bounds.w,
+        height: gw!.bounds.h,
+      };
+      // Unscoped screenshot confirms the magenta canary actually exists on screen.
+      const unscoped = await run({ type: "screenshot" });
+      expect(unscoped.ok).toBe(true);
+      expect(
+        countMagentaIn(unscoped.screenshotPng!, {
+          x: 80,
+          y: 80,
+          width: 560,
+          height: 440,
+        }),
+      ).toBeGreaterThan(0);
+
+      // Scoped screenshot (only powershell approved): per-window composition
+      // must capture the approved green marker while leaking ZERO magenta pixels
+      // behind the non-layered DWM glass window.
+      const t0 = performance.now();
+      const shot = await run({ type: "screenshot" }, ["powershell"]);
+      const elapsedMs = Math.round(performance.now() - t0);
+      console.log(
+        `[BOFF-18783] Windows scoped screenshot (glass): ${elapsedMs}ms`,
+      );
+      expect(shot.ok).toBe(true);
+      const png = shot.screenshotPng!;
+      expect(
+        countMagentaIn(png, { x: 80, y: 80, width: 560, height: 440 }),
+      ).toBe(0);
+      // Confirm the approved window's opaque green marker panel was captured.
+      const decoded = decodePng(png);
+      let greenHits = 0;
+      for (
+        let y = Math.max(0, glassBox.y);
+        y < Math.min(decoded.height, glassBox.y + glassBox.height);
+        y++
+      ) {
+        const row = decoded.rows[y]!;
+        for (
+          let x = Math.max(0, glassBox.x);
+          x < Math.min(decoded.width, glassBox.x + glassBox.width);
+          x++
+        ) {
+          const at = x * decoded.channels;
+          if (row[at]! < 50 && row[at + 1]! > 150 && row[at + 2]! < 50)
+            greenHits++;
+        }
+      }
+      expect(greenHits).toBeGreaterThan(500);
+    } finally {
+      glass.stop();
+      canary.stop();
+      expect((await show("normal")).ok).toBe(true);
+    }
+  }, 120_000);
+
+  test("scoped screenshot never leaks pixels of a transient window flashing during capture (BOFF-18783 / DR10)", async () => {
+    const dir = tempDir("desk-flash-canary-");
+    const flasher = await startCanaryExe(
+      dir,
+      "flash_unapproved",
+      `using System;
+using System.Drawing;
+using System.Runtime.InteropServices;
+using System.Windows.Forms;
+public static class Program {
+    private const int SW_HIDE = 0;
+    private const int SW_SHOWNOACTIVATE = 4;
+    [DllImport("user32.dll")]
+    private static extern bool ShowWindow(IntPtr hWnd, int cmd);
+
+    [STAThread]
+    public static void Main() {
+        Form f = new Form();
+        f.FormBorderStyle = FormBorderStyle.None;
+        f.StartPosition = FormStartPosition.Manual;
+        f.Location = new Point(100, 100);
+        f.Size = new Size(560, 480);
+        f.BackColor = Color.FromArgb(255, 0, 255);
+        f.TopMost = true;
+        f.ShowInTaskbar = false;
+        bool visible = true;
+        Timer t = new Timer();
+        t.Interval = 5;
+        t.Tick += delegate {
+            visible = !visible;
+            ShowWindow(f.Handle, visible ? SW_SHOWNOACTIVATE : SW_HIDE);
+        };
+        f.Shown += delegate {
+            t.Start();
+            Console.WriteLine("{\\"event\\":\\"ready\\"}");
+            Console.Out.Flush();
+        };
+        Application.Run(f);
+    }
+}
+`,
+    );
+    try {
+      const region: Bounds = { x: 80, y: 80, width: 600, height: 520 };
+      let succeeded = 0;
+      const times: number[] = [];
+      for (let i = 0; i < 10; i++) {
+        const t0 = performance.now();
+        const shot = await run({ type: "screenshot" }, ["powershell"]);
+        times.push(Math.round(performance.now() - t0));
+        if (shot.ok) {
+          succeeded++;
+          expect(countMagentaIn(shot.screenshotPng!, region)).toBe(0);
+        } else {
+          expect(shot.error?.code).toBe("DESK_OFFLINE");
+        }
+      }
+      console.log(
+        `[BOFF-18783] Windows scoped screenshot (flashing, ${succeeded}/10 ok): ${times.join(",")}ms`,
+      );
+      expect(succeeded).toBeGreaterThan(0);
+    } finally {
+      flasher.stop();
+    }
+  }, 120_000);
 });

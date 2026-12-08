@@ -587,6 +587,14 @@ process.stdin.on("data", (chunk: Buffer) => {
           png: PNG,
           width: 1920,
           height: 1080,
+          ...("appScope" in req
+            ? {
+                scoped: true,
+                ...(process.env.FAKE_UNVERIFIED_PROVENANCE
+                  ? {}
+                  : { provenance: "window-composition" }),
+              }
+            : {}),
           ...(mode === "no-uia"
             ? { unmasked: "UI Automation is not registered" }
             : { masked: 1 }),
