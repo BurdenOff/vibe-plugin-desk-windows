@@ -15,7 +15,7 @@
  *   default; private RFC1918/ULA/CGNAT ranges can also be blocked via policy.
  * - `.rdp` files never contain a password directive, disable drive/clipboard/
  *   device redirection and bitmap persistence, and require NLA/CredSSP server
- *   authentication (`authentication level:i:2`, `enablecredsspsupport:i:1`).
+ *   authentication (`authentication level:i:1`, `enablecredsspsupport:i:1`).
  */
 import { isIP } from "node:net";
 
@@ -268,14 +268,14 @@ function checkIpv6Policy(raw: string, options: RdpHostValidationOptions): void {
     }
     return;
   }
-  // IPv4-mapped (::ffff:0:0/96), IPv4-compatible (::/96), or NAT64 (64:ff9b::/96)
+  // IPv4-mapped (::ffff:0:0/96), IPv4-compatible (::/96),
+  // SIIT IPv4-translated (::ffff:0:0:0/96), or well-known NAT64 (64:ff9b::/96)
   const isIpv4Mapped =
     g0 === 0 &&
     g1 === 0 &&
     g2 === 0 &&
     g3 === 0 &&
-    g4 === 0 &&
-    (g5 === 0xffff || g5 === 0);
+    ((g4 === 0 && (g5 === 0xffff || g5 === 0)) || (g4 === 0xffff && g5 === 0));
   const isNat64 =
     g0 === 0x0064 &&
     g1 === 0xff9b &&
@@ -292,6 +292,20 @@ function checkIpv6Policy(raw: string, options: RdpHostValidationOptions): void {
     ];
     checkIpv4Policy(octets, options);
     return;
+  }
+  // Local-use NAT64 (64:ff9b:1::/48, RFC 8215 — variable embedded IPv4 offset)
+  if (g0 === 0x0064 && g1 === 0xff9b && g2 === 0x0001) {
+    throw new RdpError(
+      "HOST_NOT_ALLOWED",
+      "RDP host cannot be a local-use NAT64 address",
+    );
+  }
+  // 6to4 transitional addresses (2002::/16, RFC 3056 / deprecated by RFC 7526)
+  if (g0 === 0x2002) {
+    throw new RdpError(
+      "HOST_NOT_ALLOWED",
+      "RDP host cannot be a 6to4 transitional address",
+    );
   }
   // Link-local (fe80::/10)
   if ((g0 & 0xffc0) === 0xfe80) {
@@ -624,10 +638,10 @@ export function parseRdpHostEntry(
   const wildcard = host.startsWith("*.");
   const candidate = normaliseAllowEntryHost(wildcard ? host.slice(2) : host);
   if (wildcard) {
-    // Wildcards are only meaningful for domain names, not IP addresses.
+    // Wildcards are only meaningful for multi-label domain names, not IPs or TLDs.
     if (isIP(candidate) !== 0 || candidate.includes(":")) return undefined;
     const labels = candidate.split(".");
-    if (labels.length === 0 || labels.some((l) => !HOST_LABEL_RE.test(l))) {
+    if (labels.length < 2 || labels.some((l) => !HOST_LABEL_RE.test(l))) {
       return undefined;
     }
   } else if (isIP(candidate) === 0) {
@@ -638,6 +652,7 @@ export function parseRdpHostEntry(
   }
 
   if (portText !== undefined) {
+    if (!/^[0-9]+$/.test(portText)) return undefined;
     const port = Number(portText);
     if (!Number.isInteger(port) || port < 1 || port > 65_535) return undefined;
     return { host: candidate, wildcard, port };
@@ -709,7 +724,7 @@ export function buildRdpFileContent(spec: RdpFileSpec): string {
   const lines: string[] = [
     `full address:s:${fullAddress}`,
     `prompt for credentials:i:${spec.hasPassword ? 0 : 1}`,
-    "authentication level:i:2",
+    "authentication level:i:1",
     "enablecredsspsupport:i:1",
     "negotiate security layer:i:1",
     `screen mode id:i:${spec.fullscreen ? 2 : 1}`,
@@ -729,10 +744,13 @@ export function buildRdpFileContent(spec: RdpFileSpec): string {
     "bitmapcachepersistenable:i:0",
   ];
 
+  const hasQualifiedUsername =
+    spec.username !== undefined &&
+    (spec.username.includes("\\") || spec.username.includes("@"));
   if (spec.username !== undefined) {
     lines.splice(1, 0, `username:s:${spec.username}`);
   }
-  if (spec.domain !== undefined) {
+  if (spec.domain !== undefined && !hasQualifiedUsername) {
     lines.splice(
       spec.username !== undefined ? 2 : 1,
       0,

@@ -9,15 +9,7 @@
  */
 import { execFile, spawn } from "node:child_process";
 import { constants } from "node:fs";
-import {
-  lstat,
-  mkdir,
-  open,
-  readdir,
-  readFile,
-  rm,
-  unlink,
-} from "node:fs/promises";
+import { lstat, mkdir, open, readdir, rm, unlink } from "node:fs/promises";
 import { promisify } from "node:util";
 
 import { defaultTaskkill } from "./env.js";
@@ -26,6 +18,13 @@ const execFileAsync = promisify(execFile);
 
 /** 0 where the platform has no O_NOFOLLOW (Windows). */
 const NO_FOLLOW = constants.O_NOFOLLOW ?? 0;
+
+/** Hard size cap for regular-file reads such as `cleanup.json`. */
+const MAX_REGULAR_FILE_BYTES = 64 * 1024;
+
+/** Filesystem entry kind determined without following symlinks/reparse points. */
+export type RdpEntryKind =
+  "directory" | "file" | "symlink" | "other" | "missing";
 
 /** Result of running a short-lived command via argv array. */
 export interface RdpCommandResult {
@@ -89,9 +88,11 @@ export interface RdpFileSystem {
   secureDeleteFile(filePath: string): Promise<boolean>;
   /** Remove a directory and its contents (safe if already missing). */
   removeDir(dirPath: string): Promise<void>;
-  /** List child entry names in a directory; returns `[]` when missing. */
+  /** Inspect a path via `lstat` without following symlinks or reparse points. */
+  inspectEntry(targetPath: string): Promise<RdpEntryKind>;
+  /** List child entry names in a real (non-symlink) directory; returns `[]` when missing. */
   listDir(dirPath: string): Promise<string[]>;
-  /** Read a UTF-8 file if present; returns `null` when missing or not a regular file. */
+  /** Read a bounded UTF-8 regular file without following symlinks; returns `null` when missing, non-regular or oversized. */
   readRegularFile(filePath: string): Promise<string | null>;
 }
 
@@ -265,23 +266,26 @@ export const defaultRdpFileSystem: RdpFileSystem = {
       let handle;
       try {
         handle = await open(filePath, constants.O_WRONLY | NO_FOLLOW);
-        const zeros = Buffer.alloc(Math.min(info.size, 64 * 1024), 0);
-        let written = 0;
-        while (written < info.size) {
-          const chunk =
-            info.size - written < zeros.length
-              ? zeros.subarray(0, info.size - written)
-              : zeros;
-          const { bytesWritten } = await handle.write(
-            chunk,
-            0,
-            chunk.length,
-            written,
-          );
-          if (bytesWritten <= 0) break;
-          written += bytesWritten;
+        const fdInfo = await handle.stat();
+        if (fdInfo.isFile() && fdInfo.size > 0) {
+          const zeros = Buffer.alloc(Math.min(fdInfo.size, 64 * 1024), 0);
+          let written = 0;
+          while (written < fdInfo.size) {
+            const chunk =
+              fdInfo.size - written < zeros.length
+                ? zeros.subarray(0, fdInfo.size - written)
+                : zeros;
+            const { bytesWritten } = await handle.write(
+              chunk,
+              0,
+              chunk.length,
+              written,
+            );
+            if (bytesWritten <= 0) break;
+            written += bytesWritten;
+          }
+          await handle.datasync();
         }
-        await handle.datasync();
       } catch {
         /* still proceed to unlink even if overwrite could not finish */
       } finally {
@@ -299,10 +303,50 @@ export const defaultRdpFileSystem: RdpFileSystem = {
   },
 
   async removeDir(dirPath: string): Promise<void> {
+    let info;
+    try {
+      info = await lstat(dirPath);
+    } catch (err) {
+      if (errnoOf(err) === "ENOENT") return;
+      throw err;
+    }
+    if (info.isSymbolicLink() || !info.isDirectory()) {
+      throw Object.assign(
+        new Error("Refused to remove non-directory or symlink path"),
+        { code: "ELOOP" },
+      );
+    }
     await rm(dirPath, { recursive: true, force: true });
   },
 
+  async inspectEntry(targetPath: string): Promise<RdpEntryKind> {
+    try {
+      const info = await lstat(targetPath);
+      if (info.isSymbolicLink()) return "symlink";
+      if (info.isDirectory()) return "directory";
+      if (info.isFile()) return "file";
+      return "other";
+    } catch (err) {
+      const code = errnoOf(err);
+      if (code === "ENOENT" || code === "ENOTDIR") return "missing";
+      throw err;
+    }
+  },
+
   async listDir(dirPath: string): Promise<string[]> {
+    let info;
+    try {
+      info = await lstat(dirPath);
+    } catch (err) {
+      if (errnoOf(err) === "ENOENT") return [];
+      throw err;
+    }
+    if (info.isSymbolicLink() || !info.isDirectory()) {
+      throw Object.assign(
+        new Error("Refused to list non-directory or symlink path"),
+        { code: "ELOOP" },
+      );
+    }
     try {
       return await readdir(dirPath);
     } catch (err) {
@@ -312,19 +356,53 @@ export const defaultRdpFileSystem: RdpFileSystem = {
   },
 
   async readRegularFile(filePath: string): Promise<string | null> {
-    let info;
+    if (NO_FOLLOW === 0) {
+      try {
+        const pre = await lstat(filePath);
+        if (pre.isSymbolicLink() || !pre.isFile()) return null;
+      } catch (err) {
+        if (errnoOf(err) === "ENOENT") return null;
+        throw err;
+      }
+    }
+
+    let handle;
     try {
-      info = await lstat(filePath);
+      handle = await open(filePath, constants.O_RDONLY | NO_FOLLOW);
     } catch (err) {
-      if (errnoOf(err) === "ENOENT") return null;
+      const code = errnoOf(err);
+      if (
+        code === "ENOENT" ||
+        code === "ELOOP" ||
+        code === "EISDIR" ||
+        code === "ENOTDIR"
+      ) {
+        return null;
+      }
       throw err;
     }
-    if (info.isSymbolicLink() || !info.isFile()) return null;
+
     try {
-      return await readFile(filePath, "utf8");
-    } catch (err) {
-      if (errnoOf(err) === "ENOENT") return null;
-      throw err;
+      const info = await handle.stat();
+      if (!info.isFile() || info.size > MAX_REGULAR_FILE_BYTES) {
+        return null;
+      }
+      const chunks: Buffer[] = [];
+      let total = 0;
+      const chunkSize = Math.min(Math.max(info.size, 1), 8192);
+      const buf = Buffer.alloc(chunkSize);
+      while (true) {
+        const { bytesRead } = await handle.read(buf, 0, buf.length, null);
+        if (bytesRead <= 0) break;
+        total += bytesRead;
+        if (total > MAX_REGULAR_FILE_BYTES) {
+          return null;
+        }
+        chunks.push(Buffer.from(buf.subarray(0, bytesRead)));
+      }
+      return Buffer.concat(chunks, total).toString("utf8");
+    } finally {
+      await handle.close();
     }
   },
 };

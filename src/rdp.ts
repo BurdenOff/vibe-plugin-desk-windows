@@ -6,7 +6,7 @@
  * - Strict input validation and host allow-list / SSRF checks run before any
  *   filesystem or subprocess operation.
  * - Temporary `.rdp` files contain NO password, enforce NLA/CredSSP server
- *   authentication (`authentication level:i:2`), disable drive/clipboard/
+ *   authentication (`authentication level:i:1`), disable drive/clipboard/
  *   device redirection and bitmap persistence, are created exclusively
  *   (`O_EXCL`, mode 0600) in a private per-session directory, and are ACL'd
  *   with `icacls` to the current robot user SID only.
@@ -38,6 +38,7 @@ import {
   defaultRdpFileSystem,
   parseWhoamiSid,
   type RdpCommandRunner,
+  type RdpEntryKind,
   type RdpFileSystem,
   type RdpProcessHandle,
 } from "./rdp-runner.js";
@@ -278,6 +279,29 @@ function defaultGenerateSessionId(): string {
   return `rdp-${randomBytes(16).toString("hex")}`;
 }
 
+/** Combine an internal manager abort signal and an optional caller signal without leaking listeners. */
+function linkAbortSignals(
+  primary: AbortSignal,
+  secondary?: AbortSignal,
+): { signal: AbortSignal; dispose(): void } {
+  const controller = new AbortController();
+  if (primary.aborted || secondary?.aborted) {
+    controller.abort(primary.aborted ? primary.reason : secondary?.reason);
+    return { signal: controller.signal, dispose() {} };
+  }
+  const onPrimary = () => controller.abort(primary.reason);
+  const onSecondary = () => controller.abort(secondary?.reason);
+  primary.addEventListener("abort", onPrimary, { once: true });
+  secondary?.addEventListener("abort", onSecondary, { once: true });
+  return {
+    signal: controller.signal,
+    dispose() {
+      primary.removeEventListener("abort", onPrimary);
+      secondary?.removeEventListener("abort", onSecondary);
+    },
+  };
+}
+
 export class RdpSessionManager {
   private readonly env: Record<string, string>;
   private readonly tempRootDir: string;
@@ -292,7 +316,11 @@ export class RdpSessionManager {
 
   private readonly sessions = new Map<string, ActiveSession>();
   private readonly inFlightTargets = new Set<string>();
+  private readonly inFlightSessionIds = new Set<string>();
+  private readonly inFlightConnects = new Set<Promise<void>>();
+  private launchAbort = new AbortController();
   private cachedUserSid: string | null = null;
+  private tempRootLocked = false;
   private closed = false;
 
   constructor(private readonly options: RdpSessionManagerOptions = {}) {
@@ -390,216 +418,273 @@ export class RdpSessionManager {
     );
 
     const target = { host: validatedHost.host, port };
-    if (this.options.hostCheck) {
-      const allowed = await this.options.hostCheck(target);
-      if (!allowed) {
-        throw new RdpError(
-          "HOST_NOT_ALLOWED",
-          `RDP host '${validatedHost.host}:${port}' is not on the machine allow list`,
-        );
-      }
-    }
-    if (context.checkHost) {
-      const allowed = await context.checkHost(target);
-      if (!allowed) {
-        throw new RdpError(
-          "HOST_NOT_ALLOWED",
-          `RDP host '${validatedHost.host}:${port}' is not allowed by policy`,
-        );
-      }
-    }
-
-    const cmdkeyTarget = formatCmdkeyTarget(validatedHost.host);
-    if (this.inFlightTargets.has(cmdkeyTarget)) {
-      throw new RdpError(
-        "SESSION_CONFLICT",
-        `an RDP launch for '${validatedHost.host}' is already in progress`,
-      );
-    }
-
-    const sessionId = this.generateSessionId();
-    if (!SESSION_ID_RE.test(sessionId)) {
-      throw new RdpError(
-        "INVALID_INPUT",
-        "generated RDP session id failed safety validation",
-      );
-    }
-
-    const rdpContent = buildRdpFileContent({
-      host: validatedHost.host,
-      isIpv6: validatedHost.isIpv6,
-      port,
-      ...(username !== undefined ? { username } : {}),
-      ...(domain !== undefined ? { domain } : {}),
-      hasPassword: password !== undefined,
-      width,
-      height,
-      fullscreen: request.fullscreen === true,
-    });
-
-    const sessionDir = join(this.tempRootDir, sessionId);
-    const rdpPath = join(sessionDir, `${sessionId}.rdp`);
-    const markerPath = join(sessionDir, CLEANUP_MARKER_NAME);
-    const secrets = password !== undefined ? [password] : [];
-
-    this.inFlightTargets.add(cmdkeyTarget);
-    let sessionDirCreated = false;
-    let rdpFileCreated = false;
-    let markerCreated = false;
-    let cmdkeyAttempted = false;
-    let spawned: RdpProcessHandle | null = null;
-    let launchSucceeded = false;
-
+    const linked = linkAbortSignals(this.launchAbort.signal, context.signal);
     try {
-      await this.fs.ensurePrivateDir(this.tempRootDir);
-      await this.fs.createExclusiveDir(sessionDir);
-      sessionDirCreated = true;
-
-      const userSid = await this.resolveCurrentUserSid(context.signal);
-      await this.lockAcl(sessionDir, userSid, true, context.signal);
-
-      // Write crash-recovery marker (no secrets) BEFORE staging credentials.
-      const markerPayload = JSON.stringify({
-        sessionId,
-        target: cmdkeyTarget,
-        createdAt: this.now().toISOString(),
-      });
-      await this.fs.writeFileExclusive(markerPath, markerPayload);
-      markerCreated = true;
-      await this.lockAcl(markerPath, userSid, false, context.signal);
-
-      // Write hardened .rdp file exclusively (O_EXCL, 0600, robot user ACL).
-      await this.fs.writeFileExclusive(rdpPath, rdpContent);
-      rdpFileCreated = true;
-      await this.lockAcl(rdpPath, userSid, false, context.signal);
-
-      if (password !== undefined && username !== undefined) {
-        const qualifiedUser =
-          domain !== undefined &&
-          !username.includes("\\") &&
-          !username.includes("@")
-            ? `${domain}\\${username}`
-            : username;
-        cmdkeyAttempted = true;
-        await this.stageCmdkeyCredential(
-          cmdkeyTarget,
-          qualifiedUser,
-          password,
-          context.signal,
-        );
+      if (this.options.hostCheck) {
+        const allowed = await this.options.hostCheck(target);
+        if (!allowed) {
+          throw new RdpError(
+            "HOST_NOT_ALLOWED",
+            `RDP host '${validatedHost.host}:${port}' is not on the machine allow list`,
+          );
+        }
       }
+      if (context.checkHost) {
+        const allowed = await context.checkHost(target);
+        if (!allowed) {
+          throw new RdpError(
+            "HOST_NOT_ALLOWED",
+            `RDP host '${validatedHost.host}:${port}' is not allowed by policy`,
+          );
+        }
+      }
+      this.assertLaunchActive(linked.signal);
 
-      if (context.signal?.aborted) {
+      const cmdkeyTarget = formatCmdkeyTarget(validatedHost.host);
+      if (this.inFlightTargets.has(cmdkeyTarget)) {
         throw new RdpError(
-          "ABORTED",
-          "RDP launch was aborted before starting mstsc",
+          "SESSION_CONFLICT",
+          `an RDP launch for '${validatedHost.host}' is already in progress`,
         );
       }
 
-      spawned = this.runner.spawnDetachedClient(
-        defaultMstsc(this.env),
-        [rdpPath],
-        { env: this.env },
-      );
-
-      const waitResult = await waitLaunchGrace(
-        this.launchGraceMs,
-        spawned.exited,
-        context.signal,
-      );
-
-      if (waitResult.outcome === "aborted") {
-        spawned.kill();
-        throw new RdpError("ABORTED", "RDP launch was aborted");
-      }
-      if (waitResult.outcome === "exited") {
+      const sessionId = this.generateSessionId();
+      if (!SESSION_ID_RE.test(sessionId)) {
         throw new RdpError(
-          "LAUNCH_FAILED",
-          `mstsc.exe exited during startup (code ${waitResult.code ?? "null"})`,
+          "INVALID_INPUT",
+          "generated RDP session id failed safety validation",
+        );
+      }
+      if (
+        this.inFlightSessionIds.has(sessionId) ||
+        this.sessions.has(sessionId)
+      ) {
+        throw new RdpError(
+          "SESSION_CONFLICT",
+          `RDP session '${sessionId}' is already in use`,
         );
       }
 
-      const info: RdpSessionInfo = {
-        sessionId,
+      const hasQualifiedUsername =
+        username !== undefined &&
+        (username.includes("\\") || username.includes("@"));
+      const rdpDomain = hasQualifiedUsername ? undefined : domain;
+      const rdpContent = buildRdpFileContent({
         host: validatedHost.host,
+        isIpv6: validatedHost.isIpv6,
         port,
         ...(username !== undefined ? { username } : {}),
-        ...(domain !== undefined ? { domain } : {}),
-        ...(spawned.pid !== undefined ? { pid: spawned.pid } : {}),
-        startedAt: this.now().toISOString(),
-        state: "connected",
-      };
-
-      const active: ActiveSession = { info, handle: spawned };
-      this.sessions.set(sessionId, active);
-      void spawned.exited.then(() => {
-        const current = this.sessions.get(sessionId);
-        if (current === active) {
-          current.info.state = "disconnected";
-          this.sessions.delete(sessionId);
-        }
+        ...(rdpDomain !== undefined ? { domain: rdpDomain } : {}),
+        hasPassword: password !== undefined,
+        width,
+        height,
+        fullscreen: request.fullscreen === true,
       });
 
-      launchSucceeded = true;
-      this.log.info(
-        `RDP session ${sessionId} launched for ${validatedHost.host}:${port}`,
-      );
-      return { ...info };
-    } finally {
-      this.inFlightTargets.delete(cmdkeyTarget);
+      const sessionDir = join(this.tempRootDir, sessionId);
+      const rdpPath = join(sessionDir, `${sessionId}.rdp`);
+      const markerPath = join(sessionDir, CLEANUP_MARKER_NAME);
+      const secrets = password !== undefined ? [password] : [];
 
-      if (!launchSucceeded && spawned && !spawned.hasExited) {
-        spawned.kill();
-        if (spawned.pid !== undefined) {
-          try {
-            await this.runner.killProcess(spawned.pid, this.env);
-          } catch {
-            /* best-effort kill of aborted launch */
+      let resolveInFlight!: () => void;
+      const inFlightDone = new Promise<void>((resolve) => {
+        resolveInFlight = resolve;
+      });
+      this.inFlightConnects.add(inFlightDone);
+      this.inFlightTargets.add(cmdkeyTarget);
+      this.inFlightSessionIds.add(sessionId);
+
+      let sessionDirCreated = false;
+      let rdpFileCreated = false;
+      let markerCreated = false;
+      let cmdkeyAttempted = false;
+      let spawned: RdpProcessHandle | null = null;
+      let launchSucceeded = false;
+
+      try {
+        const rootWasMissing =
+          (await this.fs.inspectEntry(this.tempRootDir)) === "missing";
+        await this.fs.ensurePrivateDir(this.tempRootDir);
+        const userSid = await this.resolveCurrentUserSid(linked.signal);
+        if (!this.tempRootLocked || rootWasMissing) {
+          await this.lockAcl(this.tempRootDir, userSid, true, linked.signal);
+          this.tempRootLocked = true;
+        }
+        this.assertLaunchActive(linked.signal);
+
+        await this.fs.createExclusiveDir(sessionDir);
+        sessionDirCreated = true;
+        await this.lockAcl(sessionDir, userSid, true, linked.signal);
+
+        // Write crash-recovery marker (no secrets) BEFORE staging credentials.
+        const markerPayload = JSON.stringify({
+          sessionId,
+          target: cmdkeyTarget,
+          createdAt: this.now().toISOString(),
+        });
+        await this.fs.writeFileExclusive(markerPath, markerPayload);
+        markerCreated = true;
+        await this.lockAcl(markerPath, userSid, false, linked.signal);
+
+        // Write hardened .rdp file exclusively (O_EXCL, 0600, robot user ACL).
+        await this.fs.writeFileExclusive(rdpPath, rdpContent);
+        rdpFileCreated = true;
+        await this.lockAcl(rdpPath, userSid, false, linked.signal);
+
+        if (password !== undefined && username !== undefined) {
+          const qualifiedUser =
+            domain !== undefined && !hasQualifiedUsername
+              ? `${domain}\\${username}`
+              : username;
+          cmdkeyAttempted = true;
+          await this.stageCmdkeyCredential(
+            cmdkeyTarget,
+            qualifiedUser,
+            password,
+            linked.signal,
+          );
+        }
+
+        this.assertLaunchActive(linked.signal);
+
+        spawned = this.runner.spawnDetachedClient(
+          defaultMstsc(this.env),
+          [rdpPath],
+          { env: this.env },
+        );
+
+        const waitResult = await waitLaunchGrace(
+          this.launchGraceMs,
+          spawned.exited,
+          linked.signal,
+        );
+
+        if (waitResult.outcome === "aborted") {
+          spawned.kill();
+          this.assertLaunchActive(linked.signal);
+          throw new RdpError("ABORTED", "RDP launch was aborted");
+        }
+        if (waitResult.outcome === "exited") {
+          throw new RdpError(
+            "LAUNCH_FAILED",
+            `mstsc.exe exited during startup (code ${waitResult.code ?? "null"})`,
+          );
+        }
+
+        // Re-check close/kill-switch state right before tracking so no orphaned
+        // mstsc.exe can survive a concurrent shutdown or kill switch.
+        this.assertLaunchActive(linked.signal);
+
+        const info: RdpSessionInfo = {
+          sessionId,
+          host: validatedHost.host,
+          port,
+          ...(username !== undefined ? { username } : {}),
+          ...(domain !== undefined ? { domain } : {}),
+          ...(spawned.pid !== undefined ? { pid: spawned.pid } : {}),
+          startedAt: this.now().toISOString(),
+          state: "connected",
+        };
+
+        const active: ActiveSession = { info, handle: spawned };
+        this.sessions.set(sessionId, active);
+        void spawned.exited.then(() => {
+          const current = this.sessions.get(sessionId);
+          if (current === active) {
+            current.info.state = "disconnected";
+            this.sessions.delete(sessionId);
           }
-        }
-      }
+        });
 
-      // Always delete cmdkey entry regardless of launch outcome or caller abort.
-      if (cmdkeyAttempted) {
-        await this.deleteCmdkeyTarget(cmdkeyTarget, secrets);
-      }
+        launchSucceeded = true;
+        this.log.info(
+          `RDP session ${sessionId} launched for ${validatedHost.host}:${port}`,
+        );
+        return { ...info };
+      } finally {
+        try {
+          if (!launchSucceeded && spawned && !spawned.hasExited) {
+            try {
+              spawned.kill();
+            } catch {
+              /* best-effort kill of aborted launch */
+            }
+            if (spawned.pid !== undefined) {
+              try {
+                await this.runner.killProcess(spawned.pid, this.env);
+              } catch {
+                /* best-effort kill of aborted launch */
+              }
+            }
+          }
 
-      // Always overwrite and unlink .rdp file and cleanup marker.
-      if (rdpFileCreated) {
-        try {
-          await this.fs.secureDeleteFile(rdpPath);
-        } catch (err) {
-          const msg = redactSecrets(
-            err instanceof Error ? err.message : String(err),
-            secrets,
-          );
-          this.log.warn(
-            `failed to securely delete temporary .rdp file: ${msg}`,
-          );
+          // Always delete cmdkey entry regardless of launch outcome or caller abort.
+          let cmdkeyDeleted = true;
+          if (cmdkeyAttempted) {
+            cmdkeyDeleted = await this.deleteCmdkeyTarget(
+              cmdkeyTarget,
+              secrets,
+            );
+          }
+
+          // Always overwrite and unlink the temporary .rdp file.
+          if (rdpFileCreated) {
+            try {
+              await this.fs.secureDeleteFile(rdpPath);
+            } catch (err) {
+              const msg = redactSecrets(
+                err instanceof Error ? err.message : String(err),
+                secrets,
+              );
+              this.log.warn(
+                `failed to securely delete temporary .rdp file: ${msg}`,
+              );
+            }
+          }
+
+          // Only remove cleanup.json and sessionDir if cmdkey deletion succeeded.
+          // When cmdkey /delete fails, retain them so sweepStale() can retry (AP3).
+          if (cmdkeyDeleted) {
+            if (markerCreated) {
+              try {
+                await this.fs.secureDeleteFile(markerPath);
+              } catch (err) {
+                const msg = redactSecrets(
+                  err instanceof Error ? err.message : String(err),
+                  secrets,
+                );
+                this.log.warn(`failed to delete RDP cleanup marker: ${msg}`);
+              }
+            }
+            if (sessionDirCreated) {
+              try {
+                await this.fs.removeDir(sessionDir);
+              } catch (err) {
+                const msg = redactSecrets(
+                  err instanceof Error ? err.message : String(err),
+                  secrets,
+                );
+                this.log.warn(
+                  `failed to remove RDP temp session directory: ${msg}`,
+                );
+              }
+            }
+          } else {
+            this.log.warn(
+              `retaining RDP cleanup marker for ${sessionId} so sweepStale() can retry deleting ${cmdkeyTarget}`,
+            );
+          }
+        } finally {
+          // Release in-flight locks strictly AFTER killProcess, cmdkey /delete
+          // and file cleanup have all completed.
+          this.inFlightTargets.delete(cmdkeyTarget);
+          this.inFlightSessionIds.delete(sessionId);
+          this.inFlightConnects.delete(inFlightDone);
+          resolveInFlight();
         }
       }
-      if (markerCreated) {
-        try {
-          await this.fs.secureDeleteFile(markerPath);
-        } catch (err) {
-          const msg = redactSecrets(
-            err instanceof Error ? err.message : String(err),
-            secrets,
-          );
-          this.log.warn(`failed to delete RDP cleanup marker: ${msg}`);
-        }
-      }
-      if (sessionDirCreated) {
-        try {
-          await this.fs.removeDir(sessionDir);
-        } catch (err) {
-          const msg = redactSecrets(
-            err instanceof Error ? err.message : String(err),
-            secrets,
-          );
-          this.log.warn(`failed to remove RDP temp session directory: ${msg}`);
-        }
-      }
+    } finally {
+      linked.dispose();
     }
   }
 
@@ -637,8 +722,15 @@ export class RdpSessionManager {
     return { ...entry.info };
   }
 
-  /** Close every active RDP session (used on kill switch and plugin shutdown). */
+  /** Close every active and in-flight RDP session (used on kill switch and plugin shutdown). */
   async disconnectAll(reason = "shutdown"): Promise<number> {
+    const prevAbort = this.launchAbort;
+    if (!this.closed) {
+      this.launchAbort = new AbortController();
+    }
+    prevAbort.abort(new Error(`RDP sessions disconnected (${reason})`));
+
+    const pendingConnects = [...this.inFlightConnects];
     const ids = [...this.sessions.keys()];
     let closedCount = 0;
     for (const id of ids) {
@@ -648,6 +740,9 @@ export class RdpSessionManager {
       } catch {
         /* session already exited concurrently */
       }
+    }
+    if (pendingConnects.length > 0) {
+      await Promise.allSettled(pendingConnects);
     }
     return closedCount;
   }
@@ -665,21 +760,72 @@ export class RdpSessionManager {
       deletedFiles: 0,
       errors: [],
     };
+    let rootKind: RdpEntryKind;
+    try {
+      rootKind = await this.fs.inspectEntry(this.tempRootDir);
+    } catch (err) {
+      result.errors.push(
+        `failed to inspect RDP temp root: ${err instanceof Error ? err.message : String(err)}`,
+      );
+      return result;
+    }
+    if (rootKind === "missing") return result;
+    if (rootKind !== "directory") {
+      result.errors.push(
+        `refused to sweep non-directory RDP temp root (${rootKind})`,
+      );
+      return result;
+    }
+
     const entries = await this.fs.listDir(this.tempRootDir);
     for (const entry of entries) {
       if (!SESSION_ID_RE.test(entry)) continue;
-      // Do not disturb a currently launching session in this process.
-      if (this.sessions.has(entry)) continue;
+      // Do not disturb an active or currently launching session in this process.
+      if (this.sessions.has(entry) || this.inFlightSessionIds.has(entry)) {
+        continue;
+      }
 
       const entryDir = join(this.tempRootDir, entry);
+      let entryKind: RdpEntryKind;
+      try {
+        entryKind = await this.fs.inspectEntry(entryDir);
+      } catch (err) {
+        result.errors.push(
+          `failed to inspect ${entry}: ${err instanceof Error ? err.message : String(err)}`,
+        );
+        continue;
+      }
+      if (entryKind === "missing") continue;
+      if (entryKind !== "directory") {
+        result.errors.push(
+          `refused to sweep non-directory entry ${entry} (${entryKind})`,
+        );
+        continue;
+      }
+
+      let cmdkeyDeleted = true;
       const markerPath = join(entryDir, CLEANUP_MARKER_NAME);
-      const rawMarker = await this.fs.readRegularFile(markerPath);
+      let rawMarker: string | null = null;
+      try {
+        rawMarker = await this.fs.readRegularFile(markerPath);
+      } catch (err) {
+        result.errors.push(
+          `failed to read cleanup marker in ${entry}: ${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
       if (rawMarker !== null) {
         try {
           const parsed = JSON.parse(rawMarker) as { target?: unknown };
           if (isSafeCmdkeyTarget(parsed.target)) {
             const deleted = await this.deleteCmdkeyTarget(parsed.target, []);
-            if (deleted) result.deletedTargets += 1;
+            if (deleted) {
+              result.deletedTargets += 1;
+            } else {
+              cmdkeyDeleted = false;
+              result.errors.push(
+                `failed to delete cmdkey target ${parsed.target} for ${entry}; retaining ${CLEANUP_MARKER_NAME} for retry`,
+              );
+            }
           }
         } catch (err) {
           result.errors.push(
@@ -688,8 +834,20 @@ export class RdpSessionManager {
         }
       }
 
-      const files = await this.fs.listDir(entryDir);
+      let files: string[];
+      try {
+        files = await this.fs.listDir(entryDir);
+      } catch (err) {
+        result.errors.push(
+          `failed to list ${entry}: ${err instanceof Error ? err.message : String(err)}`,
+        );
+        continue;
+      }
+
       for (const file of files) {
+        if (!cmdkeyDeleted && file.toLowerCase() === CLEANUP_MARKER_NAME) {
+          continue;
+        }
         const filePath = join(entryDir, file);
         try {
           const removed = await this.fs.secureDeleteFile(filePath);
@@ -701,6 +859,10 @@ export class RdpSessionManager {
             `failed to wipe ${entry}/${file}: ${err instanceof Error ? err.message : String(err)}`,
           );
         }
+      }
+
+      if (!cmdkeyDeleted) {
+        continue;
       }
 
       try {
@@ -773,6 +935,15 @@ export class RdpSessionManager {
 
   // -------------------------------------------------------------------------
 
+  private assertLaunchActive(signal: AbortSignal): void {
+    if (this.closed) {
+      throw new RdpError("STOPPED", "the RDP session manager is stopped");
+    }
+    if (signal.aborted) {
+      throw new RdpError("ABORTED", "RDP launch was aborted");
+    }
+  }
+
   private async resolveCurrentUserSid(signal?: AbortSignal): Promise<string> {
     if (this.cachedUserSid) return this.cachedUserSid;
     let execResult;
@@ -791,6 +962,7 @@ export class RdpSessionManager {
       execErrorMessage = err instanceof Error ? err.message : String(err);
     }
     if (execErrorMessage !== null) {
+      if (signal) this.assertLaunchActive(signal);
       throw new RdpError(
         "ACL_FAILED",
         `could not resolve current robot user SID: ${execErrorMessage}`,
@@ -836,6 +1008,7 @@ export class RdpSessionManager {
       execErrorMessage = err instanceof Error ? err.message : String(err);
     }
     if (execErrorMessage !== null) {
+      if (signal) this.assertLaunchActive(signal);
       throw new RdpError(
         "ACL_FAILED",
         `failed to apply restrictive ACL via icacls.exe: ${execErrorMessage}`,
@@ -878,6 +1051,7 @@ export class RdpSessionManager {
       );
     }
     if (execErrorMessage !== null) {
+      if (signal) this.assertLaunchActive(signal);
       throw new RdpError(
         "CREDENTIAL_FAILED",
         `failed to stage temporary RDP credential: ${execErrorMessage}`,

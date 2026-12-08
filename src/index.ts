@@ -345,6 +345,7 @@ export {
   parseWhoamiSid,
   type RdpCommandResult,
   type RdpCommandRunner,
+  type RdpEntryKind,
   type RdpFileSystem,
   type RdpProcessHandle,
 } from "./rdp-runner.js";

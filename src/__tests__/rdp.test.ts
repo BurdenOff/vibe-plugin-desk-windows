@@ -326,6 +326,15 @@ describe("RDP input validation and SSRF defenses (P5-19e)", () => {
       "::ffff:0.0.0.0",
       "::ffff:7f00:1",
       "64:ff9b::169.254.169.254",
+      "::ffff:0:169.254.169.254",
+      "::ffff:0:127.0.0.1",
+      "::ffff:0:7f00:1",
+      "::ffff:0:0.0.0.0",
+      "64:ff9b:1::169.254.169.254",
+      "64:ff9b:1::1",
+      "2002:a9fe:a9fe::1",
+      "2002:7f00:1::1",
+      "2002:cb00:7101::1",
     ];
     for (const host of blocked) {
       let caught: unknown;
@@ -362,6 +371,7 @@ describe("RDP input validation and SSRF defenses (P5-19e)", () => {
       "fc00::1",
       "fd12::1",
       "::ffff:10.0.0.5",
+      "::ffff:0:10.0.0.5",
     ];
     for (const host of privateHosts) {
       expect(validateRdpHost(host).host).toBe(host);
@@ -467,7 +477,14 @@ describe("RDP input validation and SSRF defenses (P5-19e)", () => {
     });
     expect(parseRdpHostEntry("")).toBeUndefined();
     expect(parseRdpHostEntry("*.10.0.0.1")).toBeUndefined();
+    expect(parseRdpHostEntry("*.com")).toBeUndefined();
+    expect(parseRdpHostEntry("*.com:3389")).toBeUndefined();
+    expect(parseRdpHostEntry("*.local")).toBeUndefined();
     expect(parseRdpHostEntry("rdp.corp.example:99999")).toBeUndefined();
+    expect(parseRdpHostEntry("rdp.corp.example:0x0d3d")).toBeUndefined();
+    expect(parseRdpHostEntry("rdp.corp.example:1e3")).toBeUndefined();
+    expect(parseRdpHostEntry("rdp.corp.example:+3389")).toBeUndefined();
+    expect(parseRdpHostEntry("rdp.corp.example:")).toBeUndefined();
     expect(parseRdpHostEntry("bad\r\nhost")).toBeUndefined();
     expect(parseRdpHostEntry("[not-ipv6]:3389")).toBeUndefined();
 
@@ -512,7 +529,7 @@ describe("RDP input validation and SSRF defenses (P5-19e)", () => {
     expect(content).toContain("username:s:rpabot\r\n");
     expect(content).toContain("domain:s:CORP\r\n");
     expect(content).toContain("prompt for credentials:i:0\r\n");
-    expect(content).toContain("authentication level:i:2\r\n");
+    expect(content).toContain("authentication level:i:1\r\n");
     expect(content).toContain("enablecredsspsupport:i:1\r\n");
     expect(content).toContain("redirectdrives:i:0\r\n");
     expect(content).toContain("redirectclipboard:i:0\r\n");
@@ -532,6 +549,35 @@ describe("RDP input validation and SSRF defenses (P5-19e)", () => {
     expect(ipv6Content).toContain("full address:s:[2001:db8::1]:13389\r\n");
     expect(ipv6Content).toContain("prompt for credentials:i:1\r\n");
     expect(ipv6Content).toContain("screen mode id:i:2\r\n");
+
+    // Qualified usernames (DOMAIN\user or user@domain) must NOT emit a conflicting domain:s: line.
+    const downlevelContent = buildRdpFileContent({
+      host: "rdp.corp.example",
+      isIpv6: false,
+      port: 3389,
+      username: "CORP\\rpabot",
+      domain: "OTHER",
+      hasPassword: true,
+      width: 1280,
+      height: 720,
+      fullscreen: false,
+    });
+    expect(downlevelContent).toContain("username:s:CORP\\rpabot\r\n");
+    expect(downlevelContent).not.toContain("domain:s:");
+
+    const upnContent = buildRdpFileContent({
+      host: "rdp.corp.example",
+      isIpv6: false,
+      port: 3389,
+      username: "rpabot@corp.example",
+      domain: "OTHER",
+      hasPassword: true,
+      width: 1280,
+      height: 720,
+      fullscreen: false,
+    });
+    expect(upnContent).toContain("username:s:rpabot@corp.example\r\n");
+    expect(upnContent).not.toContain("domain:s:");
 
     // Defense in depth: even calling buildRdpFileContent directly with CRLF fails.
     expect(() =>
@@ -617,6 +663,29 @@ describe("RDP runner helpers and secure filesystem (P5-19e)", () => {
     ).toBeNull();
     expect(await defaultRdpFileSystem.readRegularFile(sessionDir)).toBeNull();
 
+    // Bounded size cap: oversized files (>64 KiB) are refused by readRegularFile.
+    const oversizedFile = join(sessionDir, "oversized.json");
+    writeFileSync(oversizedFile, "x".repeat(65 * 1024));
+    expect(
+      await defaultRdpFileSystem.readRegularFile(oversizedFile),
+    ).toBeNull();
+    expect(await defaultRdpFileSystem.secureDeleteFile(oversizedFile)).toBe(
+      true,
+    );
+
+    // inspectEntry reports exact entry kinds without following symlinks.
+    expect(await defaultRdpFileSystem.inspectEntry(sessionDir)).toBe(
+      "directory",
+    );
+    expect(await defaultRdpFileSystem.inspectEntry(rdpFile)).toBe("file");
+    expect(
+      await defaultRdpFileSystem.inspectEntry(join(sessionDir, "missing")),
+    ).toBe("missing");
+
+    // listDir and removeDir refuse non-directories.
+    await expect(defaultRdpFileSystem.listDir(rdpFile)).rejects.toThrow();
+    await expect(defaultRdpFileSystem.removeDir(rdpFile)).rejects.toThrow();
+
     // Symlink protections (POSIX).
     if (process.platform !== "win32") {
       const targetFile = join(root, "victim.txt");
@@ -624,6 +693,7 @@ describe("RDP runner helpers and secure filesystem (P5-19e)", () => {
       const linkPath = join(sessionDir, "link.rdp");
       symlinkSync(targetFile, linkPath);
 
+      expect(await defaultRdpFileSystem.inspectEntry(linkPath)).toBe("symlink");
       expect(await defaultRdpFileSystem.readRegularFile(linkPath)).toBeNull();
       // secureDeleteFile must unlink the symlink without touching its target.
       expect(await defaultRdpFileSystem.secureDeleteFile(linkPath)).toBe(true);
@@ -632,9 +702,12 @@ describe("RDP runner helpers and secure filesystem (P5-19e)", () => {
 
       const dirLink = join(root, "dir-link");
       symlinkSync(privDir, dirLink);
+      expect(await defaultRdpFileSystem.inspectEntry(dirLink)).toBe("symlink");
       await expect(
         defaultRdpFileSystem.ensurePrivateDir(dirLink),
       ).rejects.toThrow();
+      await expect(defaultRdpFileSystem.listDir(dirLink)).rejects.toThrow();
+      await expect(defaultRdpFileSystem.removeDir(dirLink)).rejects.toThrow();
     }
 
     expect(await defaultRdpFileSystem.secureDeleteFile(rdpFile)).toBe(true);
@@ -739,15 +812,16 @@ describe("RdpSessionManager lifecycle and AP3 security invariants", () => {
       state: "connected",
     });
 
-    // Verify exact argv invocations: whoami -> icacls (dir, marker, rdp) -> cmdkey add -> cmdkey delete.
+    // Verify exact argv invocations: whoami -> icacls (tempRoot, sessionDir, marker, rdp) -> cmdkey add -> cmdkey delete.
     expect(fake.execs[0]?.file).toBe("C:\\Windows\\System32\\whoami.exe");
     expect(fake.execs[0]?.args).toEqual(["/user", "/fo", "csv", "/nh"]);
 
     const icaclsCalls = fake.execs.filter((e) =>
       e.file.endsWith("\\icacls.exe"),
     );
-    expect(icaclsCalls).toHaveLength(3);
-    expect(icaclsCalls[0]?.args.slice(1)).toEqual([
+    expect(icaclsCalls).toHaveLength(4);
+    expect(icaclsCalls[0]?.args).toEqual([
+      tempRoot,
       "/inheritance:r",
       "/grant:r",
       `*${SAMPLE_SID}:(OI)(CI)F`,
@@ -755,9 +829,14 @@ describe("RdpSessionManager lifecycle and AP3 security invariants", () => {
     expect(icaclsCalls[1]?.args.slice(1)).toEqual([
       "/inheritance:r",
       "/grant:r",
-      `*${SAMPLE_SID}:F`,
+      `*${SAMPLE_SID}:(OI)(CI)F`,
     ]);
     expect(icaclsCalls[2]?.args.slice(1)).toEqual([
+      "/inheritance:r",
+      "/grant:r",
+      `*${SAMPLE_SID}:F`,
+    ]);
+    expect(icaclsCalls[3]?.args.slice(1)).toEqual([
       "/inheritance:r",
       "/grant:r",
       `*${SAMPLE_SID}:F`,
@@ -1332,8 +1411,11 @@ describe("RdpSessionManager lifecycle and AP3 security invariants", () => {
       }),
     ).rejects.toMatchObject({ code: "INVALID_INPUT" });
 
-    // Cleanup warnings in finally (cmdkey /delete non-zero, secureDeleteFile & removeDir throws)
-    // must log redacted warnings without breaking connect() or leaking password.
+    // Cleanup warnings in finally:
+    // (a) when cmdkey /delete fails, .rdp is still wiped (or logs warning) and
+    //     cleanup.json + sessionDir are retained for sweepStale() retry;
+    // (b) when cmdkey /delete succeeds and fs throws on delete/removeDir,
+    //     redacted warnings are logged without breaking connect().
     const flakyFs: RdpFileSystem = {
       ...defaultRdpFileSystem,
       secureDeleteFile: async () => {
@@ -1370,7 +1452,27 @@ describe("RdpSessionManager lifecycle and AP3 security invariants", () => {
     expect(logBlob).not.toContain(CANARY_SECRET);
     expect(logBlob).toContain("cmdkey /delete");
     expect(logBlob).toContain("failed to securely delete temporary .rdp file");
-    expect(logBlob).toContain("failed to remove RDP temp session directory");
+    expect(logBlob).toContain("retaining RDP cleanup marker");
+
+    const okCmdkeyFlakyMgr = new RdpSessionManager({
+      tempRootDir: trackedTempDir("rdp-flaky-fs-"),
+      platform: "win32",
+      env: { SystemRoot: "C:\\Windows" },
+      runner: createFakeRunner().runner,
+      fs: flakyFs,
+      launchGraceMs: 5,
+      generateSessionId: () => "rdp-1234567890abcde0",
+      logger: wrapLogger,
+    });
+    await okCmdkeyFlakyMgr.connect({
+      host: "rdp.corp.example",
+      username: "rpabot",
+      password: CANARY_SECRET,
+    });
+    const logBlob2 = lines.map((l) => l.message).join("\n");
+    expect(logBlob2).not.toContain(CANARY_SECRET);
+    expect(logBlob2).toContain("failed to delete RDP cleanup marker");
+    expect(logBlob2).toContain("failed to remove RDP temp session directory");
 
     // Also verify cmdkey /delete throw is caught and logged safely, and sweepStale collects fs errors.
     const staleDir = join(tempRoot, "rdp-fedcba0987654321");
@@ -1432,6 +1534,464 @@ describe("RdpSessionManager lifecycle and AP3 security invariants", () => {
     for (const element of REMOTE_DESKTOP_UI_PACK.elements) {
       expect(element.sensitive).toBe(false);
     }
+  });
+
+  test("sweepStale() skips in-flight connect() sessions before sessions.set() completes", async () => {
+    const tempRoot = trackedTempDir("rdp-inflight-sweep-");
+    let releaseCmdkey!: () => void;
+    const cmdkeyGate = new Promise<void>((resolve) => {
+      releaseCmdkey = resolve;
+    });
+    let cmdkeyStartedResolve!: () => void;
+    const cmdkeyStarted = new Promise<void>((resolve) => {
+      cmdkeyStartedResolve = resolve;
+    });
+
+    const base = createFakeRunner();
+    const runner: RdpCommandRunner = {
+      ...base.runner,
+      async exec(file, args, options) {
+        if (
+          file.toLowerCase().endsWith("cmdkey.exe") &&
+          args.some((a) => a.startsWith("/generic:"))
+        ) {
+          cmdkeyStartedResolve();
+          await cmdkeyGate;
+        }
+        return base.runner.exec(file, args, options);
+      },
+    };
+
+    const manager = new RdpSessionManager({
+      tempRootDir: tempRoot,
+      platform: "win32",
+      env: { SystemRoot: "C:\\Windows" },
+      runner,
+      launchGraceMs: 10,
+      generateSessionId: () => "rdp-1111111122222222",
+    });
+
+    const connectPromise = manager.connect({
+      host: "rdp.corp.example",
+      username: "rpabot",
+      password: CANARY_SECRET,
+    });
+
+    // Wait until sessionDir, cleanup.json and .rdp are on disk and cmdkey add is in-flight.
+    await cmdkeyStarted;
+    const sessionDir = join(tempRoot, "rdp-1111111122222222");
+    expect(existsSync(join(sessionDir, "cleanup.json"))).toBe(true);
+    expect(existsSync(join(sessionDir, "rdp-1111111122222222.rdp"))).toBe(true);
+    expect(manager.activeSessionCount).toBe(0);
+
+    // Concurrent sweepStale() MUST skip the in-flight session completely.
+    const swept = await manager.sweepStale();
+    expect(swept).toEqual({
+      cleanedSessions: 0,
+      deletedTargets: 0,
+      deletedFiles: 0,
+      errors: [],
+    });
+    expect(existsSync(join(sessionDir, "cleanup.json"))).toBe(true);
+    expect(existsSync(join(sessionDir, "rdp-1111111122222222.rdp"))).toBe(true);
+    expect(
+      base.execs.some(
+        (e) =>
+          e.file.endsWith("\\cmdkey.exe") &&
+          e.args.some((a) => a.startsWith("/delete:")),
+      ),
+    ).toBe(false);
+
+    releaseCmdkey();
+    const session = await connectPromise;
+    expect(session.sessionId).toBe("rdp-1111111122222222");
+    expect(manager.activeSessionCount).toBe(1);
+    expect(existsSync(sessionDir)).toBe(false);
+  });
+
+  test("sweepStale() refuses symlinked or non-directory session entries and symlinked tempRootDir without touching targets", async () => {
+    const outer = trackedTempDir("rdp-symlink-sweep-");
+    const tempRoot = join(outer, "rdp-root");
+    const victimDir = join(outer, "victim");
+    mkdirSync(tempRoot, { recursive: true });
+    mkdirSync(victimDir, { recursive: true });
+
+    writeFileSync(join(victimDir, "victim.txt"), "precious-data");
+    writeFileSync(
+      join(victimDir, "victim.rdp"),
+      "full address:s:victim.corp.example:3389\r\n",
+    );
+    writeFileSync(
+      join(victimDir, "cleanup.json"),
+      JSON.stringify({ target: "TERMSRV/victim.corp.example" }),
+    );
+
+    // Plant a regular file matching SESSION_ID_RE (non-directory).
+    const fileEntry = join(tempRoot, "rdp-aaaa1111bbbb2222");
+    writeFileSync(fileEntry, "not-a-directory");
+
+    // Plant a symlink matching SESSION_ID_RE pointing to victimDir (POSIX).
+    const symlinkEntry = join(tempRoot, "rdp-cccc3333dddd4444");
+    if (process.platform !== "win32") {
+      symlinkSync(victimDir, symlinkEntry);
+    }
+
+    const fake = createFakeRunner();
+    const manager = new RdpSessionManager({
+      tempRootDir: tempRoot,
+      platform: "win32",
+      env: { SystemRoot: "C:\\Windows" },
+      runner: fake.runner,
+    });
+
+    const swept = await manager.sweepStale();
+    expect(swept.cleanedSessions).toBe(0);
+    expect(swept.deletedTargets).toBe(0);
+    expect(swept.deletedFiles).toBe(0);
+    expect(swept.errors.some((e) => e.includes("rdp-aaaa1111bbbb2222"))).toBe(
+      true,
+    );
+    if (process.platform !== "win32") {
+      expect(swept.errors.some((e) => e.includes("rdp-cccc3333dddd4444"))).toBe(
+        true,
+      );
+    }
+
+    // Victim files MUST remain completely untouched and cmdkey must NEVER run.
+    expect(readFileSync(join(victimDir, "victim.txt"), "utf8")).toBe(
+      "precious-data",
+    );
+    expect(existsSync(join(victimDir, "victim.rdp"))).toBe(true);
+    expect(existsSync(join(victimDir, "cleanup.json"))).toBe(true);
+    expect(fake.execs).toHaveLength(0);
+
+    // Symlinked tempRootDir must also be refused without traversing.
+    if (process.platform !== "win32") {
+      const rootLink = join(outer, "linked-root");
+      symlinkSync(victimDir, rootLink);
+      const linkMgr = new RdpSessionManager({
+        tempRootDir: rootLink,
+        platform: "win32",
+        runner: fake.runner,
+      });
+      const rootRes = await linkMgr.sweepStale();
+      expect(rootRes.cleanedSessions).toBe(0);
+      expect(
+        rootRes.errors.some((e) => e.includes("non-directory RDP temp root")),
+      ).toBe(true);
+      expect(readFileSync(join(victimDir, "victim.txt"), "utf8")).toBe(
+        "precious-data",
+      );
+    }
+  });
+
+  test("disconnectAll('kill_switch') and close() abort in-flight connect(), kill mstsc, and prevent orphaned sessions", async () => {
+    const tempRoot = trackedTempDir("rdp-kill-inflight-");
+    let spawnedResolve!: () => void;
+    let spawnedPromise = new Promise<void>((resolve) => {
+      spawnedResolve = resolve;
+    });
+
+    const fake = createFakeRunner({
+      onSpawn: () => {
+        spawnedResolve();
+      },
+    });
+    const manager = new RdpSessionManager({
+      tempRootDir: tempRoot,
+      platform: "win32",
+      env: { SystemRoot: "C:\\Windows" },
+      runner: fake.runner,
+      launchGraceMs: 500,
+    });
+
+    // 1. Kill switch fires while connect() is inside waitLaunchGrace.
+    const connect1 = manager.connect({
+      host: "rdp.corp.example",
+      username: "rpabot",
+      password: CANARY_SECRET,
+    });
+    await spawnedPromise;
+    await manager.disconnectAll("kill_switch");
+    await expect(connect1).rejects.toMatchObject({ code: "ABORTED" });
+    expect(fake.procs[0]?.killed).toBe(true);
+    expect(manager.activeSessionCount).toBe(0);
+    expect(
+      fake.execs.filter(
+        (e) =>
+          e.file.endsWith("\\cmdkey.exe") &&
+          e.args.includes("/delete:TERMSRV/rdp.corp.example"),
+      ),
+    ).toHaveLength(1);
+
+    // After kill switch (manager not closed), a new connect() can proceed once allowed.
+    spawnedPromise = new Promise<void>((resolve) => {
+      spawnedResolve = resolve;
+    });
+    const connect2 = manager.connect({
+      host: "rdp.corp.example",
+      username: "rpabot",
+      password: CANARY_SECRET,
+    });
+    await spawnedPromise;
+
+    // 2. close() fires while connect2 is inside waitLaunchGrace: must abort with STOPPED and await cleanup.
+    await manager.close();
+    await expect(connect2).rejects.toMatchObject({ code: "STOPPED" });
+    expect(fake.procs[1]?.killed).toBe(true);
+    expect(manager.activeSessionCount).toBe(0);
+    expect(
+      fake.execs.filter(
+        (e) =>
+          e.file.endsWith("\\cmdkey.exe") &&
+          e.args.includes("/delete:TERMSRV/rdp.corp.example"),
+      ),
+    ).toHaveLength(2);
+
+    // 3. close() firing during cmdkey staging aborts with STOPPED without spawning mstsc.
+    let stageStartedResolve!: () => void;
+    const stageStarted = new Promise<void>((resolve) => {
+      stageStartedResolve = resolve;
+    });
+    const base2 = createFakeRunner();
+    const abortableRunner: RdpCommandRunner = {
+      ...base2.runner,
+      exec(file, args, options) {
+        if (
+          file.toLowerCase().endsWith("cmdkey.exe") &&
+          args.some((a) => a.startsWith("/generic:"))
+        ) {
+          stageStartedResolve();
+          return new Promise<RdpCommandResult>((_resolve, reject) => {
+            options.signal?.addEventListener(
+              "abort",
+              () => reject(new Error("aborted")),
+              { once: true },
+            );
+          });
+        }
+        return base2.runner.exec(file, args, options);
+      },
+    };
+    const mgr2 = new RdpSessionManager({
+      tempRootDir: trackedTempDir("rdp-close-stage-"),
+      platform: "win32",
+      env: { SystemRoot: "C:\\Windows" },
+      runner: abortableRunner,
+      launchGraceMs: 50,
+    });
+    const connect3 = mgr2.connect({
+      host: "rdp.corp.example",
+      username: "rpabot",
+      password: CANARY_SECRET,
+    });
+    await stageStarted;
+    await mgr2.close();
+    await expect(connect3).rejects.toMatchObject({ code: "STOPPED" });
+    expect(base2.spawns).toHaveLength(0);
+    expect(mgr2.activeSessionCount).toBe(0);
+    expect(
+      base2.execs.some(
+        (e) =>
+          e.file.endsWith("\\cmdkey.exe") &&
+          e.args.includes("/delete:TERMSRV/rdp.corp.example"),
+      ),
+    ).toBe(true);
+  });
+
+  test("inFlightTargets stays locked until strictly AFTER cmdkey /delete completes in finally", async () => {
+    const tempRoot = trackedTempDir("rdp-target-lock-");
+    let deleteStartedResolve!: () => void;
+    const deleteStarted = new Promise<void>((resolve) => {
+      deleteStartedResolve = resolve;
+    });
+    let releaseDelete!: () => void;
+    const deleteGate = new Promise<void>((resolve) => {
+      releaseDelete = resolve;
+    });
+
+    const base = createFakeRunner();
+    let gateNextDelete = true;
+    const runner: RdpCommandRunner = {
+      ...base.runner,
+      async exec(file, args, options) {
+        if (
+          gateNextDelete &&
+          file.toLowerCase().endsWith("cmdkey.exe") &&
+          args.some((a) => a.startsWith("/delete:"))
+        ) {
+          gateNextDelete = false;
+          deleteStartedResolve();
+          await deleteGate;
+        }
+        return base.runner.exec(file, args, options);
+      },
+    };
+
+    const manager = new RdpSessionManager({
+      tempRootDir: tempRoot,
+      platform: "win32",
+      env: { SystemRoot: "C:\\Windows" },
+      runner,
+      launchGraceMs: 5,
+    });
+
+    const first = manager.connect({
+      host: "rdp.corp.example",
+      username: "rpabot",
+      password: CANARY_SECRET,
+    });
+
+    // Wait until first connect() is in finally awaiting cmdkey /delete.
+    await deleteStarted;
+
+    // A concurrent launch to the SAME host MUST still fail with SESSION_CONFLICT.
+    await expect(
+      manager.connect({
+        host: "rdp.corp.example",
+        username: "other",
+        password: CANARY_SECRET,
+      }),
+    ).rejects.toMatchObject({ code: "SESSION_CONFLICT" });
+
+    releaseDelete();
+    await first;
+
+    // Once cmdkey /delete and cleanup complete, a subsequent launch succeeds.
+    const second = await manager.connect({
+      host: "rdp.corp.example",
+      username: "other",
+      password: CANARY_SECRET,
+    });
+    expect(second.state).toBe("connected");
+    await manager.close();
+  });
+
+  test("retains cleanup.json and sessionDir when cmdkey /delete fails so sweepStale() retries and eventually cleans up (AP3)", async () => {
+    const tempRoot = trackedTempDir("rdp-retry-marker-");
+    let failDelete = true;
+    const base = createFakeRunner();
+    const runner: RdpCommandRunner = {
+      ...base.runner,
+      async exec(file, args, options) {
+        if (
+          file.toLowerCase().endsWith("cmdkey.exe") &&
+          args.some((a) => a.startsWith("/delete:"))
+        ) {
+          base.execs.push({
+            file,
+            args: [...args],
+            hadSignal: options.signal !== undefined,
+          });
+          if (failDelete) {
+            return {
+              exitCode: 1,
+              stdout: "",
+              stderr: "transient vault lock",
+            };
+          }
+          return {
+            exitCode: 0,
+            stdout: "CMDKEY: Credential deleted successfully.\r\n",
+            stderr: "",
+          };
+        }
+        return base.runner.exec(file, args, options);
+      },
+    };
+
+    const manager = new RdpSessionManager({
+      tempRootDir: tempRoot,
+      platform: "win32",
+      env: { SystemRoot: "C:\\Windows" },
+      runner,
+      launchGraceMs: 5,
+      generateSessionId: () => "rdp-eeee1111ffff2222",
+    });
+
+    const session = await manager.connect({
+      host: "rdp.corp.example",
+      username: "rpabot",
+      password: CANARY_SECRET,
+    });
+
+    const sessionDir = join(tempRoot, "rdp-eeee1111ffff2222");
+    const rdpPath = join(sessionDir, "rdp-eeee1111ffff2222.rdp");
+    const markerPath = join(sessionDir, "cleanup.json");
+
+    // .rdp MUST be wiped, while cleanup.json + sessionDir MUST be retained.
+    expect(existsSync(rdpPath)).toBe(false);
+    expect(existsSync(markerPath)).toBe(true);
+    expect(existsSync(sessionDir)).toBe(true);
+
+    // Disconnect session so sweepStale() will process the retained marker.
+    await manager.disconnect(session.sessionId);
+
+    // Plant a leftover .rdp to verify sweepStale() wipes .rdp even when cmdkey /delete still fails.
+    writeFileSync(rdpPath, "full address:s:rdp.corp.example:3389\r\n");
+
+    const retryFail = await manager.sweepStale();
+    expect(retryFail.deletedTargets).toBe(0);
+    expect(retryFail.deletedFiles).toBe(1);
+    expect(retryFail.cleanedSessions).toBe(0);
+    expect(
+      retryFail.errors.some((e) => e.includes("TERMSRV/rdp.corp.example")),
+    ).toBe(true);
+    expect(existsSync(rdpPath)).toBe(false);
+    expect(existsSync(markerPath)).toBe(true);
+    expect(existsSync(sessionDir)).toBe(true);
+
+    // Once cmdkey /delete succeeds, sweepStale() cleans up marker and sessionDir.
+    failDelete = false;
+    const retryOk = await manager.sweepStale();
+    expect(retryOk.deletedTargets).toBe(1);
+    expect(retryOk.cleanedSessions).toBe(1);
+    expect(retryOk.errors).toEqual([]);
+    expect(existsSync(sessionDir)).toBe(false);
+  });
+
+  test("connect() omits conflicting domain:s: in .rdp when username is already qualified and re-locks recreated tempRootDir", async () => {
+    const tempRoot = join(trackedTempDir("rdp-qual-"), "root");
+    const fake = createFakeRunner();
+    const manager = new RdpSessionManager({
+      tempRootDir: tempRoot,
+      platform: "win32",
+      env: { SystemRoot: "C:\\Windows" },
+      runner: fake.runner,
+      launchGraceMs: 5,
+    });
+
+    await manager.connect({
+      host: "rdp.corp.example",
+      username: "CORP\\rpabot",
+      domain: "CONFLICT",
+      password: CANARY_SECRET,
+    });
+    expect(fake.spawns[0]?.rdpContentAtSpawn).toContain(
+      "username:s:CORP\\rpabot\r\n",
+    );
+    expect(fake.spawns[0]?.rdpContentAtSpawn).not.toContain("domain:s:");
+
+    // Remove tempRoot externally; next connect() must recreate and icacls-lock tempRoot again.
+    rmSync(tempRoot, { recursive: true, force: true });
+    const beforeRootLocks = fake.execs.filter(
+      (e) => e.file.endsWith("\\icacls.exe") && e.args[0] === tempRoot,
+    ).length;
+    expect(beforeRootLocks).toBe(1);
+
+    await manager.connect({
+      host: "rdp2.corp.example",
+      username: "rpabot@corp.example",
+      domain: "CONFLICT",
+      password: CANARY_SECRET,
+    });
+    expect(fake.spawns[1]?.rdpContentAtSpawn).not.toContain("domain:s:");
+    const afterRootLocks = fake.execs.filter(
+      (e) => e.file.endsWith("\\icacls.exe") && e.args[0] === tempRoot,
+    ).length;
+    expect(afterRootLocks).toBe(2);
+
+    await manager.close();
   });
 });
 
