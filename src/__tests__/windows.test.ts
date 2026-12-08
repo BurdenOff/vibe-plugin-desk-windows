@@ -1711,15 +1711,11 @@ using System.Windows;
 using System.Windows.Automation;
 using System.Windows.Automation.Provider;
 using System.Windows.Forms;
-public class EmptyBoundsSecretProvider : IRawElementProviderSimple {
-    private readonly IntPtr hwnd;
-    public EmptyBoundsSecretProvider(IntPtr hwnd) { this.hwnd = hwnd; }
-    public ProviderOptions ProviderOptions {
-        get { return ProviderOptions.ServerSideProvider | ProviderOptions.OverrideProvider; }
-    }
-    public IRawElementProviderSimple HostRawElementProvider {
-        get { return AutomationInteropProvider.HostProviderFromHandle(hwnd); }
-    }
+public class EmptyBoundsSecretChild : IRawElementProviderFragment {
+    private readonly IRawElementProviderFragmentRoot root;
+    public EmptyBoundsSecretChild(IRawElementProviderFragmentRoot root) { this.root = root; }
+    public ProviderOptions ProviderOptions { get { return ProviderOptions.ServerSideProvider; } }
+    public IRawElementProviderSimple HostRawElementProvider { get { return null; } }
     public object GetPatternProvider(int patternId) { return null; }
     public object GetPropertyValue(int propertyId) {
         if (propertyId == AutomationElementIdentifiers.ControlTypeProperty.Id) return ControlType.Edit.Id;
@@ -1728,16 +1724,53 @@ public class EmptyBoundsSecretProvider : IRawElementProviderSimple {
         if (propertyId == AutomationElementIdentifiers.IsOffscreenProperty.Id) return false;
         if (propertyId == AutomationElementIdentifiers.IsControlElementProperty.Id) return true;
         if (propertyId == AutomationElementIdentifiers.IsContentElementProperty.Id) return true;
-        if (propertyId == AutomationElementIdentifiers.BoundingRectangleProperty.Id) return Rect.Empty;
         return null;
     }
+    public Rect BoundingRectangle { get { return Rect.Empty; } }
+    public IRawElementProviderFragmentRoot FragmentRoot { get { return root; } }
+    public IRawElementProviderSimple[] GetEmbeddedFragmentRoots() { return null; }
+    public int[] GetRuntimeId() { return new int[] { AutomationInteropProvider.AppendRuntimeId, 1 }; }
+    public IRawElementProviderFragment Navigate(NavigateDirection direction) {
+        return direction == NavigateDirection.Parent ? root : null;
+    }
+    public void SetFocus() {}
+}
+public class EmptyBoundsSecretRoot : IRawElementProviderFragmentRoot {
+    private readonly IntPtr hwnd;
+    private readonly EmptyBoundsSecretChild child;
+    public EmptyBoundsSecretRoot(IntPtr hwnd) {
+        this.hwnd = hwnd;
+        this.child = new EmptyBoundsSecretChild(this);
+    }
+    public ProviderOptions ProviderOptions { get { return ProviderOptions.ServerSideProvider; } }
+    public IRawElementProviderSimple HostRawElementProvider {
+        get { return AutomationInteropProvider.HostProviderFromHandle(hwnd); }
+    }
+    public object GetPatternProvider(int patternId) { return null; }
+    public object GetPropertyValue(int propertyId) {
+        if (propertyId == AutomationElementIdentifiers.ControlTypeProperty.Id) return ControlType.Pane.Id;
+        if (propertyId == AutomationElementIdentifiers.IsControlElementProperty.Id) return true;
+        if (propertyId == AutomationElementIdentifiers.IsContentElementProperty.Id) return true;
+        return null;
+    }
+    public Rect BoundingRectangle { get { return Rect.Empty; } }
+    public IRawElementProviderFragmentRoot FragmentRoot { get { return this; } }
+    public IRawElementProviderSimple[] GetEmbeddedFragmentRoots() { return null; }
+    public int[] GetRuntimeId() { return null; }
+    public IRawElementProviderFragment Navigate(NavigateDirection direction) {
+        if (direction == NavigateDirection.FirstChild || direction == NavigateDirection.LastChild) return child;
+        return null;
+    }
+    public void SetFocus() {}
+    public IRawElementProviderFragment ElementProviderFromPoint(double x, double y) { return null; }
+    public IRawElementProviderFragment GetFocus() { return null; }
 }
 public class EmptyBoundsSecretControl : Control {
     private const int WM_GETOBJECT = 0x003D;
-    private EmptyBoundsSecretProvider provider;
+    private EmptyBoundsSecretRoot provider;
     protected override void WndProc(ref Message m) {
         if (m.Msg == WM_GETOBJECT && (int)m.LParam == AutomationInteropProvider.RootObjectId) {
-            if (provider == null) provider = new EmptyBoundsSecretProvider(this.Handle);
+            if (provider == null) provider = new EmptyBoundsSecretRoot(this.Handle);
             m.Result = AutomationInteropProvider.ReturnRawElementProvider(this.Handle, m.WParam, m.LParam, provider);
             return;
         }
@@ -1789,7 +1822,11 @@ public static class Program {
       // Give the window a brief moment to paint and register with UIA.
       await Bun.sleep(250);
       const shot = await run({ type: "screenshot" }, ["unmaskable_secret_app"]);
-      expect(shot.ok).toBe(true);
+      if (!shot.ok) {
+        throw new Error(
+          `scoped screenshot failed: ${JSON.stringify(shot.error)}`,
+        );
+      }
       // Because the password field reported Rectangle.Empty bounds, the entire
       // affected window must be blacked out (zero magenta pixels rendered).
       expect(countMagentaIn(shot.screenshotPng!, appBounds)).toBe(0);
