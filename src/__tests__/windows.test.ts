@@ -1440,17 +1440,25 @@ public static class Program {
         width: gw!.bounds.w,
         height: gw!.bounds.h,
       };
-      // Unscoped screenshot confirms the magenta canary actually exists on screen.
+      // Unscoped screenshot confirms the magenta canary actually shows
+      // THROUGH the non-layered glass band inside Desk glass app itself (not
+      // merely outside the glass window).
+      const glassInterior: Bounds = {
+        x: Number(ready["glassBoxX"]),
+        y: Number(ready["glassBoxY"]),
+        width: Number(ready["glassBoxW"]),
+        height: Number(ready["glassBoxH"]),
+      };
       const unscoped = await run({ type: "screenshot" });
       expect(unscoped.ok).toBe(true);
-      expect(
-        countMagentaIn(unscoped.screenshotPng!, {
-          x: 80,
-          y: 80,
-          width: 560,
-          height: 440,
-        }),
-      ).toBeGreaterThan(0);
+      const leakedUnscoped = countMagentaIn(
+        unscoped.screenshotPng!,
+        glassInterior,
+      );
+      console.log(
+        `[BOFF-18783] Unscoped magenta pixels through glass interior: ${leakedUnscoped}`,
+      );
+      expect(leakedUnscoped).toBeGreaterThan(500);
 
       // Scoped screenshot (only powershell approved): per-window composition
       // must capture the approved green marker while leaking ZERO magenta pixels
@@ -1467,6 +1475,14 @@ public static class Program {
         countMagentaIn(png, { x: 80, y: 80, width: 560, height: 440 }),
       ).toBe(0);
       // Confirm the approved window's opaque green marker panel was captured.
+      const greenPixel = pixelAt(
+        png,
+        Number(ready["greenX"]),
+        Number(ready["greenY"]),
+      );
+      expect(greenPixel[0]!).toBeLessThan(50);
+      expect(greenPixel[1]!).toBeGreaterThan(150);
+      expect(greenPixel[2]!).toBeLessThan(50);
       const decoded = decodePng(png);
       let greenHits = 0;
       for (

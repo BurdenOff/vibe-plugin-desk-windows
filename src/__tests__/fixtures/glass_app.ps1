@@ -1,10 +1,13 @@
 <#
   A non-layered window that draws compositor transparency via
-  DwmExtendFrameIntoClientArea (MARGINS = -1), for BOFF-18783 / DR10 in
-  src/__tests__/windows.test.ts. It has neither WS_EX_LAYERED nor a window
-  region, paints a transparent glass client area (black under DWM glass) plus
-  a solid green marker panel so tests can prove the approved window itself
-  was captured while zero pixels of an unapproved window behind it leaked.
+  DwmExtendFrameIntoClientArea (top 160px of the client area is DWM glass;
+  the bottom half is normal opaque WinForms with a solid green marker panel),
+  for BOFF-18783 / DR10 in src/__tests__/windows.test.ts. It has neither
+  WS_EX_LAYERED nor a window region, so tests can verify:
+    1) unscoped capture sees the unapproved canary behind the top glass band;
+    2) scoped capture captures the approved opaque green panel in the bottom
+       half while leaking ZERO pixels of the unapproved canary behind the
+       top glass band.
 #>
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName System.Windows.Forms
@@ -47,26 +50,30 @@ public static class GlassNative {
 }
 
 public class GlassForm : Form {
+    public const int GlassHeight = 160;
     public int DwmHr;
 
     public GlassForm() {
         this.Text = "Desk glass app";
         this.StartPosition = FormStartPosition.Manual;
         this.Location = new Point(120, 120);
-        this.Size = new Size(460, 340);
+        this.Size = new Size(460, 360);
         this.TopMost = true;
-        this.BackColor = Color.Black;
-        this.SetStyle(ControlStyles.Opaque, false);
+        this.BackColor = Color.White;
     }
 
     protected override void OnHandleCreated(EventArgs e) {
         base.OnHandleCreated(e);
-        GlassNative.MARGINS m = new GlassNative.MARGINS { Left = -1, Right = -1, Top = -1, Bottom = -1 };
+        // Extend DWM glass into the top 160px of the client area without
+        // setting WS_EX_LAYERED or a window region.
+        GlassNative.MARGINS m = new GlassNative.MARGINS { Left = 0, Right = 0, Top = GlassHeight, Bottom = 0 };
         this.DwmHr = GlassNative.DwmExtendFrameIntoClientArea(this.Handle, ref m);
     }
 
     protected override void OnPaintBackground(PaintEventArgs e) {
-        e.Graphics.Clear(Color.Black);
+        base.OnPaintBackground(e);
+        // Black pixels inside the extended glass margin are transparent to DWM.
+        e.Graphics.FillRectangle(Brushes.Black, 0, 0, this.ClientSize.Width, GlassHeight);
     }
 }
 '@
@@ -78,10 +85,12 @@ function Send-Event([hashtable] $Event) {
 
 $form = New-Object GlassForm
 
+# Opaque green marker panel placed BELOW the 160px glass band so it renders
+# solidly with alpha=255 in both unscoped and PrintWindow scoped captures.
 $marker = New-Object System.Windows.Forms.Panel
 $marker.BackColor = [System.Drawing.Color]::FromArgb(0, 200, 0)
-$marker.Location = New-Object System.Drawing.Point(20, 20)
-$marker.Size = New-Object System.Drawing.Size(120, 90)
+$marker.Location = New-Object System.Drawing.Point(40, 190)
+$marker.Size = New-Object System.Drawing.Size(200, 90)
 $form.Controls.Add($marker)
 
 $form.Add_Shown({
@@ -89,8 +98,8 @@ $form.Add_Shown({
     $exStyle = [GlassNative]::GetWindowLongPtr64($form.Handle, [GlassNative]::GWL_EXSTYLE).ToInt64()
     $rgnRect = New-Object GlassNative+RECT
     $rgnBox = [GlassNative]::GetWindowRgnBox($form.Handle, [ref] $rgnRect)
-    $greenScreen = $marker.PointToScreen((New-Object System.Drawing.Point(60, 45)))
-    $glassScreen = $form.PointToScreen((New-Object System.Drawing.Point(260, 180)))
+    $glassTopLeft = $form.PointToScreen((New-Object System.Drawing.Point(20, 20)))
+    $greenCenter = $marker.PointToScreen((New-Object System.Drawing.Point(100, 45)))
     $bounds = $form.Bounds
     Send-Event @{
       event = 'ready'
@@ -101,10 +110,12 @@ $form.Add_Shown({
       y = $bounds.Y
       width = $bounds.Width
       height = $bounds.Height
-      greenX = $greenScreen.X
-      greenY = $greenScreen.Y
-      glassX = $glassScreen.X
-      glassY = $glassScreen.Y
+      glassBoxX = $glassTopLeft.X
+      glassBoxY = $glassTopLeft.Y
+      glassBoxW = 360
+      glassBoxH = 120
+      greenX = $greenCenter.X
+      greenY = $greenCenter.Y
     }
   })
 

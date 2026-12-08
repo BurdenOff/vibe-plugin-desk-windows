@@ -1123,6 +1123,36 @@ namespace VibeDeskWindows
         }
 
         /// <summary>
+        /// Verify that the already-opened process handle belongs to an
+        /// approved app, reading the image name directly from the handle
+        /// rather than any PID-keyed cache (BOFF-18783 / DR10).
+        /// </summary>
+        private static bool ProcessHandleInScope(IntPtr process)
+        {
+            if (appScope == null)
+            {
+                return true;
+            }
+            if (process == IntPtr.Zero)
+            {
+                return false;
+            }
+            StringBuilder path = new StringBuilder(1024);
+            int length = path.Capacity;
+            if (!Native.QueryFullProcessImageNameW(process, 0, path, ref length) || length <= 0)
+            {
+                return false;
+            }
+            string exe = Path.GetFileName(path.ToString(0, length)).Trim().ToLowerInvariant();
+            if (exe.Length == 0)
+            {
+                return false;
+            }
+            string bare = exe.EndsWith(".exe", StringComparison.Ordinal) ? exe.Substring(0, exe.Length - 4) : exe;
+            return appScope.Contains(exe) || (bare.Length > 0 && appScope.Contains(bare));
+        }
+
+        /// <summary>
         /// Capture one approved top-level window into an isolated black-backed
         /// bitmap via PrintWindow(PW_RENDERFULLCONTENT) while pinning its
         /// process handle so PID/HWND recycling cannot substitute another app
@@ -1153,9 +1183,15 @@ namespace VibeDeskWindows
                 {
                     return CaptureOutcome.Skipped;
                 }
+                // Verify the executable directly on the pinned process handle
+                // (never trusting any PID-keyed cache across retries).
+                if (!ProcessHandleInScope(proc))
+                {
+                    return CaptureOutcome.Retry;
+                }
                 uint pidBefore;
                 Native.GetWindowThreadProcessId(layer.Handle, out pidBefore);
-                if (pidBefore != layer.Pid || !PidInScope(pidBefore))
+                if (pidBefore != layer.Pid)
                 {
                     return Native.IsWindow(layer.Handle) ? CaptureOutcome.Retry : CaptureOutcome.Skipped;
                 }
@@ -1213,7 +1249,7 @@ namespace VibeDeskWindows
                     // windows while the process handle is still held open.
                     uint pidAfter;
                     Native.GetWindowThreadProcessId(layer.Handle, out pidAfter);
-                    if (pidAfter != layer.Pid || !PidInScope(pidAfter))
+                    if (pidAfter != layer.Pid)
                     {
                         return Native.IsWindow(layer.Handle) ? CaptureOutcome.Retry : CaptureOutcome.Skipped;
                     }
@@ -1272,6 +1308,37 @@ namespace VibeDeskWindows
         }
 
         /// <summary>
+        /// Compute which layers in `layers` (front to back) have at least one
+        /// uncovered pixel inside `screen`, so fully occluded approved windows
+        /// are never passed to PrintWindow.
+        /// </summary>
+        private static bool[] VisibleLayers(List<Layer> layers, Rectangle screen, Graphics graphics)
+        {
+            bool[] hasPixels = new bool[layers.Count];
+            using (Region covered = new Region())
+            {
+                covered.MakeEmpty();
+                for (int i = 0; i < layers.Count; i++)
+                {
+                    Rectangle box = Rectangle.Intersect(layers[i].Box, screen);
+                    if (box.Width > 0 && box.Height > 0)
+                    {
+                        if (layers[i].InScope)
+                        {
+                            using (Region uncovered = new Region(box))
+                            {
+                                uncovered.Exclude(covered);
+                                hasPixels[i] = !uncovered.IsEmpty(graphics);
+                            }
+                        }
+                        covered.Union(box);
+                    }
+                }
+            }
+            return hasPixels;
+        }
+
+        /// <summary>
         /// Compose a scoped screenshot strictly from approved windows drawn
         /// back-to-front onto a black canvas, painting unapproved windows'
         /// frames black without ever capturing them or reading the desktop
@@ -1281,9 +1348,16 @@ namespace VibeDeskWindows
         {
             for (int attempt = 0; ; attempt++)
             {
+                if (scopeNames != null)
+                {
+                    // Drop any cached PID->name mapping before each attempt so
+                    // recycled PIDs are always re-checked from scratch.
+                    scopeNames.Clear();
+                }
                 graphics.Clear(Color.Black);
                 graphics.CompositingMode = CompositingMode.SourceCopy;
                 List<Layer> layers = Layers();
+                bool[] visible = VisibleLayers(layers, screen, graphics);
                 List<CapturedWindow> rendered = new List<CapturedWindow>();
                 bool needRetry = false;
 
@@ -1302,6 +1376,10 @@ namespace VibeDeskWindows
                                 cover.Width,
                                 cover.Height);
                         }
+                        continue;
+                    }
+                    if (!visible[i])
+                    {
                         continue;
                     }
 
@@ -1350,6 +1428,49 @@ namespace VibeDeskWindows
                     continue;
                 }
 
+                // Re-check occlusion after capture: paint black any unapproved
+                // window currently covering a rendered approved window so newly
+                // raised unapproved windows never leave stale approved pixels
+                // showing underneath them.
+                if (rendered.Count > 0)
+                {
+                    if (scopeNames != null)
+                    {
+                        scopeNames.Clear();
+                    }
+                    List<Layer> layersAfter = Layers();
+                    HashSet<IntPtr> renderedHandles = new HashSet<IntPtr>();
+                    foreach (CapturedWindow cw in rendered)
+                    {
+                        renderedHandles.Add(cw.Handle);
+                    }
+                    int lowestRendered = -1;
+                    for (int i = layersAfter.Count - 1; i >= 0; i--)
+                    {
+                        if (renderedHandles.Contains(layersAfter[i].Handle))
+                        {
+                            lowestRendered = i;
+                            break;
+                        }
+                    }
+                    for (int i = 0; i < lowestRendered; i++)
+                    {
+                        if (!layersAfter[i].InScope)
+                        {
+                            Rectangle cover = Rectangle.Intersect(layersAfter[i].Box, screen);
+                            if (cover.Width > 0 && cover.Height > 0)
+                            {
+                                graphics.FillRectangle(
+                                    Brushes.Black,
+                                    cover.Left - screen.Left,
+                                    cover.Top - screen.Top,
+                                    cover.Width,
+                                    cover.Height);
+                            }
+                        }
+                    }
+                }
+
                 // Re-check that the desktop did not lock or switch to the
                 // secure desktop while composing.
                 RequireUserDesktop();
@@ -1380,9 +1501,26 @@ namespace VibeDeskWindows
                         if (!Native.IsWindow(cw.Handle)
                             || Native.GetWindowThreadProcessId(cw.Handle, out pidNow) == 0
                             || pidNow != cw.Pid
-                            || !PidInScope(pidNow)
                             || !Native.GetWindowRect(cw.Handle, out rectNow)
                             || Rectangle.FromLTRB(rectNow.Left, rectNow.Top, rectNow.Right, rectNow.Bottom) != cw.Bounds)
+                        {
+                            windowChanged = true;
+                            break;
+                        }
+                        IntPtr checkProc = Native.OpenProcess(Native.PROCESS_QUERY_LIMITED_INFORMATION, false, pidNow);
+                        bool stillApproved = false;
+                        if (checkProc != IntPtr.Zero)
+                        {
+                            try
+                            {
+                                stillApproved = ProcessHandleInScope(checkProc);
+                            }
+                            finally
+                            {
+                                Native.CloseHandle(checkProc);
+                            }
+                        }
+                        if (!stillApproved)
                         {
                             windowChanged = true;
                             break;
