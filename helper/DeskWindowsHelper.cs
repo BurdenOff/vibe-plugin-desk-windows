@@ -1320,14 +1320,18 @@ namespace VibeDeskWindows
                 {
                     bool unmaskableBefore;
                     string foreignStateBefore;
+                    List<IntPtr> foreignHandlesBefore;
                     List<Rectangle> foreignBefore = ForeignChildrenOf(
-                        layer.Handle, layer.Pid, out foreignStateBefore, out unmaskableBefore);
+                        layer.Handle, layer.Pid, out foreignStateBefore, out foreignHandlesBefore, out unmaskableBefore);
                     if (unmaskableBefore)
                     {
                         capturedBounds = winBefore;
                         capturedFrame = frameBefore;
                         return CaptureOutcome.Unstable;
                     }
+                    // Register ancestors from the exact same baseline used for
+                    // redaction, while the WinEvent hook is already active.
+                    StewardControls.RecordWatchedForeignAncestors(layer.Handle, foreignHandlesBefore);
 
                     bool secChangedBefore;
                     List<Rectangle> secretsBefore = SecretRectanglesForWindow(layer.Handle, out secChangedBefore);
@@ -1373,7 +1377,9 @@ namespace VibeDeskWindows
                         }
                         bool unmaskableAfter;
                         string foreignStateAfter;
-                        ForeignChildrenOf(layer.Handle, layer.Pid, out foreignStateAfter, out unmaskableAfter);
+                        List<IntPtr> foreignHandlesAfter;
+                        ForeignChildrenOf(
+                            layer.Handle, layer.Pid, out foreignStateAfter, out foreignHandlesAfter, out unmaskableAfter);
                         if (unmaskableAfter || foreignStateAfter != foreignStateBefore)
                         {
                             return CaptureOutcome.Retry;
@@ -2979,10 +2985,11 @@ namespace VibeDeskWindows
         /// outside the scope owns, inside one approved top-level window.
         /// </summary>
         private static List<Rectangle> ForeignChildrenOf(
-            IntPtr handle, uint ownerPid, out string stateKey, out bool hasUnmaskableForeign)
+            IntPtr handle, uint ownerPid, out string stateKey, out List<IntPtr> foreignHandles, out bool hasUnmaskableForeign)
         {
             hasUnmaskableForeign = false;
             List<Rectangle> visibleFound = new List<Rectangle>();
+            List<IntPtr> handles = new List<IntPtr>();
             StringBuilder state = new StringBuilder("|");
             bool overflow = false;
             bool unmaskable = false;
@@ -3021,6 +3028,7 @@ namespace VibeDeskWindows
                     overflow = true;
                     return false;
                 }
+                handles.Add(child);
                 bool vis = Native.IsWindowVisible(child);
                 Native.RECT rect;
                 bool hasRect = Native.GetWindowRect(child, out rect) && rect.Right > rect.Left && rect.Bottom > rect.Top;
@@ -3047,6 +3055,7 @@ namespace VibeDeskWindows
                     "too many foreign child windows inside an approved window to mask safely");
             }
             stateKey = state.ToString();
+            foreignHandles = handles;
             hasUnmaskableForeign = unmaskable;
             return visibleFound;
         }
@@ -6670,37 +6679,13 @@ namespace VibeDeskWindows
                 watchedRootPid = rootPid;
                 watchedInitialChildren.Clear();
                 watchedForeignAncestors.Clear();
-                Native.EnumChildWindows(rootHandle, delegate (IntPtr child, IntPtr unused)
-                {
-                    watchedInitialChildren.Add(child);
-                    uint cpid;
-                    Native.GetWindowThreadProcessId(child, out cpid);
-                    if (cpid == 0 || cpid != rootPid)
-                    {
-                        // Track every ancestor container up to rootHandle so
-                        // moving/hiding a same-process container that hosts a
-                        // foreign child invalidates the capture too.
-                        IntPtr anc = Native.GetAncestor(child, Native.GA_PARENT);
-                        int hops = 0;
-                        while (anc != IntPtr.Zero && hops < 64)
-                        {
-                            watchedForeignAncestors.Add(anc);
-                            if (anc == rootHandle)
-                            {
-                                break;
-                            }
-                            anc = Native.GetAncestor(anc, Native.GA_PARENT);
-                            hops++;
-                        }
-                        watchedForeignAncestors.Add(rootHandle);
-                    }
-                    return true;
-                }, IntPtr.Zero);
                 Interlocked.Exchange(ref sawChildWindowEvent, 0);
                 if (childWinEventProc == null)
                 {
                     childWinEventProc = new Native.WinEventDelegate(OnChildWinEvent);
                 }
+                // Install the WinEvent hook FIRST, before scanning children and
+                // ancestors, so no foreign child can attach in a pre-hook gap.
                 childWinEventHook = Native.SetWinEventHook(
                     Native.EVENT_OBJECT_CREATE,
                     Native.EVENT_OBJECT_PARENTCHANGE,
@@ -6710,12 +6695,58 @@ namespace VibeDeskWindows
                     0,
                     Native.WINEVENT_OUTOFCONTEXT | Native.WINEVENT_SKIPOWNPROCESS);
                 installed = childWinEventHook != IntPtr.Zero;
+                if (installed)
+                {
+                    Native.EnumChildWindows(rootHandle, delegate (IntPtr child, IntPtr unused)
+                    {
+                        watchedInitialChildren.Add(child);
+                        return true;
+                    }, IntPtr.Zero);
+                }
             });
             if (!installed)
             {
                 throw new OpException("DESK_OFFLINE",
                     "could not install child-window provenance hook for scoped screenshot");
             }
+        }
+
+        /// <summary>
+        /// Register the ancestor containers of the exact foreign children from
+        /// the redaction baseline (called on the UI thread while the WinEvent
+        /// hook is already active).
+        /// </summary>
+        public static void RecordWatchedForeignAncestors(IntPtr rootHandle, List<IntPtr> foreignChildren)
+        {
+            if (foreignChildren == null || foreignChildren.Count == 0)
+            {
+                return;
+            }
+            ControlWindow current = window;
+            if (current == null || !current.IsHandleCreated)
+            {
+                return;
+            }
+            current.Invoke((MethodInvoker)delegate
+            {
+                foreach (IntPtr child in foreignChildren)
+                {
+                    watchedInitialChildren.Add(child);
+                    IntPtr anc = Native.GetAncestor(child, Native.GA_PARENT);
+                    int hops = 0;
+                    while (anc != IntPtr.Zero && hops < 64)
+                    {
+                        watchedForeignAncestors.Add(anc);
+                        if (anc == rootHandle)
+                        {
+                            break;
+                        }
+                        anc = Native.GetAncestor(anc, Native.GA_PARENT);
+                        hops++;
+                    }
+                    watchedForeignAncestors.Add(rootHandle);
+                }
+            });
         }
 
         public static bool StopChildWatch()
