@@ -1,13 +1,10 @@
 <#
   A non-layered window that draws compositor transparency via
-  DwmExtendFrameIntoClientArea (top 160px of the client area is DWM glass;
-  the bottom half is normal opaque WinForms with a solid green marker panel),
-  for BOFF-18783 / DR10 in src/__tests__/windows.test.ts. It has neither
-  WS_EX_LAYERED nor a window region, so tests can verify:
-    1) unscoped capture sees the unapproved canary behind the top glass band;
-    2) scoped capture captures the approved opaque green panel in the bottom
-       half while leaking ZERO pixels of the unapproved canary behind the
-       top glass band.
+  DwmEnableBlurBehindWindow (degenerate blur region enables per-pixel alpha
+  without WS_EX_LAYERED or a window region) + DwmExtendFrameIntoClientArea
+  (top 160px of the client area painted with GDI BLACK_BRUSH so alpha=0),
+  with an opaque green marker panel in the bottom half, for BOFF-18783 / DR10
+  in src/__tests__/windows.test.ts.
 #>
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName System.Windows.Forms
@@ -22,6 +19,9 @@ using System.Windows.Forms;
 public static class GlassNative {
     public const int GWL_EXSTYLE = -20;
     public const long WS_EX_LAYERED = 0x00080000L;
+    public const uint DWM_BB_ENABLE = 0x00000001;
+    public const uint DWM_BB_BLURREGION = 0x00000002;
+    public const int BLACK_BRUSH = 4;
 
     [StructLayout(LayoutKind.Sequential)]
     public struct MARGINS {
@@ -29,6 +29,16 @@ public static class GlassNative {
         public int Right;
         public int Top;
         public int Bottom;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct DWM_BLURBEHIND {
+        public uint dwFlags;
+        [MarshalAs(UnmanagedType.Bool)]
+        public bool fEnable;
+        public IntPtr hRgnBlur;
+        [MarshalAs(UnmanagedType.Bool)]
+        public bool fTransitionOnMaximized;
     }
 
     [StructLayout(LayoutKind.Sequential)]
@@ -42,6 +52,21 @@ public static class GlassNative {
     [DllImport("dwmapi.dll")]
     public static extern int DwmExtendFrameIntoClientArea(IntPtr hWnd, ref MARGINS pMarInset);
 
+    [DllImport("dwmapi.dll")]
+    public static extern int DwmEnableBlurBehindWindow(IntPtr hWnd, ref DWM_BLURBEHIND pBlurBehind);
+
+    [DllImport("gdi32.dll")]
+    public static extern IntPtr CreateRectRgn(int left, int top, int right, int bottom);
+
+    [DllImport("gdi32.dll")]
+    public static extern bool DeleteObject(IntPtr hObject);
+
+    [DllImport("gdi32.dll")]
+    public static extern IntPtr GetStockObject(int fnObject);
+
+    [DllImport("user32.dll")]
+    public static extern int FillRect(IntPtr hDC, ref RECT lprc, IntPtr hbr);
+
     [DllImport("user32.dll", EntryPoint = "GetWindowLongPtrW")]
     public static extern IntPtr GetWindowLongPtr64(IntPtr hWnd, int index);
 
@@ -52,6 +77,7 @@ public static class GlassNative {
 public class GlassForm : Form {
     public const int GlassHeight = 160;
     public int DwmHr;
+    public int BlurHr;
 
     public GlassForm() {
         this.Text = "Desk glass app";
@@ -64,16 +90,42 @@ public class GlassForm : Form {
 
     protected override void OnHandleCreated(EventArgs e) {
         base.OnHandleCreated(e);
-        // Extend DWM glass into the top 160px of the client area without
-        // setting WS_EX_LAYERED or a window region.
+        // Enable DWM per-pixel alpha transparency without WS_EX_LAYERED or a
+        // window region: degenerate blur region turns on compositor alpha
+        // without blurring, and extending glass into the top 160px makes
+        // alpha=0 pixels completely transparent to the desktop behind.
+        IntPtr rgn = GlassNative.CreateRectRgn(0, 0, -1, -1);
+        try {
+            GlassNative.DWM_BLURBEHIND bb = new GlassNative.DWM_BLURBEHIND {
+                dwFlags = GlassNative.DWM_BB_ENABLE | GlassNative.DWM_BB_BLURREGION,
+                fEnable = true,
+                hRgnBlur = rgn,
+                fTransitionOnMaximized = false
+            };
+            this.BlurHr = GlassNative.DwmEnableBlurBehindWindow(this.Handle, ref bb);
+        } finally {
+            if (rgn != IntPtr.Zero) GlassNative.DeleteObject(rgn);
+        }
         GlassNative.MARGINS m = new GlassNative.MARGINS { Left = 0, Right = 0, Top = GlassHeight, Bottom = 0 };
         this.DwmHr = GlassNative.DwmExtendFrameIntoClientArea(this.Handle, ref m);
     }
 
     protected override void OnPaintBackground(PaintEventArgs e) {
         base.OnPaintBackground(e);
-        // Black pixels inside the extended glass margin are transparent to DWM.
-        e.Graphics.FillRectangle(Brushes.Black, 0, 0, this.ClientSize.Width, GlassHeight);
+        // GDI FillRect with BLACK_BRUSH writes ARGB 0x00000000 (alpha=0),
+        // unlike GDI+ Brushes.Black which writes opaque 0xFF000000.
+        IntPtr hdc = e.Graphics.GetHdc();
+        try {
+            GlassNative.RECT top = new GlassNative.RECT {
+                Left = 0,
+                Top = 0,
+                Right = this.ClientSize.Width,
+                Bottom = GlassHeight
+            };
+            GlassNative.FillRect(hdc, ref top, GlassNative.GetStockObject(GlassNative.BLACK_BRUSH));
+        } finally {
+            e.Graphics.ReleaseHdc(hdc);
+        }
     }
 }
 '@
@@ -104,6 +156,7 @@ $form.Add_Shown({
     Send-Event @{
       event = 'ready'
       dwmHr = $form.DwmHr
+      blurHr = $form.BlurHr
       layered = (($exStyle -band [GlassNative]::WS_EX_LAYERED) -ne 0)
       shaped = ($rgnBox -ne 0)
       x = $bounds.X

@@ -1429,9 +1429,9 @@ namespace VibeDeskWindows
                 }
 
                 // Re-check occlusion after capture: paint black any unapproved
-                // window currently covering a rendered approved window so newly
-                // raised unapproved windows never leave stale approved pixels
-                // showing underneath them.
+                // window currently covering a rendered approved window, while
+                // preserving pixels of higher approved windows sitting in
+                // front of that unapproved window.
                 if (rendered.Count > 0)
                 {
                     if (scopeNames != null)
@@ -1453,19 +1453,32 @@ namespace VibeDeskWindows
                             break;
                         }
                     }
-                    for (int i = 0; i < lowestRendered; i++)
+                    using (Region aboveApproved = new Region())
                     {
-                        if (!layersAfter[i].InScope)
+                        aboveApproved.MakeEmpty();
+                        for (int i = 0; i < lowestRendered; i++)
                         {
-                            Rectangle cover = Rectangle.Intersect(layersAfter[i].Box, screen);
-                            if (cover.Width > 0 && cover.Height > 0)
+                            Layer layerAfter = layersAfter[i];
+                            Rectangle box = Rectangle.Intersect(layerAfter.Box, screen);
+                            if (box.Width <= 0 || box.Height <= 0)
                             {
-                                graphics.FillRectangle(
-                                    Brushes.Black,
-                                    cover.Left - screen.Left,
-                                    cover.Top - screen.Top,
-                                    cover.Width,
-                                    cover.Height);
+                                continue;
+                            }
+                            if (layerAfter.InScope)
+                            {
+                                if (renderedHandles.Contains(layerAfter.Handle))
+                                {
+                                    aboveApproved.Union(box);
+                                }
+                            }
+                            else
+                            {
+                                using (Region cover = new Region(box))
+                                {
+                                    cover.Exclude(aboveApproved);
+                                    cover.Translate(-screen.Left, -screen.Top);
+                                    graphics.FillRegion(Brushes.Black, cover);
+                                }
                             }
                         }
                     }
@@ -1499,6 +1512,9 @@ namespace VibeDeskWindows
                         uint pidNow;
                         Native.RECT rectNow;
                         if (!Native.IsWindow(cw.Handle)
+                            || !Native.IsWindowVisible(cw.Handle)
+                            || Native.IsIconic(cw.Handle)
+                            || IsCloaked(cw.Handle)
                             || Native.GetWindowThreadProcessId(cw.Handle, out pidNow) == 0
                             || pidNow != cw.Pid
                             || !Native.GetWindowRect(cw.Handle, out rectNow)

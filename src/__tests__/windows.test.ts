@@ -1511,6 +1511,10 @@ public static class Program {
 
   test("scoped screenshot never leaks pixels of a transient window flashing during capture (BOFF-18783 / DR10)", async () => {
     const dir = tempDir("desk-flash-canary-");
+    // Place the flasher over the right side of Desk v3 app so `press` (left
+    // side) remains uncovered and proves approved pixels are actually composed
+    // while zero canary pixels leak during flashing.
+    const flashX = press.x + press.width + 20;
     const flasher = await startCanaryExe(
       dir,
       "flash_unapproved",
@@ -1529,8 +1533,8 @@ public static class Program {
         Form f = new Form();
         f.FormBorderStyle = FormBorderStyle.None;
         f.StartPosition = FormStartPosition.Manual;
-        f.Location = new Point(100, 100);
-        f.Size = new Size(560, 480);
+        f.Location = new Point(${flashX}, 100);
+        f.Size = new Size(420, 480);
         f.BackColor = Color.FromArgb(255, 0, 255);
         f.TopMost = true;
         f.ShowInTaskbar = false;
@@ -1552,8 +1556,10 @@ public static class Program {
 `,
     );
     try {
-      const region: Bounds = { x: 80, y: 80, width: 600, height: 520 };
+      const region: Bounds = { x: 80, y: 80, width: 700, height: 520 };
+      const marker = center(press);
       let succeeded = 0;
+      let sawApprovedPixels = false;
       const times: number[] = [];
       for (let i = 0; i < 10; i++) {
         const t0 = performance.now();
@@ -1562,14 +1568,19 @@ public static class Program {
         if (shot.ok) {
           succeeded++;
           expect(countMagentaIn(shot.screenshotPng!, region)).toBe(0);
+          const p = pixelAt(shot.screenshotPng!, marker.x, marker.y);
+          if (p[0]! !== 0 || p[1]! !== 0 || p[2]! !== 0) {
+            sawApprovedPixels = true;
+          }
         } else {
           expect(shot.error?.code).toBe("DESK_OFFLINE");
         }
       }
       console.log(
-        `[BOFF-18783] Windows scoped screenshot (flashing, ${succeeded}/10 ok): ${times.join(",")}ms`,
+        `[BOFF-18783] Windows scoped screenshot (flashing, ${succeeded}/10 ok, approvedPixels=${sawApprovedPixels}): ${times.join(",")}ms`,
       );
       expect(succeeded).toBeGreaterThan(0);
+      expect(sawApprovedPixels).toBe(true);
     } finally {
       flasher.stop();
     }
