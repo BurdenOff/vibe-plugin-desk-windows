@@ -440,6 +440,17 @@ namespace VibeDeskWindows
         [DllImport("kernel32.dll", SetLastError = true)]
         public static extern bool SetHandleInformation(IntPtr handle, uint mask, uint flags);
 
+        public const long WS_EX_LAYERED = 0x00080000L;
+
+        [DllImport("gdi32.dll")]
+        public static extern IntPtr CreateRectRgn(int left, int top, int right, int bottom);
+
+        [DllImport("gdi32.dll")]
+        public static extern bool DeleteObject(IntPtr obj);
+
+        [DllImport("user32.dll")]
+        public static extern int GetWindowRgn(IntPtr hWnd, IntPtr hRgn);
+
         [DllImport("dwmapi.dll")]
         public static extern int DwmIsCompositionEnabled(out bool enabled);
 
@@ -1417,7 +1428,9 @@ namespace VibeDeskWindows
         /// <summary>
         /// Compute which layers in `layers` (front to back) have at least one
         /// uncovered pixel inside `screen`, so fully occluded approved windows
-        /// are never passed to PrintWindow.
+        /// are never passed to PrintWindow. Transparent/layered or shaped
+        /// approved overlays are NOT treated as occluding approved windows
+        /// beneath them so visible pixels through their holes are preserved.
         /// </summary>
         private static bool[] VisibleLayers(List<Layer> layers, Rectangle screen, Graphics graphics)
         {
@@ -1437,8 +1450,15 @@ namespace VibeDeskWindows
                                 uncovered.Exclude(covered);
                                 hasPixels[i] = !uncovered.IsEmpty(graphics);
                             }
+                            if (!layers[i].Layered && !layers[i].Shaped)
+                            {
+                                covered.Union(box);
+                            }
                         }
-                        covered.Union(box);
+                        else
+                        {
+                            covered.Union(box);
+                        }
                     }
                 }
             }
@@ -1446,17 +1466,47 @@ namespace VibeDeskWindows
         }
 
         /// <summary>
+        /// Return a managed Region describing `handle`'s window shape in screen
+        /// coordinates when it has a custom window region (`GetWindowRgn`), or
+        /// null for ordinary rectangular windows.
+        /// </summary>
+        private static Region WindowShapeRegion(IntPtr handle, Rectangle winBounds)
+        {
+            IntPtr hrgn = Native.CreateRectRgn(0, 0, 0, 0);
+            if (hrgn == IntPtr.Zero)
+            {
+                return null;
+            }
+            try
+            {
+                int rgnType = Native.GetWindowRgn(handle, hrgn);
+                if (rgnType == 0) // ERROR: no custom window region
+                {
+                    return null;
+                }
+                Region managed = Region.FromHrgn(hrgn);
+                managed.Translate(winBounds.Left, winBounds.Top);
+                return managed;
+            }
+            finally
+            {
+                Native.DeleteObject(hrgn);
+            }
+        }
+
+        /// <summary>
         /// Compose a scoped screenshot strictly from approved windows drawn
-        /// back-to-front onto a black canvas, painting unapproved windows'
-        /// frames black without ever capturing them or reading the desktop
-        /// framebuffer (BOFF-18783 / DR10).
+        /// back-to-front onto a black canvas via `PrintWindow(PW_RENDERFULLCONTENT)`
+        /// (with DWM composition required), painting unapproved windows' frames
+        /// black without ever reading the desktop framebuffer (BOFF-18783 / DR10).
+        /// Approved applications are already trusted by the user's allow list
+        /// for their own window content (spec 13 section 3.1); per-window
+        /// composition ensures unapproved windows, pixels behind transparent
+        /// non-layered DWM glass windows, and transient unapproved windows
+        /// flashing over the desktop never enter the image.
         /// </summary>
         private static int ComposeScopedScreenshot(Graphics graphics, Rectangle screen)
         {
-            // Never certify a scoped screenshot when UI Automation cannot
-            // locate and redact sensitive fields or when DWM composition is off
-            // (PrintWindow with PW_RENDERFULLCONTENT requires DWM composition
-            // to read directly from each window's DWM redirection surface).
             if (uiaError != null)
             {
                 throw new OpException("DESK_OFFLINE",
@@ -1466,7 +1516,7 @@ namespace VibeDeskWindows
             if (Native.DwmIsCompositionEnabled(out dwmEnabled) != 0 || !dwmEnabled)
             {
                 throw new OpException("DESK_OFFLINE",
-                    "scoped screenshots require DWM composition for isolated per-window capture");
+                    "scoped screenshots require DWM composition for per-window capture");
             }
             for (int attempt = 0; ; attempt++)
             {
@@ -1561,7 +1611,28 @@ namespace VibeDeskWindows
                             Rectangle dst = new Rectangle(
                                 clip.Left - screen.Left, clip.Top - screen.Top,
                                 clip.Width, clip.Height);
-                            graphics.DrawImage(bmp, dst, src, GraphicsUnit.Pixel);
+                            Region shape = layer.Shaped ? WindowShapeRegion(layer.Handle, bounds) : null;
+                            if (shape != null)
+                            {
+                                using (shape)
+                                {
+                                    GraphicsState saved = graphics.Save();
+                                    try
+                                    {
+                                        shape.Translate(-screen.Left, -screen.Top);
+                                        graphics.SetClip(shape, CombineMode.Intersect);
+                                        graphics.DrawImage(bmp, dst, src, GraphicsUnit.Pixel);
+                                    }
+                                    finally
+                                    {
+                                        graphics.Restore(saved);
+                                    }
+                                }
+                            }
+                            else
+                            {
+                                graphics.DrawImage(bmp, dst, src, GraphicsUnit.Pixel);
+                            }
                             CapturedWindow cw = new CapturedWindow();
                             cw.Handle = layer.Handle;
                             cw.Pid = layer.Pid;
@@ -2812,6 +2883,8 @@ namespace VibeDeskWindows
             public Rectangle Box;
             public uint Pid;
             public bool InScope;
+            public bool Layered;
+            public bool Shaped;
         }
 
         /// <summary>
@@ -2855,6 +2928,19 @@ namespace VibeDeskWindows
                 layer.Box = FrameOf(window);
                 layer.Pid = window.Pid;
                 layer.InScope = PidInScope(window.Pid);
+                layer.Layered = (Native.ExStyle(window.Handle) & Native.WS_EX_LAYERED) != 0;
+                IntPtr hrgn = Native.CreateRectRgn(0, 0, 0, 0);
+                if (hrgn != IntPtr.Zero)
+                {
+                    try
+                    {
+                        layer.Shaped = Native.GetWindowRgn(window.Handle, hrgn) != 0;
+                    }
+                    finally
+                    {
+                        Native.DeleteObject(hrgn);
+                    }
+                }
                 layers.Add(layer);
             }
             return layers;
@@ -6480,20 +6566,18 @@ namespace VibeDeskWindows
                 }
                 return;
             }
+            // For live HWNDs, only invalidate when the event affects the
+            // watched window's hierarchy (or a child that belonged to it when
+            // capture started); unrelated desktop window trees are ignored.
             IntPtr root = Native.GetAncestor(hwnd, Native.GA_ROOT);
-            if (eventType == Native.EVENT_OBJECT_PARENTCHANGE)
+            bool inWatchedTree = (root == watchedRootHandle) || watchedInitialChildren.Contains(hwnd);
+            if (!inWatchedTree)
             {
-                if (root == watchedRootHandle || watchedInitialChildren.Contains(hwnd))
-                {
-                    Interlocked.Exchange(ref sawChildWindowEvent, 1);
-                }
                 return;
             }
-            bool isChild = eventType == Native.EVENT_OBJECT_LOCATIONCHANGE
-                ? (root == watchedRootHandle)
-                : ((root == watchedRootHandle) || ((Native.Style(hwnd) & Native.WS_CHILD) != 0));
-            if (!isChild)
+            if (eventType == Native.EVENT_OBJECT_PARENTCHANGE)
             {
+                Interlocked.Exchange(ref sawChildWindowEvent, 1);
                 return;
             }
             uint pid;
