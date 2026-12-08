@@ -461,7 +461,11 @@ export class WindowsDeskBackend implements DeskBackend {
         }
       },
       delete: async (target, opts) => {
-        const helper = await this.ensureHelper();
+        // Allow credential cleanup to reuse an already-live helper while
+        // `close()` is draining in-flight RDP sessions (before helper teardown).
+        const helper = this.helper?.alive
+          ? this.helper
+          : await this.ensureHelper();
         await helper.request("cred_delete", { target }, opts?.signal);
         return true;
       },
@@ -737,19 +741,22 @@ export class WindowsDeskBackend implements DeskBackend {
     return sanitizeViewing(this.viewing);
   }
 
-  /** Stop the helper and close any active RDP sessions. Safe to call twice; later actions are refused. */
+  /** Stop active RDP sessions first (allowing live helper `cred_delete`), then stop the helper. Safe to call twice; later actions are refused. */
   async close(): Promise<void> {
     this.closed = true;
     const starting = this.starting;
     this.starting = null;
-    this.helper?.kill();
-    this.helper = null;
-    await this.rdp.close();
-    if (starting) {
-      try {
-        (await starting).kill();
-      } catch {
-        /* it never started */
+    try {
+      await this.rdp.close();
+    } finally {
+      this.helper?.kill();
+      this.helper = null;
+      if (starting) {
+        try {
+          (await starting).kill();
+        } catch {
+          /* it never started */
+        }
       }
     }
   }

@@ -586,6 +586,8 @@ describe("RDP input validation and SSRF defenses (P5-19e)", () => {
     expect(content).toContain("prompt for credentials:i:0\r\n");
     expect(content).toContain("authentication level:i:1\r\n");
     expect(content).toContain("enablecredsspsupport:i:1\r\n");
+    expect(content).toContain("gatewayusagemethod:i:0\r\n");
+    expect(content).toContain("gatewayprofileusagemethod:i:1\r\n");
     expect(content).toContain("redirectdrives:i:0\r\n");
     expect(content).toContain("redirectwebauthn:i:0\r\n");
     expect(content).toContain("redirectclipboard:i:0\r\n");
@@ -1302,7 +1304,7 @@ describe("RdpSessionManager lifecycle and AP3 security invariants", () => {
 
   test("startup sweepStale() cleans stale .rdp files and cmdkey targets from prior crashes (AP3)", async () => {
     const tempRoot = trackedTempDir("rdp-sweep-");
-    // Simulate crashed session 1 with valid cleanup marker and .rdp file.
+    // Simulate crashed session 1 with valid cleanup marker (hasCredential: true) and .rdp file.
     const stale1 = join(tempRoot, "rdp-1111222233334444");
     mkdirSync(stale1, { recursive: true });
     writeFileSync(
@@ -1310,12 +1312,24 @@ describe("RdpSessionManager lifecycle and AP3 security invariants", () => {
       JSON.stringify({
         sessionId: "rdp-1111222233334444",
         target: "TERMSRV/stale.corp.example",
+        hasCredential: true,
         createdAt: "2026-12-07T00:00:00.000Z",
       }),
     );
     writeFileSync(
       join(stale1, "rdp-1111222233334444.rdp"),
       "full address:s:stale.corp.example:3389\r\n",
+    );
+
+    // Simulate legacy marker WITHOUT hasCredential: true (must NOT authorize credential deletion!).
+    const staleLegacy = join(tempRoot, "rdp-3333444455556666");
+    mkdirSync(staleLegacy, { recursive: true });
+    writeFileSync(
+      join(staleLegacy, "cleanup.json"),
+      JSON.stringify({
+        sessionId: "rdp-3333444455556666",
+        target: "TERMSRV/legacy.corp.example",
+      }),
     );
 
     // Simulate crashed session 2 with corrupt cleanup marker (must still wipe .rdp and report warning).
@@ -1327,12 +1341,12 @@ describe("RdpSessionManager lifecycle and AP3 security invariants", () => {
       "full address:s:other.corp.example:3389\r\n",
     );
 
-    // Simulate crashed session 3 with unsafe/tampered target in marker (must NOT invoke cmdkey on it!).
+    // Simulate crashed session 3 with unsafe/tampered target in marker (must NOT invoke cred delete on it!).
     const stale3 = join(tempRoot, "rdp-9999aaaabbbbcccc");
     mkdirSync(stale3, { recursive: true });
     writeFileSync(
       join(stale3, "cleanup.json"),
-      JSON.stringify({ target: "TERMSRV/bad;calc" }),
+      JSON.stringify({ target: "TERMSRV/bad;calc", hasCredential: true }),
     );
 
     // Unrelated directory must not be touched.
@@ -1348,11 +1362,12 @@ describe("RdpSessionManager lifecycle and AP3 security invariants", () => {
     });
 
     const swept = await manager.sweepStale();
-    expect(swept.cleanedSessions).toBe(3);
+    expect(swept.cleanedSessions).toBe(4);
     expect(swept.deletedTargets).toBe(1);
     expect(swept.deletedFiles).toBe(2);
     expect(swept.errors).toHaveLength(1);
     expect(existsSync(stale1)).toBe(false);
+    expect(existsSync(staleLegacy)).toBe(false);
     expect(existsSync(stale2)).toBe(false);
     expect(existsSync(stale3)).toBe(false);
     expect(existsSync(unrelated)).toBe(true);
@@ -1572,7 +1587,10 @@ describe("RdpSessionManager lifecycle and AP3 security invariants", () => {
     mkdirSync(staleDir, { recursive: true });
     writeFileSync(
       join(staleDir, "cleanup.json"),
-      JSON.stringify({ target: "TERMSRV/throw.corp.example" }),
+      JSON.stringify({
+        target: "TERMSRV/throw.corp.example",
+        hasCredential: true,
+      }),
     );
     writeFileSync(
       join(staleDir, "rdp-fedcba0987654321.rdp"),
@@ -1678,10 +1696,11 @@ describe("RdpSessionManager lifecycle and AP3 security invariants", () => {
       password: CANARY_SECRET,
     });
 
-    // Wait until sessionDir, cleanup.json and .rdp are on disk and credential staging is in-flight.
+    // Wait until sessionDir and .rdp are on disk and credential staging is in-flight.
+    // cleanup.json is written ONLY AFTER staging succeeds, so it does not exist yet.
     await stageStarted;
     const sessionDir = join(tempRoot, "rdp-1111111122222222");
-    expect(existsSync(join(sessionDir, "cleanup.json"))).toBe(true);
+    expect(existsSync(join(sessionDir, "cleanup.json"))).toBe(false);
     expect(existsSync(join(sessionDir, "rdp-1111111122222222.rdp"))).toBe(true);
     expect(manager.activeSessionCount).toBe(0);
 
@@ -1691,7 +1710,10 @@ describe("RdpSessionManager lifecycle and AP3 security invariants", () => {
     mkdirSync(otherStale, { recursive: true });
     writeFileSync(
       join(otherStale, "cleanup.json"),
-      JSON.stringify({ target: "TERMSRV/RDP.CORP.EXAMPLE" }),
+      JSON.stringify({
+        target: "TERMSRV/RDP.CORP.EXAMPLE",
+        hasCredential: true,
+      }),
     );
 
     // Concurrent sweepStale() MUST skip both the in-flight session and the stale dir sharing the active target.
@@ -1702,7 +1724,6 @@ describe("RdpSessionManager lifecycle and AP3 security invariants", () => {
       deletedFiles: 0,
       errors: [],
     });
-    expect(existsSync(join(sessionDir, "cleanup.json"))).toBe(true);
     expect(existsSync(join(sessionDir, "rdp-1111111122222222.rdp"))).toBe(true);
     expect(existsSync(join(otherStale, "cleanup.json"))).toBe(true);
     expect(base.credOps.some((c) => c.op === "delete")).toBe(false);
@@ -2182,6 +2203,35 @@ describe("Codex security audit hardening (BOFF-19434: H1, H2, M4, M5, M6, L7)", 
     expect(canonicalizeCmdkeyTarget("TERMSRV/RDP.CORP.EXAMPLE")).toBe(
       "TERMSRV/rdp.corp.example",
     );
+
+    // Concurrent abort/kill firing while stage() reports CREDENTIAL_EXISTS MUST
+    // STILL propagate CREDENTIAL_EXISTS first and NEVER delete the pre-existing entry.
+    const abortController = new AbortController();
+    const fakeRace = createFakeRunner({
+      onCredStage: async () => {
+        abortController.abort();
+        throw existsErr;
+      },
+    });
+    const raceManager = new RdpSessionManager({
+      tempRootDir: trackedTempDir("rdp-m4-exists-abort-"),
+      platform: "win32",
+      env: { SystemRoot: "C:\\Windows" },
+      runner: fakeRace.runner,
+      dnsResolver: defaultTestDnsResolver,
+      generateSessionId: () => "rdp-4444555566668888",
+    });
+    await expect(
+      raceManager.connect(
+        {
+          host: "rdp.corp.example",
+          username: "rpabot",
+          password: CANARY_SECRET,
+        },
+        { signal: abortController.signal },
+      ),
+    ).rejects.toMatchObject({ code: "CREDENTIAL_FAILED" });
+    expect(fakeRace.credOps.filter((c) => c.op === "delete")).toHaveLength(0);
   });
 
   test("M5: sweepStale aborts without touching files when root ACL validation fails and rejects hard links in session dir", async () => {
@@ -2191,7 +2241,10 @@ describe("Codex security audit hardening (BOFF-19434: H1, H2, M4, M5, M6, L7)", 
     mkdirSync(staleDir, { recursive: true });
     writeFileSync(
       join(staleDir, "cleanup.json"),
-      JSON.stringify({ target: "TERMSRV/stale.corp.example" }),
+      JSON.stringify({
+        target: "TERMSRV/stale.corp.example",
+        hasCredential: true,
+      }),
     );
     writeFileSync(
       join(staleDir, "rdp-777788889999aaaa.rdp"),
@@ -2329,7 +2382,10 @@ describe("desk-windows plugin RDP wiring (P5-19e)", () => {
     mkdirSync(staleDir, { recursive: true });
     writeFileSync(
       join(staleDir, "cleanup.json"),
-      JSON.stringify({ target: "TERMSRV/crashed.corp.example" }),
+      JSON.stringify({
+        target: "TERMSRV/crashed.corp.example",
+        hasCredential: true,
+      }),
     );
     writeFileSync(
       join(staleDir, "rdp-deadbeefcafebabe.rdp"),
@@ -2361,14 +2417,18 @@ describe("desk-windows plugin RDP wiring (P5-19e)", () => {
       lines.some((l) => l.message.includes("RDP startup sweep removed 1")),
     ).toBe(true);
 
-    // Service registered without adding a second desk provider.
+    // Service registered without adding a second desk provider, and omits
+    // `releaseKillSwitch()` so service callers cannot bypass desk authority.
     expect(providers).toHaveLength(1);
     const rdpService = services.find(
       (s) => s.plugin === "desk-windows" && s.name === "rdp",
     );
     expect(rdpService).toBeDefined();
     const desk = providers[0]!.provider as WindowsDeskBackend;
-    expect(rdpService?.service).toBe(desk.rdp);
+    const svc = rdpService?.service as Record<string, unknown>;
+    expect(typeof svc["connect"]).toBe("function");
+    expect(typeof svc["act"]).toBe("function");
+    expect("releaseKillSwitch" in svc).toBe(false);
 
     // Config desk-windows.rdp-allowed-hosts is enforced.
     await expect(
@@ -2473,5 +2533,78 @@ describe("desk-windows plugin RDP wiring (P5-19e)", () => {
       }),
     ).rejects.toMatchObject({ code: "CREDENTIAL_FAILED" });
     await plugin2.onServerStop?.({ reason: "shutdown" });
+  });
+
+  test("desk.close() during in-flight passworded rdp.connect() drains cred_delete over live helper before killing helper", async () => {
+    const { host, providers } = fakeHost();
+    const prof = profile();
+    cleanupDirs.push(prof.dataDir);
+
+    const helperOps: Array<{ op: string; target?: unknown }> = [];
+    const baseStarter = fakeStarter();
+    let spawnedResolve!: () => void;
+    const spawnedPromise = new Promise<void>((resolve) => {
+      spawnedResolve = resolve;
+    });
+
+    const fake = createFakeRunner({
+      omitCredentials: true,
+      onSpawn: () => {
+        spawnedResolve();
+      },
+    });
+    const sessionId = "rdp-1212121234343434";
+    const plugin = createDeskWindowsPlugin({
+      platform: "win32",
+      start: async (opts) => {
+        const helper = await baseStarter(opts);
+        const origRequest = helper.request.bind(helper);
+        helper.request = async (op, args, signal) => {
+          helperOps.push({
+            op,
+            ...(args && "target" in args ? { target: args["target"] } : {}),
+          });
+          return origRequest(op, args, signal);
+        };
+        return helper;
+      },
+      env: { SystemRoot: "C:\\Windows" },
+      rdp: {
+        runner: fake.runner,
+        dnsResolver: defaultTestDnsResolver,
+        launchGraceMs: 500,
+        generateSessionId: () => sessionId,
+      },
+    })(prof);
+
+    await plugin.onServerStart?.({}, host);
+    const desk = providers[0]!.provider as WindowsDeskBackend;
+
+    const connectPromise = desk.rdp.connect({
+      host: "shutdown-drain.corp.example",
+      username: "rpabot",
+      password: CANARY_SECRET,
+    });
+    await spawnedPromise;
+
+    // Close the desk backend while connect() is still in waitLaunchGrace.
+    // `close()` must drain `this.rdp.close()` BEFORE killing `this.helper` so
+    // `cred_delete` succeeds over the live helper and cleans up sessionDir.
+    await desk.close();
+    await expect(connectPromise).rejects.toMatchObject({ code: "STOPPED" });
+
+    expect(helperOps).toContainEqual({
+      op: "cred_write",
+      target: "TERMSRV/shutdown-drain.corp.example",
+    });
+    expect(helperOps).toContainEqual({
+      op: "cred_delete",
+      target: "TERMSRV/shutdown-drain.corp.example",
+    });
+    expect(existsSync(join(prof.dataDir, "rdp-sessions", sessionId))).toBe(
+      false,
+    );
+    expect(desk.rdp.activeSessionCount).toBe(0);
+    await plugin.onServerStop?.({ reason: "shutdown" });
   });
 });
