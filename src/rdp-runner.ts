@@ -10,6 +10,7 @@
 import { execFile, spawn } from "node:child_process";
 import { constants } from "node:fs";
 import { lstat, mkdir, open, readdir, rm, unlink } from "node:fs/promises";
+import { dirname } from "node:path";
 import { promisify } from "node:util";
 
 import { defaultTaskkill } from "./env.js";
@@ -24,7 +25,26 @@ const MAX_REGULAR_FILE_BYTES = 64 * 1024;
 
 /** Filesystem entry kind determined without following symlinks/reparse points. */
 export type RdpEntryKind =
-  "directory" | "file" | "symlink" | "other" | "missing";
+  "directory" | "file" | "symlink" | "hardlink" | "other" | "missing";
+
+/**
+ * Native credential stager interface (H2 / BOFF-19434).
+ *
+ * Implementations stage and delete temporary `TERMSRV/<host>` Windows
+ * Credential Manager entries over private IPC (e.g., `DeskWindowsHelper.cs`
+ * calling Win32 `CredWriteW`/`CredDeleteW` over stdin JSON) and MUST NEVER
+ * pass passwords in process command-line arguments or environment variables.
+ */
+export interface CredentialStager {
+  stage(
+    target: string,
+    username: string,
+    password: string,
+    options?: { signal?: AbortSignal },
+  ): Promise<void>;
+
+  delete(target: string, options?: { signal?: AbortSignal }): Promise<boolean>;
+}
 
 /** Result of running a short-lived command via argv array. */
 export interface RdpCommandResult {
@@ -71,6 +91,9 @@ export interface RdpCommandRunner {
 
   /** Terminate an active RDP client process tree by PID. */
   killProcess(pid: number, env: Record<string, string>): Promise<void>;
+
+  /** Optional native credential stager (never passes secrets via argv or env). */
+  readonly credentials?: CredentialStager;
 }
 
 /**
@@ -203,15 +226,33 @@ export const defaultRdpCommandRunner: RdpCommandRunner = {
             windowsHide: true,
           },
         );
-      } catch {
-        /* process tree already exited */
+      } catch (err) {
+        const record = err as {
+          code?: number | string;
+          stderr?: string | Buffer;
+          stdout?: string | Buffer;
+        };
+        const output =
+          `${String(record.stderr ?? "")} ${String(record.stdout ?? "")}`.toLowerCase();
+        // Exit code 128 ("not found") means the process already exited.
+        if (
+          record.code === 128 ||
+          output.includes("not found") ||
+          output.includes("no running instance")
+        ) {
+          return;
+        }
+        throw err;
       }
       return;
     }
     try {
       process.kill(pid, "SIGTERM");
-    } catch {
-      /* process already exited */
+    } catch (err) {
+      if (errnoOf(err) === "ESRCH") {
+        return;
+      }
+      throw err;
     }
   },
 };
@@ -237,10 +278,24 @@ export const defaultRdpFileSystem: RdpFileSystem = {
   },
 
   async writeFileExclusive(filePath: string, content: string): Promise<void> {
+    const parentInfo = await lstat(dirname(filePath));
+    if (parentInfo.isSymbolicLink() || !parentInfo.isDirectory()) {
+      throw Object.assign(
+        new Error("Refused to write inside symlink or non-directory parent"),
+        { code: "ELOOP" },
+      );
+    }
     const flags =
       constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | NO_FOLLOW;
     const handle = await open(filePath, flags, 0o600);
     try {
+      const fdInfo = await handle.stat();
+      if (!fdInfo.isFile() || fdInfo.nlink > 1) {
+        throw Object.assign(
+          new Error("Refused to write to symlink or hard-linked file"),
+          { code: "EPERM" },
+        );
+      }
       await handle.writeFile(Buffer.from(content, "utf8"));
     } finally {
       await handle.close();
@@ -256,18 +311,43 @@ export const defaultRdpFileSystem: RdpFileSystem = {
       throw err;
     }
 
-    // Never follow symlinks when wiping; unlink the link itself.
+    // Refuse symlinks and hard links (nlink > 1) without following, overwriting,
+    // or deleting out-of-tree targets (M5 / BOFF-19434).
     if (info.isSymbolicLink()) {
-      await unlink(filePath);
-      return true;
+      throw Object.assign(
+        new Error("Refused to delete symlink in RDP private root"),
+        { code: "ELOOP" },
+      );
+    }
+    if (!info.isFile()) {
+      throw Object.assign(
+        new Error("Refused to delete non-regular file in RDP private root"),
+        { code: "EPERM" },
+      );
+    }
+    if (info.nlink > 1) {
+      throw Object.assign(
+        new Error(
+          "Refused to overwrite or delete hard-linked file in RDP private root",
+        ),
+        { code: "EPERM" },
+      );
     }
 
-    if (info.isFile() && info.size > 0) {
+    if (info.size > 0) {
       let handle;
+      let unsafeLinkError: Error | null = null;
       try {
         handle = await open(filePath, constants.O_WRONLY | NO_FOLLOW);
         const fdInfo = await handle.stat();
-        if (fdInfo.isFile() && fdInfo.size > 0) {
+        if (!fdInfo.isFile() || fdInfo.nlink > 1) {
+          unsafeLinkError = Object.assign(
+            new Error(
+              "Refused to overwrite hard-linked or non-regular file in RDP private root",
+            ),
+            { code: "EPERM" },
+          );
+        } else if (fdInfo.size > 0) {
           const zeros = Buffer.alloc(Math.min(fdInfo.size, 64 * 1024), 0);
           let written = 0;
           while (written < fdInfo.size) {
@@ -286,10 +366,21 @@ export const defaultRdpFileSystem: RdpFileSystem = {
           }
           await handle.datasync();
         }
-      } catch {
-        /* still proceed to unlink even if overwrite could not finish */
+      } catch (err) {
+        if (errnoOf(err) === "ELOOP") {
+          unsafeLinkError =
+            err instanceof Error
+              ? err
+              : Object.assign(new Error("Refused symlink open"), {
+                  code: "ELOOP",
+                });
+        }
+        /* otherwise still proceed to unlink even if overwrite could not finish */
       } finally {
         await handle?.close();
+      }
+      if (unsafeLinkError) {
+        throw unsafeLinkError;
       }
     }
 
@@ -324,7 +415,7 @@ export const defaultRdpFileSystem: RdpFileSystem = {
       const info = await lstat(targetPath);
       if (info.isSymbolicLink()) return "symlink";
       if (info.isDirectory()) return "directory";
-      if (info.isFile()) return "file";
+      if (info.isFile()) return info.nlink > 1 ? "hardlink" : "file";
       return "other";
     } catch (err) {
       const code = errnoOf(err);
@@ -356,14 +447,12 @@ export const defaultRdpFileSystem: RdpFileSystem = {
   },
 
   async readRegularFile(filePath: string): Promise<string | null> {
-    if (NO_FOLLOW === 0) {
-      try {
-        const pre = await lstat(filePath);
-        if (pre.isSymbolicLink() || !pre.isFile()) return null;
-      } catch (err) {
-        if (errnoOf(err) === "ENOENT") return null;
-        throw err;
-      }
+    try {
+      const pre = await lstat(filePath);
+      if (pre.isSymbolicLink() || !pre.isFile() || pre.nlink > 1) return null;
+    } catch (err) {
+      if (errnoOf(err) === "ENOENT") return null;
+      throw err;
     }
 
     let handle;
@@ -384,7 +473,11 @@ export const defaultRdpFileSystem: RdpFileSystem = {
 
     try {
       const info = await handle.stat();
-      if (!info.isFile() || info.size > MAX_REGULAR_FILE_BYTES) {
+      if (
+        !info.isFile() ||
+        info.nlink > 1 ||
+        info.size > MAX_REGULAR_FILE_BYTES
+      ) {
         return null;
       }
       const chunks: Buffer[] = [];

@@ -178,7 +178,7 @@ export function createDeskWindowsPlugin(
           // The person's input goes to the desk meta through the backend's
           // onUserInput hook (S-16567), never here.
           if (event.event !== "kill") return;
-          void backend?.rdp.disconnectAll("kill_switch");
+          void backend?.rdp.kill(`windows-${event.source}`);
           const kill = host.serviceRegistry?.getService?.<DeskKillService>(
             "desk",
             "kill",
@@ -340,6 +340,7 @@ export {
   type RemoteDesktopUiElement,
 } from "./rdp.js";
 export {
+  type CredentialStager,
   defaultRdpCommandRunner,
   defaultRdpFileSystem,
   parseWhoamiSid,
@@ -351,6 +352,9 @@ export {
 } from "./rdp-runner.js";
 export {
   buildRdpFileContent,
+  canonicalizeCmdkeyTarget,
+  classifyHost,
+  defaultRdpDnsResolver,
   formatCmdkeyTarget,
   hasUnsafeControlChars,
   isSafeCmdkeyTarget,
@@ -360,14 +364,17 @@ export {
   RDP_DEFAULTS,
   RDP_ERROR_CODES,
   type RdpAllowedHostEntry,
+  type RdpDnsResolver,
   RdpError,
   type RdpErrorCode,
   type RdpFileSpec,
   type RdpHostCheck,
   type RdpHostTarget,
   type RdpHostValidationOptions,
+  type RdpResolvedAddress,
   rdpHostAllowed,
   redactSecrets,
+  resolveAndValidateRdpHost,
   type ValidatedRdpHost,
   validateRdpDimensions,
   validateRdpDomain,

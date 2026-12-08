@@ -17,6 +17,7 @@
  *   device redirection and bitmap persistence, and require NLA/CredSSP server
  *   authentication (`authentication level:i:1`, `enablecredsspsupport:i:1`).
  */
+import { lookup } from "node:dns/promises";
 import { isIP } from "node:net";
 
 /** Machine-readable error codes for the Remote Desktop pack. */
@@ -84,6 +85,28 @@ export interface ValidatedRdpHost {
   /** True when `host` is an IPv6 literal. */
   isIpv6: boolean;
 }
+
+/** One resolved IP address returned by DNS lookup. */
+export interface RdpResolvedAddress {
+  address: string;
+  family: 4 | 6;
+}
+
+/** Injectable DNS resolver for pre-connect host verification (H1 / BOFF-19434). */
+export type RdpDnsResolver = (
+  host: string,
+) => Promise<readonly RdpResolvedAddress[]>;
+
+/** Default DNS resolver using `dns.lookup(host, { all: true })`. */
+export const defaultRdpDnsResolver: RdpDnsResolver = async (
+  host: string,
+): Promise<readonly RdpResolvedAddress[]> => {
+  const records = await lookup(host, { all: true, verbatim: true });
+  return records.map((record) => ({
+    address: record.address,
+    family: record.family === 6 ? 6 : 4,
+  }));
+};
 
 /** True when `value` contains any control, line-break or invisible bidi/format character. */
 export function hasUnsafeControlChars(value: string): boolean {
@@ -442,6 +465,96 @@ export function validateRdpHost(
   return { host: lower, isIpv6: false };
 }
 
+/**
+ * Classify a literal IPv4/IPv6 address (including resolved DNS answers with
+ * optional IPv6 zone suffixes like `fe80::1%12`) or hostname against the RDP
+ * host policy. Rejects forbidden ranges with `HOST_NOT_ALLOWED`.
+ */
+export function classifyHost(
+  raw: string,
+  options: RdpHostValidationOptions = {},
+): ValidatedRdpHost {
+  if (typeof raw !== "string" || raw.length === 0) {
+    throw new RdpError(
+      "HOST_NOT_ALLOWED",
+      "RDP host resolved to an empty address",
+    );
+  }
+  const stripped = raw.includes("%") ? raw.slice(0, raw.indexOf("%")) : raw;
+  if (stripped.includes(":")) {
+    if (
+      stripped.includes("[") ||
+      stripped.includes("]") ||
+      isIP(stripped) !== 6
+    ) {
+      throw new RdpError(
+        "HOST_NOT_ALLOWED",
+        "RDP host resolved to an invalid IPv6 address",
+      );
+    }
+    checkIpv6Policy(stripped, options);
+    return { host: stripped.toLowerCase(), isIpv6: true };
+  }
+  const lower = stripped.toLowerCase();
+  const octets = parseCanonicalIpv4(lower);
+  if (octets) {
+    checkIpv4Policy(octets, options);
+    return { host: lower, isIpv6: false };
+  }
+  return validateRdpHost(raw, options);
+}
+
+/**
+ * Resolve a validated RDP hostname via DNS (`all: true`) and verify EVERY
+ * returned IPv4/IPv6 address against {@link classifyHost} before launching
+ * `mstsc.exe` (H1 / BOFF-19434). Literal IP addresses bypass DNS and are
+ * returned directly after policy validation.
+ */
+export async function resolveAndValidateRdpHost(
+  validated: ValidatedRdpHost,
+  options: RdpHostValidationOptions & { resolver?: RdpDnsResolver } = {},
+): Promise<readonly RdpResolvedAddress[]> {
+  if (isIP(validated.host) !== 0) {
+    classifyHost(validated.host, options);
+    return [{ address: validated.host, family: validated.isIpv6 ? 6 : 4 }];
+  }
+  const resolver = options.resolver ?? defaultRdpDnsResolver;
+  let records: readonly RdpResolvedAddress[];
+  try {
+    records = await resolver(validated.host);
+  } catch {
+    throw new RdpError(
+      "HOST_NOT_ALLOWED",
+      `RDP host '${validated.host}' could not be resolved`,
+    );
+  }
+  if (!Array.isArray(records) || records.length === 0) {
+    throw new RdpError(
+      "HOST_NOT_ALLOWED",
+      `RDP host '${validated.host}' resolved to no addresses`,
+    );
+  }
+  const verified: RdpResolvedAddress[] = [];
+  for (const record of records) {
+    const rawAddr = typeof record?.address === "string" ? record.address : "";
+    const withoutZone = rawAddr.includes("%")
+      ? rawAddr.slice(0, rawAddr.indexOf("%"))
+      : rawAddr;
+    if (isIP(withoutZone) === 0) {
+      throw new RdpError(
+        "HOST_NOT_ALLOWED",
+        `RDP host '${validated.host}' resolved to a non-IP address`,
+      );
+    }
+    const classified = classifyHost(rawAddr, options);
+    verified.push({
+      address: classified.host,
+      family: classified.isIpv6 ? 6 : 4,
+    });
+  }
+  return verified;
+}
+
 /** Validate an RDP port (default 3389, integer in 1..65535). */
 export function validateRdpPort(port: unknown): number {
   if (port === undefined) return RDP_DEFAULTS.port;
@@ -734,6 +847,7 @@ export function buildRdpFileContent(spec: RdpFileSpec): string {
     "redirectprinters:i:0",
     "redirectcomports:i:0",
     "redirectsmartcards:i:0",
+    "redirectwebauthn:i:0",
     "redirectdrives:i:0",
     "drivestoredirect:s:",
     "devicestoredirect:s:",
@@ -814,6 +928,17 @@ export function isSafeCmdkeyTarget(value: unknown): value is string {
     return false;
   }
   return /^[a-z0-9.:-]+$/i.test(host);
+}
+
+/** Canonicalize a validated `TERMSRV/<host>` target name to lower-case host form. */
+export function canonicalizeCmdkeyTarget(target: string): string {
+  if (!isSafeCmdkeyTarget(target)) {
+    throw new RdpError(
+      "INVALID_INPUT",
+      "Cannot canonicalize invalid credential target",
+    );
+  }
+  return `TERMSRV/${target.slice("TERMSRV/".length).toLowerCase()}`;
 }
 
 /**

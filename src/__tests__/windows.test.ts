@@ -239,18 +239,19 @@ async function startCanaryExe(
   dir: string,
   exeName: string,
   source: string,
+  extraRefs: readonly string[] = [],
 ): Promise<{ ready: Record<string, unknown>; stop: () => void }> {
   const csPath = join(dir, `${exeName}.cs`);
   const exePath = join(dir, `${exeName}.exe`);
   writeFileSync(csPath, source, "utf8");
   const env = deskEnv(process.env);
-  const csc = join(
+  const fwDir = join(
     env["SystemRoot"] ?? "C:\\Windows",
     "Microsoft.NET",
     "Framework64",
     "v4.0.30319",
-    "csc.exe",
   );
+  const csc = join(fwDir, "csc.exe");
   const compiled = spawnSync(
     csc,
     [
@@ -258,6 +259,7 @@ async function startCanaryExe(
       "/target:exe",
       "/r:System.Windows.Forms.dll",
       "/r:System.Drawing.dll",
+      ...extraRefs.map((ref) => `/r:${join(fwDir, ref)}`),
       `/out:${exePath}`,
       csPath,
     ],
@@ -1646,6 +1648,190 @@ public static class Program {
       expect(sawApprovedPixels).toBe(true);
     } finally {
       flasher.stop();
+    }
+  }, 120_000);
+
+  test("native Win32 CredWriteW/CredDeleteW stages and deletes RDP credentials over stdin JSON without overwriting existing entries (H2 / M4 / BOFF-19434)", async () => {
+    const helper = await (
+      desk as unknown as {
+        ensureHelper(): Promise<{
+          request(
+            op: string,
+            args?: Record<string, unknown>,
+          ): Promise<Record<string, unknown>>;
+        }>;
+      }
+    ).ensureHelper();
+    const target = `TERMSRV/vibe-test-${Date.now()}.invalid`;
+    try {
+      // Ensure clean slate (idempotent delete when absent).
+      const clean = await helper.request("cred_delete", { target });
+      expect(clean["notFound"]).toBe(true);
+
+      // Stage credential via native CredWriteW (never argv or env).
+      const staged = await helper.request("cred_write", {
+        target,
+        username: "CORP\\rpabot",
+        password: "Win32CredWrite!Test#2026",
+      });
+      expect(staged["staged"]).toBe(true);
+      expect(staged["exists"]).toBe(false);
+
+      // M4: second write to the same target must refuse to overwrite existing entry.
+      const dup = await helper.request("cred_write", {
+        target,
+        username: "CORP\\other",
+        password: "OtherPassword!2026",
+      });
+      expect(dup["staged"]).toBe(false);
+      expect(dup["exists"]).toBe(true);
+
+      // Delete staged credential via native CredDeleteW.
+      const deleted = await helper.request("cred_delete", { target });
+      expect(deleted["deleted"]).toBe(true);
+
+      // Second delete is idempotent.
+      const again = await helper.request("cred_delete", { target });
+      expect(again["notFound"]).toBe(true);
+    } finally {
+      await helper.request("cred_delete", { target }).catch(() => undefined);
+    }
+  }, 60_000);
+
+  test("scoped screenshot blacks out affected window when UIA secret field reports empty bounds (M3 / BOFF-19434)", async () => {
+    const screenInfo = await desk.connect();
+    const dir = tempDir("desk-unmaskable-secret-");
+    const app = await startCanaryExe(
+      dir,
+      "unmaskable_secret_app",
+      `using System;
+using System.Drawing;
+using System.Runtime.InteropServices;
+using System.Windows;
+using System.Windows.Automation;
+using System.Windows.Automation.Provider;
+using System.Windows.Forms;
+public class EmptyBoundsSecretChild : IRawElementProviderFragment {
+    private readonly IRawElementProviderFragmentRoot root;
+    public EmptyBoundsSecretChild(IRawElementProviderFragmentRoot root) { this.root = root; }
+    public ProviderOptions ProviderOptions { get { return ProviderOptions.ServerSideProvider; } }
+    public IRawElementProviderSimple HostRawElementProvider { get { return null; } }
+    public object GetPatternProvider(int patternId) { return null; }
+    public object GetPropertyValue(int propertyId) {
+        if (propertyId == AutomationElementIdentifiers.ControlTypeProperty.Id) return ControlType.Edit.Id;
+        if (propertyId == AutomationElementIdentifiers.NameProperty.Id) return "Secret Password";
+        if (propertyId == AutomationElementIdentifiers.IsPasswordProperty.Id) return true;
+        if (propertyId == AutomationElementIdentifiers.IsOffscreenProperty.Id) return false;
+        if (propertyId == AutomationElementIdentifiers.IsControlElementProperty.Id) return true;
+        if (propertyId == AutomationElementIdentifiers.IsContentElementProperty.Id) return true;
+        return null;
+    }
+    public Rect BoundingRectangle { get { return Rect.Empty; } }
+    public IRawElementProviderFragmentRoot FragmentRoot { get { return root; } }
+    public IRawElementProviderSimple[] GetEmbeddedFragmentRoots() { return null; }
+    public int[] GetRuntimeId() { return new int[] { AutomationInteropProvider.AppendRuntimeId, 1 }; }
+    public IRawElementProviderFragment Navigate(NavigateDirection direction) {
+        return direction == NavigateDirection.Parent ? root : null;
+    }
+    public void SetFocus() {}
+}
+public class EmptyBoundsSecretRoot : IRawElementProviderFragmentRoot {
+    private readonly IntPtr hwnd;
+    private readonly EmptyBoundsSecretChild child;
+    public EmptyBoundsSecretRoot(IntPtr hwnd) {
+        this.hwnd = hwnd;
+        this.child = new EmptyBoundsSecretChild(this);
+    }
+    public ProviderOptions ProviderOptions { get { return ProviderOptions.ServerSideProvider; } }
+    public IRawElementProviderSimple HostRawElementProvider {
+        get { return AutomationInteropProvider.HostProviderFromHandle(hwnd); }
+    }
+    public object GetPatternProvider(int patternId) { return null; }
+    public object GetPropertyValue(int propertyId) {
+        if (propertyId == AutomationElementIdentifiers.ControlTypeProperty.Id) return ControlType.Pane.Id;
+        if (propertyId == AutomationElementIdentifiers.IsControlElementProperty.Id) return true;
+        if (propertyId == AutomationElementIdentifiers.IsContentElementProperty.Id) return true;
+        return null;
+    }
+    public Rect BoundingRectangle { get { return Rect.Empty; } }
+    public IRawElementProviderFragmentRoot FragmentRoot { get { return this; } }
+    public IRawElementProviderSimple[] GetEmbeddedFragmentRoots() { return null; }
+    public int[] GetRuntimeId() { return null; }
+    public IRawElementProviderFragment Navigate(NavigateDirection direction) {
+        if (direction == NavigateDirection.FirstChild || direction == NavigateDirection.LastChild) return child;
+        return null;
+    }
+    public void SetFocus() {}
+    public IRawElementProviderFragment ElementProviderFromPoint(double x, double y) { return null; }
+    public IRawElementProviderFragment GetFocus() { return null; }
+}
+public class EmptyBoundsSecretControl : Control {
+    private const int WM_GETOBJECT = 0x003D;
+    private EmptyBoundsSecretRoot provider;
+    protected override void WndProc(ref Message m) {
+        if (m.Msg == WM_GETOBJECT && (int)m.LParam == AutomationInteropProvider.RootObjectId) {
+            if (provider == null) provider = new EmptyBoundsSecretRoot(this.Handle);
+            m.Result = AutomationInteropProvider.ReturnRawElementProvider(this.Handle, m.WParam, m.LParam, provider);
+            return;
+        }
+        base.WndProc(ref m);
+    }
+}
+public static class Program {
+    [DllImport("user32.dll")]
+    private static extern bool SetProcessDPIAware();
+    [DllImport("user32.dll")]
+    private static extern bool SetProcessDpiAwarenessContext(IntPtr value);
+    [STAThread]
+    public static void Main() {
+        try { if (!SetProcessDpiAwarenessContext(new IntPtr(-4))) SetProcessDPIAware(); }
+        catch (EntryPointNotFoundException) { SetProcessDPIAware(); }
+        Form f = new Form();
+        f.Text = "Unmaskable Secret Canary";
+        f.StartPosition = FormStartPosition.Manual;
+        f.Location = new System.Drawing.Point(120, 120);
+        f.Size = new System.Drawing.Size(360, 220);
+        f.BackColor = Color.FromArgb(255, 0, 255);
+        f.TopMost = true;
+        EmptyBoundsSecretControl box = new EmptyBoundsSecretControl();
+        box.Location = new System.Drawing.Point(20, 20);
+        box.Size = new System.Drawing.Size(200, 30);
+        box.BackColor = Color.FromArgb(255, 0, 255);
+        f.Controls.Add(box);
+        f.Shown += delegate {
+            Console.WriteLine("{\\"event\\":\\"ready\\",\\"left\\":" + f.Left + ",\\"top\\":" + f.Top + ",\\"width\\":" + f.Width + ",\\"height\\":" + f.Height + "}");
+            Console.Out.Flush();
+        };
+        Application.Run(f);
+    }
+}
+`,
+      [
+        "WPF\\UIAutomationProvider.dll",
+        "WPF\\UIAutomationTypes.dll",
+        "WPF\\WindowsBase.dll",
+      ],
+    );
+    try {
+      const appBounds: Bounds = {
+        x: Math.max(0, Number(app.ready["left"]) - screenInfo.left),
+        y: Math.max(0, Number(app.ready["top"]) - screenInfo.top),
+        width: Number(app.ready["width"]),
+        height: Number(app.ready["height"]),
+      };
+      // Give the window a brief moment to paint and register with UIA.
+      await Bun.sleep(250);
+      const shot = await run({ type: "screenshot" }, ["unmaskable_secret_app"]);
+      if (!shot.ok) {
+        throw new Error(
+          `scoped screenshot failed: ${JSON.stringify(shot.error)}`,
+        );
+      }
+      // Because the password field reported Rectangle.Empty bounds, the entire
+      // affected window must be blacked out (zero magenta pixels rendered).
+      expect(countMagentaIn(shot.screenshotPng!, appBounds)).toBe(0);
+    } finally {
+      app.stop();
     }
   }, 120_000);
 });
