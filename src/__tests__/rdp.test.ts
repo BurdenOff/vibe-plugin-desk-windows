@@ -2447,5 +2447,31 @@ describe("desk-windows plugin RDP wiring (P5-19e)", () => {
       fake.execs.filter((e) => e.file.endsWith("\\cmdkey.exe")),
     ).toHaveLength(0);
     await plugin.onServerStop?.({ reason: "shutdown" });
+
+    // Also verify helper `exists: true` maps to CREDENTIAL_EXISTS and refuses to overwrite/delete.
+    const { host: host2, providers: providers2 } = fakeHost();
+    const prof2 = profile();
+    cleanupDirs.push(prof2.dataDir);
+    const fake2 = createFakeRunner({ omitCredentials: true });
+    const plugin2 = createDeskWindowsPlugin({
+      platform: "win32",
+      start: fakeStarter("ready", [], { FAKE_CRED_EXISTS: "1" }),
+      env: { SystemRoot: "C:\\Windows" },
+      rdp: {
+        runner: fake2.runner,
+        dnsResolver: defaultTestDnsResolver,
+        launchGraceMs: 5,
+      },
+    })(prof2);
+    await plugin2.onServerStart?.({}, host2);
+    const desk2 = providers2[0]!.provider as WindowsDeskBackend;
+    await expect(
+      desk2.rdp.connect({
+        host: "existing-cred.corp.example",
+        username: "rpabot",
+        password: CANARY_SECRET,
+      }),
+    ).rejects.toMatchObject({ code: "CREDENTIAL_FAILED" });
+    await plugin2.onServerStop?.({ reason: "shutdown" });
   });
 });

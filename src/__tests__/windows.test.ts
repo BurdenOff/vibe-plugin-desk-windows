@@ -239,18 +239,19 @@ async function startCanaryExe(
   dir: string,
   exeName: string,
   source: string,
+  extraRefs: readonly string[] = [],
 ): Promise<{ ready: Record<string, unknown>; stop: () => void }> {
   const csPath = join(dir, `${exeName}.cs`);
   const exePath = join(dir, `${exeName}.exe`);
   writeFileSync(csPath, source, "utf8");
   const env = deskEnv(process.env);
-  const csc = join(
+  const fwDir = join(
     env["SystemRoot"] ?? "C:\\Windows",
     "Microsoft.NET",
     "Framework64",
     "v4.0.30319",
-    "csc.exe",
   );
+  const csc = join(fwDir, "csc.exe");
   const compiled = spawnSync(
     csc,
     [
@@ -258,6 +259,7 @@ async function startCanaryExe(
       "/target:exe",
       "/r:System.Windows.Forms.dll",
       "/r:System.Drawing.dll",
+      ...extraRefs.map((ref) => `/r:${join(fwDir, ref)}`),
       `/out:${exePath}`,
       csPath,
     ],
@@ -1673,20 +1675,16 @@ public static class Program {
         password: "Win32CredWrite!Test#2026",
       });
       expect(staged["staged"]).toBe(true);
+      expect(staged["exists"]).toBe(false);
 
       // M4: second write to the same target must refuse to overwrite existing entry.
-      let dupErr: unknown;
-      try {
-        await helper.request("cred_write", {
-          target,
-          username: "CORP\\other",
-          password: "OtherPassword!2026",
-        });
-      } catch (err) {
-        dupErr = err;
-      }
-      expect(dupErr).toBeDefined();
-      expect((dupErr as { code?: string }).code).toBe("CREDENTIAL_EXISTS");
+      const dup = await helper.request("cred_write", {
+        target,
+        username: "CORP\\other",
+        password: "OtherPassword!2026",
+      });
+      expect(dup["staged"]).toBe(false);
+      expect(dup["exists"]).toBe(true);
 
       // Delete staged credential via native CredDeleteW.
       const deleted = await helper.request("cred_delete", { target });
@@ -1709,19 +1707,41 @@ public static class Program {
       `using System;
 using System.Drawing;
 using System.Runtime.InteropServices;
+using System.Windows;
+using System.Windows.Automation;
+using System.Windows.Automation.Provider;
 using System.Windows.Forms;
-public class EmptyBoundsPasswordBox : TextBox {
-    public EmptyBoundsPasswordBox() {
-        this.UseSystemPasswordChar = true;
+public class EmptyBoundsSecretProvider : IRawElementProviderSimple {
+    private readonly IntPtr hwnd;
+    public EmptyBoundsSecretProvider(IntPtr hwnd) { this.hwnd = hwnd; }
+    public ProviderOptions ProviderOptions {
+        get { return ProviderOptions.ServerSideProvider | ProviderOptions.OverrideProvider; }
     }
-    protected override AccessibleObject CreateAccessibilityInstance() {
-        return new EmptyBoundsAccessibleObject(this);
+    public IRawElementProviderSimple HostRawElementProvider {
+        get { return AutomationInteropProvider.HostProviderFromHandle(hwnd); }
     }
-    private class EmptyBoundsAccessibleObject : ControlAccessibleObject {
-        public EmptyBoundsAccessibleObject(Control owner) : base(owner) {}
-        public override Rectangle Bounds {
-            get { return Rectangle.Empty; }
+    public object GetPatternProvider(int patternId) { return null; }
+    public object GetPropertyValue(int propertyId) {
+        if (propertyId == AutomationElementIdentifiers.ControlTypeProperty.Id) return ControlType.Edit.Id;
+        if (propertyId == AutomationElementIdentifiers.NameProperty.Id) return "Secret Password";
+        if (propertyId == AutomationElementIdentifiers.IsPasswordProperty.Id) return true;
+        if (propertyId == AutomationElementIdentifiers.IsOffscreenProperty.Id) return false;
+        if (propertyId == AutomationElementIdentifiers.IsControlElementProperty.Id) return true;
+        if (propertyId == AutomationElementIdentifiers.IsContentElementProperty.Id) return true;
+        if (propertyId == AutomationElementIdentifiers.BoundingRectangleProperty.Id) return Rect.Empty;
+        return null;
+    }
+}
+public class EmptyBoundsSecretControl : Control {
+    private const int WM_GETOBJECT = 0x003D;
+    private EmptyBoundsSecretProvider provider;
+    protected override void WndProc(ref Message m) {
+        if (m.Msg == WM_GETOBJECT && (int)m.LParam == AutomationInteropProvider.RootObjectId) {
+            if (provider == null) provider = new EmptyBoundsSecretProvider(this.Handle);
+            m.Result = AutomationInteropProvider.ReturnRawElementProvider(this.Handle, m.WParam, m.LParam, provider);
+            return;
         }
+        base.WndProc(ref m);
     }
 }
 public static class Program {
@@ -1736,15 +1756,14 @@ public static class Program {
         Form f = new Form();
         f.Text = "Unmaskable Secret Canary";
         f.StartPosition = FormStartPosition.Manual;
-        f.Location = new Point(120, 120);
-        f.Size = new Size(360, 220);
+        f.Location = new System.Drawing.Point(120, 120);
+        f.Size = new System.Drawing.Size(360, 220);
         f.BackColor = Color.FromArgb(255, 0, 255);
         f.TopMost = true;
-        EmptyBoundsPasswordBox box = new EmptyBoundsPasswordBox();
-        box.AccessibleName = "Secret Password";
-        box.Location = new Point(20, 20);
-        box.Size = new Size(200, 30);
-        box.Text = "PaintedSecret";
+        EmptyBoundsSecretControl box = new EmptyBoundsSecretControl();
+        box.Location = new System.Drawing.Point(20, 20);
+        box.Size = new System.Drawing.Size(200, 30);
+        box.BackColor = Color.FromArgb(255, 0, 255);
         f.Controls.Add(box);
         f.Shown += delegate {
             Console.WriteLine("{\\"event\\":\\"ready\\",\\"left\\":" + f.Left + ",\\"top\\":" + f.Top + ",\\"width\\":" + f.Width + ",\\"height\\":" + f.Height + "}");
@@ -1754,6 +1773,11 @@ public static class Program {
     }
 }
 `,
+      [
+        "WPF\\UIAutomationProvider.dll",
+        "WPF\\UIAutomationTypes.dll",
+        "WPF\\WindowsBase.dll",
+      ],
     );
     try {
       const appBounds: Bounds = {

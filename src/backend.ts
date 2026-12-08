@@ -446,11 +446,19 @@ export class WindowsDeskBackend implements DeskBackend {
     const helperCredentials: CredentialStager = {
       stage: async (target, username, password, opts) => {
         const helper = await this.ensureHelper();
-        await helper.request(
+        const reply = await helper.request(
           "cred_write",
           { target, username, password },
           opts?.signal,
         );
+        if (reply["exists"] === true) {
+          throw Object.assign(
+            new Error(
+              "a Windows Credential Manager entry already exists for this target",
+            ),
+            { code: "CREDENTIAL_EXISTS" },
+          );
+        }
       },
       delete: async (target, opts) => {
         const helper = await this.ensureHelper();

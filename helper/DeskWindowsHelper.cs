@@ -1068,7 +1068,10 @@ namespace VibeDeskWindows
 
         private static Rectangle ToRectangle(System.Windows.Rect rect)
         {
-            if (rect.IsEmpty || double.IsInfinity(rect.Width) || double.IsInfinity(rect.Height))
+            if (rect.IsEmpty
+                || double.IsNaN(rect.Left) || double.IsNaN(rect.Top)
+                || double.IsNaN(rect.Width) || double.IsNaN(rect.Height)
+                || double.IsInfinity(rect.Width) || double.IsInfinity(rect.Height))
             {
                 return Rectangle.Empty;
             }
@@ -3516,7 +3519,10 @@ namespace VibeDeskWindows
                 {
                     Native.CredFree(existingPtr);
                 }
-                throw new OpException("CREDENTIAL_EXISTS", "a Windows Credential Manager entry already exists for this target");
+                Dictionary<string, object> existsReply = new Dictionary<string, object>();
+                existsReply["staged"] = false;
+                existsReply["exists"] = true;
+                return existsReply;
             }
 
             byte[] blobBytes = Encoding.Unicode.GetBytes(password);
@@ -3557,6 +3563,7 @@ namespace VibeDeskWindows
 
             Dictionary<string, object> reply = new Dictionary<string, object>();
             reply["staged"] = true;
+            reply["exists"] = false;
             return reply;
         }
 

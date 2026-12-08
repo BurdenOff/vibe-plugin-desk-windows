@@ -578,7 +578,12 @@ process.stdin.on("data", (chunk: Buffer) => {
         });
         break;
       case "cred_write":
-        write({ id: req.id, ok: true, staged: true });
+        write({
+          id: req.id,
+          ok: true,
+          staged: !process.env.FAKE_CRED_EXISTS,
+          exists: Boolean(process.env.FAKE_CRED_EXISTS),
+        });
         break;
       case "cred_delete":
         write({ id: req.id, ok: true, deleted: true, notFound: false });
