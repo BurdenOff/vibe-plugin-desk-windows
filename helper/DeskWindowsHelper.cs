@@ -440,6 +440,37 @@ namespace VibeDeskWindows
         [DllImport("kernel32.dll", SetLastError = true)]
         public static extern bool SetHandleInformation(IntPtr handle, uint mask, uint flags);
 
+        public const int GWL_STYLE = -16;
+        public const long WS_CHILD = 0x40000000L;
+        public const uint EVENT_OBJECT_CREATE = 0x8000;
+        public const uint EVENT_OBJECT_DESTROY = 0x8001;
+        public const uint EVENT_OBJECT_SHOW = 0x8002;
+        public const uint EVENT_OBJECT_HIDE = 0x8003;
+        public const uint EVENT_OBJECT_PARENTCHANGE = 0x800F;
+        public const uint WINEVENT_OUTOFCONTEXT = 0x0000;
+        public const uint WINEVENT_SKIPOWNPROCESS = 0x0002;
+
+        public delegate void WinEventDelegate(
+            IntPtr hWinEventHook, uint eventType, IntPtr hwnd,
+            int idObject, int idChild, uint dwEventThread, uint dwmsEventTime);
+
+        [DllImport("user32.dll")]
+        public static extern IntPtr SetWinEventHook(
+            uint eventMin, uint eventMax, IntPtr hmodWinEventProc,
+            WinEventDelegate lpfnWinEventProc, uint idProcess, uint idThread, uint dwFlags);
+
+        [DllImport("user32.dll")]
+        public static extern bool UnhookWinEvent(IntPtr hWinEventHook);
+
+        public static long Style(IntPtr hWnd)
+        {
+            if (IntPtr.Size == 8)
+            {
+                return GetWindowLongPtr64(hWnd, GWL_STYLE).ToInt64();
+            }
+            return GetWindowLong32(hWnd, GWL_STYLE);
+        }
+
         public static long ExStyle(IntPtr hWnd)
         {
             if (IntPtr.Size == 8)
@@ -1154,26 +1185,32 @@ namespace VibeDeskWindows
         }
 
         /// <summary>
-        /// Byte-for-byte comparison of two same-size Format32bppRgb bitmaps
-        /// (comparing the RGB channels of every pixel, ignoring unused X byte).
+        /// Byte-for-byte comparison of the specified region of two same-size
+        /// Format32bppRgb bitmaps (comparing RGB channels, ignoring unused X
+        /// byte and any off-screen pixels outside `region`).
         /// </summary>
-        private static bool BitmapsEqualRgb(Bitmap a, Bitmap b)
+        private static bool BitmapsEqualRgb(Bitmap a, Bitmap b, Rectangle region)
         {
             if (a.Width != b.Width || a.Height != b.Height)
             {
                 return false;
             }
-            Rectangle rect = new Rectangle(0, 0, a.Width, a.Height);
+            Rectangle full = new Rectangle(0, 0, a.Width, a.Height);
+            Rectangle rect = Rectangle.Intersect(full, region);
+            if (rect.Width <= 0 || rect.Height <= 0)
+            {
+                return true;
+            }
             BitmapData da = a.LockBits(rect, ImageLockMode.ReadOnly, PixelFormat.Format32bppRgb);
             try
             {
                 BitmapData db = b.LockBits(rect, ImageLockMode.ReadOnly, PixelFormat.Format32bppRgb);
                 try
                 {
-                    int rowBytes = a.Width * 4;
+                    int rowBytes = rect.Width * 4;
                     byte[] rowA = new byte[rowBytes];
                     byte[] rowB = new byte[rowBytes];
-                    for (int y = 0; y < a.Height; y++)
+                    for (int y = 0; y < rect.Height; y++)
                     {
                         Marshal.Copy(new IntPtr(da.Scan0.ToInt64() + (long)y * da.Stride), rowA, 0, rowBytes);
                         Marshal.Copy(new IntPtr(db.Scan0.ToInt64() + (long)y * db.Stride), rowB, 0, rowBytes);
@@ -1248,11 +1285,14 @@ namespace VibeDeskWindows
         /// PrintWindow cannot escape undetected. Never falls back to CopyFromScreen.
         /// </summary>
         private static CaptureOutcome CaptureApprovedWindow(
-            Layer layer, Rectangle screen, out Rectangle capturedBounds, out Rectangle capturedFrame, out Bitmap bitmap)
+            Layer layer, Rectangle screen,
+            out Rectangle capturedBounds, out Rectangle capturedFrame,
+            out Bitmap bitmap, out int maskedSecrets)
         {
             capturedBounds = Rectangle.Empty;
             capturedFrame = Rectangle.Empty;
             bitmap = null;
+            maskedSecrets = 0;
 
             IntPtr proc = Native.OpenProcess(Native.PROCESS_QUERY_LIMITED_INFORMATION, false, layer.Pid);
             if (proc == IntPtr.Zero)
@@ -1292,7 +1332,8 @@ namespace VibeDeskWindows
                 }
                 Rectangle winBefore = Rectangle.FromLTRB(rectBefore.Left, rectBefore.Top, rectBefore.Right, rectBefore.Bottom);
                 Rectangle frameBefore = FrameOfHandle(layer.Handle, winBefore);
-                if (!frameBefore.IntersectsWith(screen))
+                Rectangle visibleClip = Rectangle.Intersect(Rectangle.Intersect(frameBefore, winBefore), screen);
+                if (visibleClip.Width <= 0 || visibleClip.Height <= 0)
                 {
                     return CaptureOutcome.Skipped;
                 }
@@ -1301,38 +1342,40 @@ namespace VibeDeskWindows
                     throw new OpException("DESK_OFFLINE",
                         "approved window is too large to capture with pixel provenance");
                 }
+                Rectangle localVisible = new Rectangle(
+                    visibleClip.Left - winBefore.Left, visibleClip.Top - winBefore.Top,
+                    visibleClip.Width, visibleClip.Height);
 
-                List<Rectangle> foreignBefore = ForeignChildrenOf(layer.Handle, layer.Pid);
-                string foreignKeyBefore = ChildrenKey(foreignBefore);
-
-                Bitmap bmp = new Bitmap(winBefore.Width, winBefore.Height, PixelFormat.Format32bppRgb);
-                bool kept = false;
+                // Monitor child-window creation, visibility, destruction and
+                // reparenting continuously across both PrintWindow captures so
+                // a transient foreign child window cannot appear between scans.
+                StewardControls.StartChildWatch(layer.Handle, layer.Pid);
+                bool childWatchStopped = false;
                 try
                 {
-                    if (!RenderWindowToBitmap(layer.Handle, bmp))
+                    bool unmaskableBefore;
+                    List<Rectangle> foreignBefore = ForeignChildrenOf(layer.Handle, layer.Pid, out unmaskableBefore);
+                    if (unmaskableBefore)
                     {
-                        if (!Native.IsWindow(layer.Handle) || !Native.IsWindowVisible(layer.Handle)
-                            || Native.IsIconic(layer.Handle) || IsCloaked(layer.Handle))
-                        {
-                            return CaptureOutcome.Skipped;
-                        }
-                        throw new OpException("DESK_OFFLINE",
-                            "approved window could not be captured with pixel provenance (PrintWindow failed)");
+                        capturedBounds = winBefore;
+                        capturedFrame = frameBefore;
+                        return CaptureOutcome.Unstable;
                     }
+                    string foreignKeyBefore = ChildrenKey(foreignBefore);
 
-                    // Mid-check foreign children, then take a confirming
-                    // PrintWindow capture and verify RGB equality so a
-                    // transient foreign child that appeared during frame 1 and
-                    // vanished before the mid-check cannot be certified.
-                    List<Rectangle> foreignMid = ForeignChildrenOf(layer.Handle, layer.Pid);
-                    if (ChildrenKey(foreignMid) != foreignKeyBefore)
+                    bool secChangedBefore;
+                    List<Rectangle> secretsBefore = SecretRectanglesForWindow(layer.Handle, out secChangedBefore);
+                    if (secChangedBefore)
                     {
                         return CaptureOutcome.Retry;
                     }
+                    string secretsKeyBefore = ChildrenKey(secretsBefore);
 
-                    using (Bitmap confirm = new Bitmap(winBefore.Width, winBefore.Height, PixelFormat.Format32bppRgb))
+                    Bitmap bmp = new Bitmap(winBefore.Width, winBefore.Height, PixelFormat.Format32bppRgb);
+                    bool kept = false;
+                    try
                     {
-                        if (!RenderWindowToBitmap(layer.Handle, confirm))
+                        if (!RenderWindowToBitmap(layer.Handle, bmp))
                         {
                             if (!Native.IsWindow(layer.Handle) || !Native.IsWindowVisible(layer.Handle)
                                 || Native.IsIconic(layer.Handle) || IsCloaked(layer.Handle))
@@ -1340,54 +1383,112 @@ namespace VibeDeskWindows
                                 return CaptureOutcome.Skipped;
                             }
                             throw new OpException("DESK_OFFLINE",
-                                "approved window confirming capture failed (PrintWindow failed)");
+                                "approved window could not be captured with pixel provenance (PrintWindow failed)");
                         }
 
-                        // Re-verify process ownership, bounds and foreign child
-                        // windows while the process handle is still held open.
-                        uint pidAfter;
-                        Native.GetWindowThreadProcessId(layer.Handle, out pidAfter);
-                        if (pidAfter != layer.Pid)
-                        {
-                            return Native.IsWindow(layer.Handle) ? CaptureOutcome.Retry : CaptureOutcome.Skipped;
-                        }
-                        Native.RECT rectAfter;
-                        if (!Native.GetWindowRect(layer.Handle, out rectAfter))
-                        {
-                            return CaptureOutcome.Skipped;
-                        }
-                        Rectangle winAfter = Rectangle.FromLTRB(rectAfter.Left, rectAfter.Top, rectAfter.Right, rectAfter.Bottom);
-                        if (winAfter != winBefore)
+                        // Mid-check foreign children and secret fields, then take a
+                        // confirming PrintWindow capture and verify visible RGB
+                        // equality so transient child surfaces or moved secret
+                        // fields cannot slip into the composed image.
+                        bool unmaskableMid;
+                        List<Rectangle> foreignMid = ForeignChildrenOf(layer.Handle, layer.Pid, out unmaskableMid);
+                        if (unmaskableMid || ChildrenKey(foreignMid) != foreignKeyBefore)
                         {
                             return CaptureOutcome.Retry;
                         }
-                        List<Rectangle> foreignAfter = ForeignChildrenOf(layer.Handle, layer.Pid);
-                        if (ChildrenKey(foreignAfter) != foreignKeyBefore)
+                        bool secChangedMid;
+                        List<Rectangle> secretsMid = SecretRectanglesForWindow(layer.Handle, out secChangedMid);
+                        if (secChangedMid || ChildrenKey(secretsMid) != secretsKeyBefore)
                         {
                             return CaptureOutcome.Retry;
                         }
 
-                        BlackOutLocalRects(bmp, winBefore, foreignBefore);
-                        BlackOutLocalRects(confirm, winBefore, foreignBefore);
-                        if (!BitmapsEqualRgb(bmp, confirm))
+                        using (Bitmap confirm = new Bitmap(winBefore.Width, winBefore.Height, PixelFormat.Format32bppRgb))
                         {
-                            capturedBounds = winBefore;
-                            capturedFrame = frameBefore;
-                            return CaptureOutcome.Unstable;
+                            if (!RenderWindowToBitmap(layer.Handle, confirm))
+                            {
+                                if (!Native.IsWindow(layer.Handle) || !Native.IsWindowVisible(layer.Handle)
+                                    || Native.IsIconic(layer.Handle) || IsCloaked(layer.Handle))
+                                {
+                                    return CaptureOutcome.Skipped;
+                                }
+                                throw new OpException("DESK_OFFLINE",
+                                    "approved window confirming capture failed (PrintWindow failed)");
+                            }
+
+                            // Re-verify process ownership, bounds, foreign children
+                            // and secret-field bounds while the process handle is
+                            // still held open.
+                            uint pidAfter;
+                            Native.GetWindowThreadProcessId(layer.Handle, out pidAfter);
+                            if (pidAfter != layer.Pid)
+                            {
+                                return Native.IsWindow(layer.Handle) ? CaptureOutcome.Retry : CaptureOutcome.Skipped;
+                            }
+                            Native.RECT rectAfter;
+                            if (!Native.GetWindowRect(layer.Handle, out rectAfter))
+                            {
+                                return CaptureOutcome.Skipped;
+                            }
+                            Rectangle winAfter = Rectangle.FromLTRB(rectAfter.Left, rectAfter.Top, rectAfter.Right, rectAfter.Bottom);
+                            if (winAfter != winBefore)
+                            {
+                                return CaptureOutcome.Retry;
+                            }
+                            bool unmaskableAfter;
+                            List<Rectangle> foreignAfter = ForeignChildrenOf(layer.Handle, layer.Pid, out unmaskableAfter);
+                            if (unmaskableAfter || ChildrenKey(foreignAfter) != foreignKeyBefore)
+                            {
+                                return CaptureOutcome.Retry;
+                            }
+                            bool secChangedAfter;
+                            List<Rectangle> secretsAfter = SecretRectanglesForWindow(layer.Handle, out secChangedAfter);
+                            if (secChangedAfter || ChildrenKey(secretsAfter) != secretsKeyBefore)
+                            {
+                                return CaptureOutcome.Retry;
+                            }
+
+                            // Drain any WinEvent notifications queued during the
+                            // two renders; any foreign child lifecycle or reparent
+                            // event forces a retry.
+                            childWatchStopped = true;
+                            if (StewardControls.StopChildWatch())
+                            {
+                                return CaptureOutcome.Retry;
+                            }
+
+                            BlackOutLocalRects(bmp, winBefore, foreignBefore);
+                            BlackOutLocalRects(confirm, winBefore, foreignBefore);
+                            BlackOutLocalRects(bmp, winBefore, secretsBefore);
+                            BlackOutLocalRects(confirm, winBefore, secretsBefore);
+                            if (!BitmapsEqualRgb(bmp, confirm, localVisible))
+                            {
+                                capturedBounds = winBefore;
+                                capturedFrame = frameBefore;
+                                return CaptureOutcome.Unstable;
+                            }
+                        }
+
+                        capturedBounds = winBefore;
+                        capturedFrame = frameBefore;
+                        bitmap = bmp;
+                        maskedSecrets = secretsBefore.Count;
+                        kept = true;
+                        return CaptureOutcome.Captured;
+                    }
+                    finally
+                    {
+                        if (!kept)
+                        {
+                            bmp.Dispose();
                         }
                     }
-
-                    capturedBounds = winBefore;
-                    capturedFrame = frameBefore;
-                    bitmap = bmp;
-                    kept = true;
-                    return CaptureOutcome.Captured;
                 }
                 finally
                 {
-                    if (!kept)
+                    if (!childWatchStopped)
                     {
-                        bmp.Dispose();
+                        StewardControls.StopChildWatch();
                     }
                 }
             }
@@ -1436,6 +1537,13 @@ namespace VibeDeskWindows
         /// </summary>
         private static int ComposeScopedScreenshot(Graphics graphics, Rectangle screen)
         {
+            // Never certify a scoped screenshot when UI Automation cannot
+            // locate and redact sensitive fields.
+            if (uiaError != null)
+            {
+                throw new OpException("DESK_OFFLINE",
+                    "scoped screenshots require UI Automation to mask sensitive fields: " + uiaError);
+            }
             for (int attempt = 0; ; attempt++)
             {
                 if (scopeNames != null)
@@ -1449,6 +1557,7 @@ namespace VibeDeskWindows
                 List<Layer> layers = Layers();
                 bool[] visible = VisibleLayers(layers, screen, graphics);
                 List<CapturedWindow> rendered = new List<CapturedWindow>();
+                int totalMaskedSecrets = 0;
                 bool needRetry = false;
 
                 for (int i = layers.Count - 1; i >= 0; i--)
@@ -1476,7 +1585,8 @@ namespace VibeDeskWindows
                     Rectangle bounds;
                     Rectangle frame;
                     Bitmap bmp;
-                    CaptureOutcome outcome = CaptureApprovedWindow(layer, screen, out bounds, out frame, out bmp);
+                    int windowSecrets;
+                    CaptureOutcome outcome = CaptureApprovedWindow(layer, screen, out bounds, out frame, out bmp, out windowSecrets);
                     if (outcome == CaptureOutcome.Retry)
                     {
                         needRetry = true;
@@ -1490,9 +1600,9 @@ namespace VibeDeskWindows
                             break;
                         }
                         // On the final attempt, isolate a continuously animating
-                        // approved window by painting its region black so other
-                        // approved windows still render without exposing
-                        // unverified pixels.
+                        // or unmaskable approved window by painting its region
+                        // black so other approved windows still render without
+                        // exposing unverified pixels.
                         Rectangle unstableClip = Rectangle.Intersect(Rectangle.Intersect(frame, bounds), screen);
                         if (unstableClip.Width > 0 && unstableClip.Height > 0)
                         {
@@ -1531,6 +1641,7 @@ namespace VibeDeskWindows
                             cw.Pid = layer.Pid;
                             cw.Bounds = bounds;
                             rendered.Add(cw);
+                            totalMaskedSecrets += windowSecrets;
                         }
                     }
                 }
@@ -1659,62 +1770,44 @@ namespace VibeDeskWindows
                 }
 
                 // Re-check that the desktop did not lock or switch to the
-                // secure desktop while composing.
+                // secure desktop while composing, and that every rendered
+                // window kept its ownership and bounds.
                 RequireUserDesktop();
 
-                if (uiaError != null)
+                bool windowChanged = false;
+                foreach (CapturedWindow cw in rendered)
                 {
-                    return 0;
-                }
-
-                List<Rectangle> secrets;
-                bool windowChanged;
-                try
-                {
-                    secrets = SecretRectanglesFor(rendered, out windowChanged);
-                }
-                catch (Exception ex)
-                {
-                    // Never return an unmasked frame silently.
-                    throw new OpException("DESK_OFFLINE", "secret fields could not be located: " + Clip(ex.Message, 120));
-                }
-
-                if (!windowChanged)
-                {
-                    foreach (CapturedWindow cw in rendered)
+                    uint pidNow;
+                    Native.RECT rectNow;
+                    if (!Native.IsWindow(cw.Handle)
+                        || !Native.IsWindowVisible(cw.Handle)
+                        || Native.IsIconic(cw.Handle)
+                        || IsCloaked(cw.Handle)
+                        || Native.GetWindowThreadProcessId(cw.Handle, out pidNow) == 0
+                        || pidNow != cw.Pid
+                        || !Native.GetWindowRect(cw.Handle, out rectNow)
+                        || Rectangle.FromLTRB(rectNow.Left, rectNow.Top, rectNow.Right, rectNow.Bottom) != cw.Bounds)
                     {
-                        uint pidNow;
-                        Native.RECT rectNow;
-                        if (!Native.IsWindow(cw.Handle)
-                            || !Native.IsWindowVisible(cw.Handle)
-                            || Native.IsIconic(cw.Handle)
-                            || IsCloaked(cw.Handle)
-                            || Native.GetWindowThreadProcessId(cw.Handle, out pidNow) == 0
-                            || pidNow != cw.Pid
-                            || !Native.GetWindowRect(cw.Handle, out rectNow)
-                            || Rectangle.FromLTRB(rectNow.Left, rectNow.Top, rectNow.Right, rectNow.Bottom) != cw.Bounds)
+                        windowChanged = true;
+                        break;
+                    }
+                    IntPtr checkProc = Native.OpenProcess(Native.PROCESS_QUERY_LIMITED_INFORMATION, false, pidNow);
+                    bool stillApproved = false;
+                    if (checkProc != IntPtr.Zero)
+                    {
+                        try
                         {
-                            windowChanged = true;
-                            break;
+                            stillApproved = ProcessHandleInScope(checkProc);
                         }
-                        IntPtr checkProc = Native.OpenProcess(Native.PROCESS_QUERY_LIMITED_INFORMATION, false, pidNow);
-                        bool stillApproved = false;
-                        if (checkProc != IntPtr.Zero)
+                        finally
                         {
-                            try
-                            {
-                                stillApproved = ProcessHandleInScope(checkProc);
-                            }
-                            finally
-                            {
-                                Native.CloseHandle(checkProc);
-                            }
+                            Native.CloseHandle(checkProc);
                         }
-                        if (!stillApproved)
-                        {
-                            windowChanged = true;
-                            break;
-                        }
+                    }
+                    if (!stillApproved)
+                    {
+                        windowChanged = true;
+                        break;
                     }
                 }
 
@@ -1723,30 +1816,28 @@ namespace VibeDeskWindows
                     if (attempt >= 2)
                     {
                         throw new OpException("DESK_OFFLINE",
-                            "approved windows kept changing while masking secret fields; try again");
+                            "approved windows kept changing while composing the screenshot; try again");
                     }
                     Thread.Sleep(100);
                     continue;
                 }
 
-                return MaskRectangles(graphics, screen, secrets);
+                return totalMaskedSecrets;
             }
         }
 
         /// <summary>
         /// Password fields, and edit fields whose name says they hold a secret,
-        /// inside the approved windows rendered into a scoped screenshot.
-        /// Reports `windowChanged = true` if any rendered window disappeared
-        /// before its controls could be inspected so the frame is discarded.
+        /// inside one approved top-level window. Called around each window's
+        /// PrintWindow capture so redaction bounds are validated per window and
+        /// applied directly to its bitmap before composition. Reports
+        /// `windowChanged = true` if the window disappeared before its controls
+        /// could be inspected.
         /// </summary>
-        private static List<Rectangle> SecretRectanglesFor(List<CapturedWindow> windows, out bool windowChanged)
+        private static List<Rectangle> SecretRectanglesForWindow(IntPtr handle, out bool windowChanged)
         {
             windowChanged = false;
             List<Rectangle> rects = new List<Rectangle>();
-            if (windows.Count == 0)
-            {
-                return rects;
-            }
             CacheRequest cache = new CacheRequest();
             cache.Add(AutomationElement.NameProperty);
             cache.Add(AutomationElement.ControlTypeProperty);
@@ -1758,38 +1849,36 @@ namespace VibeDeskWindows
                     new PropertyCondition(AutomationElement.IsPasswordProperty, true),
                     new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Edit)));
 
-            foreach (CapturedWindow window in windows)
+            AutomationElementCollection found;
+            try
             {
-                AutomationElementCollection found;
-                try
+                AutomationElement root = AutomationElement.FromHandle(handle);
+                using (cache.Activate())
                 {
-                    AutomationElement root = AutomationElement.FromHandle(window.Handle);
-                    using (cache.Activate())
-                    {
-                        found = root.FindAll(TreeScope.Subtree, candidates);
-                    }
+                    found = root.FindAll(TreeScope.Subtree, candidates);
                 }
-                catch (ElementNotAvailableException)
+            }
+            catch (ElementNotAvailableException)
+            {
+                windowChanged = true;
+                return rects;
+            }
+            catch (Exception ex)
+            {
+                throw new OpException("DESK_OFFLINE", "secret fields could not be located: " + Clip(ex.Message, 120));
+            }
+            foreach (AutomationElement element in found)
+            {
+                bool password = CachedBool(element, AutomationElement.IsPasswordProperty);
+                string name = CachedString(element, AutomationElement.NameProperty);
+                if (!password && !SecretName.IsMatch(name))
                 {
-                    // A rendered window closed before its secret fields were
-                    // read: discard the frame and retry rather than risking
-                    // an unmasked password field in the captured pixels.
-                    windowChanged = true;
-                    return rects;
+                    continue;
                 }
-                foreach (AutomationElement element in found)
+                Rectangle box = CachedBounds(element);
+                if (box.Width > 0 && box.Height > 0)
                 {
-                    bool password = CachedBool(element, AutomationElement.IsPasswordProperty);
-                    string name = CachedString(element, AutomationElement.NameProperty);
-                    if (!password && !SecretName.IsMatch(name))
-                    {
-                        continue;
-                    }
-                    Rectangle box = CachedBounds(element);
-                    if (box.Width > 0 && box.Height > 0)
-                    {
-                        rects.Add(box);
-                    }
+                    rects.Add(box);
                 }
             }
             return rects;
@@ -2826,17 +2915,42 @@ namespace VibeDeskWindows
         /// The screen rectangles of visible child windows that a process
         /// outside the scope owns, inside one approved top-level window.
         /// </summary>
-        private static List<Rectangle> ForeignChildrenOf(IntPtr handle, uint ownerPid)
+        private static List<Rectangle> ForeignChildrenOf(IntPtr handle, uint ownerPid, out bool hasUnmaskableForeign)
         {
+            hasUnmaskableForeign = false;
             List<Rectangle> found = new List<Rectangle>();
             bool overflow = false;
+            bool unmaskable = false;
             Native.EnumChildWindows(handle, delegate (IntPtr child, IntPtr unused)
             {
                 uint pid;
                 Native.GetWindowThreadProcessId(child, out pid);
+                if (pid == ownerPid)
+                {
+                    return true;
+                }
+                bool approved = false;
+                if (pid != 0)
+                {
+                    IntPtr childProc = Native.OpenProcess(Native.PROCESS_QUERY_LIMITED_INFORMATION, false, pid);
+                    if (childProc != IntPtr.Zero)
+                    {
+                        try
+                        {
+                            approved = ProcessHandleInScope(childProc);
+                        }
+                        finally
+                        {
+                            Native.CloseHandle(childProc);
+                        }
+                    }
+                }
+                if (approved)
+                {
+                    return true;
+                }
                 Native.RECT rect;
-                if (pid != ownerPid && !PidInScope(pid) && Native.IsWindowVisible(child)
-                    && Native.GetWindowRect(child, out rect) && rect.Right > rect.Left && rect.Bottom > rect.Top)
+                if (Native.GetWindowRect(child, out rect) && rect.Right > rect.Left && rect.Bottom > rect.Top)
                 {
                     if (found.Count >= 1000)
                     {
@@ -2845,6 +2959,10 @@ namespace VibeDeskWindows
                     }
                     found.Add(Rectangle.FromLTRB(rect.Left, rect.Top, rect.Right, rect.Bottom));
                 }
+                else if (Native.IsWindow(child))
+                {
+                    unmaskable = true;
+                }
                 return true;
             }, IntPtr.Zero);
             if (overflow)
@@ -2852,6 +2970,7 @@ namespace VibeDeskWindows
                 throw new OpException("DESK_OFFLINE",
                     "too many foreign child windows inside an approved window to mask safely");
             }
+            hasUnmaskableForeign = unmaskable;
             return found;
         }
 
@@ -6354,12 +6473,122 @@ namespace VibeDeskWindows
         {
             try
             {
-                Post(delegate { UserInput.Watch(false); window.HideAll(); Application.ExitThread(); });
+                Post(delegate { StopChildWatchOnUiThread(); UserInput.Watch(false); window.HideAll(); Application.ExitThread(); });
             }
             catch (OpException)
             {
                 // never started
             }
+        }
+
+        private static IntPtr childWinEventHook = IntPtr.Zero;
+        private static Native.WinEventDelegate childWinEventProc;
+        private static IntPtr watchedRootHandle = IntPtr.Zero;
+        private static uint watchedRootPid = 0;
+        private static int sawChildWindowEvent = 0;
+
+        private static void OnChildWinEvent(
+            IntPtr hWinEventHook, uint eventType, IntPtr hwnd,
+            int idObject, int idChild, uint dwEventThread, uint dwmsEventTime)
+        {
+            if (idObject != 0 || idChild != 0 || hwnd == IntPtr.Zero || hwnd == watchedRootHandle)
+            {
+                return;
+            }
+            if (eventType != Native.EVENT_OBJECT_CREATE
+                && eventType != Native.EVENT_OBJECT_DESTROY
+                && eventType != Native.EVENT_OBJECT_SHOW
+                && eventType != Native.EVENT_OBJECT_HIDE
+                && eventType != Native.EVENT_OBJECT_PARENTCHANGE)
+            {
+                return;
+            }
+            if (eventType == Native.EVENT_OBJECT_PARENTCHANGE)
+            {
+                Interlocked.Exchange(ref sawChildWindowEvent, 1);
+                return;
+            }
+            IntPtr root = Native.GetAncestor(hwnd, Native.GA_ROOT);
+            bool isChild = (root == watchedRootHandle) || ((Native.Style(hwnd) & Native.WS_CHILD) != 0);
+            if (!isChild)
+            {
+                return;
+            }
+            uint pid;
+            Native.GetWindowThreadProcessId(hwnd, out pid);
+            if (pid == 0 || pid != watchedRootPid)
+            {
+                Interlocked.Exchange(ref sawChildWindowEvent, 1);
+            }
+        }
+
+        private static bool StopChildWatchOnUiThread()
+        {
+            if (childWinEventHook != IntPtr.Zero)
+            {
+                Application.DoEvents();
+                Native.UnhookWinEvent(childWinEventHook);
+                childWinEventHook = IntPtr.Zero;
+            }
+            watchedRootHandle = IntPtr.Zero;
+            watchedRootPid = 0;
+            return Interlocked.Exchange(ref sawChildWindowEvent, 0) != 0;
+        }
+
+        /// <summary>
+        /// Install an out-of-context WinEvent hook on the STA controls thread
+        /// to observe any foreign child window create/destroy/show/hide/reparent
+        /// event while PrintWindow captures `rootHandle` (BOFF-18783 / DR10).
+        /// </summary>
+        public static void StartChildWatch(IntPtr rootHandle, uint rootPid)
+        {
+            ControlWindow current = window;
+            if (current == null || !current.IsHandleCreated)
+            {
+                throw new OpException("DESK_OFFLINE",
+                    "child-window provenance watch cannot run without the helper controls thread");
+            }
+            bool installed = false;
+            current.Invoke((MethodInvoker)delegate
+            {
+                StopChildWatchOnUiThread();
+                watchedRootHandle = rootHandle;
+                watchedRootPid = rootPid;
+                Interlocked.Exchange(ref sawChildWindowEvent, 0);
+                if (childWinEventProc == null)
+                {
+                    childWinEventProc = new Native.WinEventDelegate(OnChildWinEvent);
+                }
+                childWinEventHook = Native.SetWinEventHook(
+                    Native.EVENT_OBJECT_CREATE,
+                    Native.EVENT_OBJECT_PARENTCHANGE,
+                    IntPtr.Zero,
+                    childWinEventProc,
+                    0,
+                    0,
+                    Native.WINEVENT_OUTOFCONTEXT | Native.WINEVENT_SKIPOWNPROCESS);
+                installed = childWinEventHook != IntPtr.Zero;
+            });
+            if (!installed)
+            {
+                throw new OpException("DESK_OFFLINE",
+                    "could not install child-window provenance hook for scoped screenshot");
+            }
+        }
+
+        public static bool StopChildWatch()
+        {
+            ControlWindow current = window;
+            if (current == null || !current.IsHandleCreated)
+            {
+                return true;
+            }
+            bool saw = false;
+            current.Invoke((MethodInvoker)delegate
+            {
+                saw = StopChildWatchOnUiThread();
+            });
+            return saw;
         }
 
         /// <summary>holder: who is in control; product: what the menu item stops.</summary>
