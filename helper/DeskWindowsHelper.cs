@@ -135,6 +135,7 @@ namespace VibeDeskWindows
         public const int WHEEL_DELTA = 120;
         public const int GWL_EXSTYLE = -20;
         public const long WS_EX_TOOLWINDOW = 0x00000080L;
+        public const uint GA_PARENT = 1;
         public const uint GA_ROOT = 2;
         public const int SW_RESTORE = 9;
         public const int DWMWA_CLOAKED = 14;
@@ -6562,13 +6563,14 @@ namespace VibeDeskWindows
         private static IntPtr watchedRootHandle = IntPtr.Zero;
         private static uint watchedRootPid = 0;
         private static HashSet<IntPtr> watchedInitialChildren = new HashSet<IntPtr>();
+        private static HashSet<IntPtr> watchedForeignAncestors = new HashSet<IntPtr>();
         private static int sawChildWindowEvent = 0;
 
         private static void OnChildWinEvent(
             IntPtr hWinEventHook, uint eventType, IntPtr hwnd,
             int idObject, int idChild, uint dwEventThread, uint dwmsEventTime)
         {
-            if (idObject != 0 || idChild != 0 || hwnd == IntPtr.Zero || hwnd == watchedRootHandle)
+            if (idObject != 0 || idChild != 0 || hwnd == IntPtr.Zero)
             {
                 return;
             }
@@ -6578,6 +6580,19 @@ namespace VibeDeskWindows
                 && eventType != Native.EVENT_OBJECT_HIDE
                 && eventType != Native.EVENT_OBJECT_LOCATIONCHANGE
                 && eventType != Native.EVENT_OBJECT_PARENTCHANGE)
+            {
+                return;
+            }
+            // If an ancestor of a hosted foreign child (including the watched
+            // top-level window itself or an intermediate same-process container)
+            // moves, hides, shows, or changes, the foreign child moves on
+            // screen with it even though the foreign HWND itself emits no event.
+            if (watchedForeignAncestors.Contains(hwnd))
+            {
+                Interlocked.Exchange(ref sawChildWindowEvent, 1);
+                return;
+            }
+            if (hwnd == watchedRootHandle)
             {
                 return;
             }
@@ -6628,13 +6643,16 @@ namespace VibeDeskWindows
             watchedRootHandle = IntPtr.Zero;
             watchedRootPid = 0;
             watchedInitialChildren.Clear();
+            watchedForeignAncestors.Clear();
             return Interlocked.Exchange(ref sawChildWindowEvent, 0) != 0;
         }
 
         /// <summary>
         /// Install an out-of-context WinEvent hook on the STA controls thread
         /// to observe any foreign child window create/destroy/show/hide/move/
-        /// reparent event while PrintWindow captures `rootHandle` (BOFF-18783 / DR10).
+        /// reparent event (and any geometry/visibility change on ancestors of
+        /// hosted foreign children) while PrintWindow captures `rootHandle`
+        /// (BOFF-18783 / DR10).
         /// </summary>
         public static void StartChildWatch(IntPtr rootHandle, uint rootPid)
         {
@@ -6651,9 +6669,31 @@ namespace VibeDeskWindows
                 watchedRootHandle = rootHandle;
                 watchedRootPid = rootPid;
                 watchedInitialChildren.Clear();
+                watchedForeignAncestors.Clear();
                 Native.EnumChildWindows(rootHandle, delegate (IntPtr child, IntPtr unused)
                 {
                     watchedInitialChildren.Add(child);
+                    uint cpid;
+                    Native.GetWindowThreadProcessId(child, out cpid);
+                    if (cpid == 0 || cpid != rootPid)
+                    {
+                        // Track every ancestor container up to rootHandle so
+                        // moving/hiding a same-process container that hosts a
+                        // foreign child invalidates the capture too.
+                        IntPtr anc = Native.GetAncestor(child, Native.GA_PARENT);
+                        int hops = 0;
+                        while (anc != IntPtr.Zero && hops < 64)
+                        {
+                            watchedForeignAncestors.Add(anc);
+                            if (anc == rootHandle)
+                            {
+                                break;
+                            }
+                            anc = Native.GetAncestor(anc, Native.GA_PARENT);
+                            hops++;
+                        }
+                        watchedForeignAncestors.Add(rootHandle);
+                    }
                     return true;
                 }, IntPtr.Zero);
                 Interlocked.Exchange(ref sawChildWindowEvent, 0);
