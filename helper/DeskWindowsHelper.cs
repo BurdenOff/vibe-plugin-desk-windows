@@ -1153,10 +1153,98 @@ namespace VibeDeskWindows
         }
 
         /// <summary>
+        /// Byte-for-byte comparison of two same-size Format32bppRgb bitmaps
+        /// (comparing the RGB channels of every pixel, ignoring unused X byte).
+        /// </summary>
+        private static bool BitmapsEqualRgb(Bitmap a, Bitmap b)
+        {
+            if (a.Width != b.Width || a.Height != b.Height)
+            {
+                return false;
+            }
+            Rectangle rect = new Rectangle(0, 0, a.Width, a.Height);
+            BitmapData da = a.LockBits(rect, ImageLockMode.ReadOnly, PixelFormat.Format32bppRgb);
+            try
+            {
+                BitmapData db = b.LockBits(rect, ImageLockMode.ReadOnly, PixelFormat.Format32bppRgb);
+                try
+                {
+                    int rowBytes = a.Width * 4;
+                    byte[] rowA = new byte[rowBytes];
+                    byte[] rowB = new byte[rowBytes];
+                    for (int y = 0; y < a.Height; y++)
+                    {
+                        Marshal.Copy(new IntPtr(da.Scan0.ToInt64() + (long)y * da.Stride), rowA, 0, rowBytes);
+                        Marshal.Copy(new IntPtr(db.Scan0.ToInt64() + (long)y * db.Stride), rowB, 0, rowBytes);
+                        for (int x = 0; x < rowBytes; x += 4)
+                        {
+                            if (rowA[x] != rowB[x] || rowA[x + 1] != rowB[x + 1] || rowA[x + 2] != rowB[x + 2])
+                            {
+                                return false;
+                            }
+                        }
+                    }
+                    return true;
+                }
+                finally
+                {
+                    b.UnlockBits(db);
+                }
+            }
+            finally
+            {
+                a.UnlockBits(da);
+            }
+        }
+
+        private static void BlackOutLocalRects(Bitmap bmp, Rectangle winBounds, List<Rectangle> screenRects)
+        {
+            if (screenRects.Count == 0)
+            {
+                return;
+            }
+            using (Graphics wg = Graphics.FromImage(bmp))
+            {
+                Rectangle localBounds = new Rectangle(0, 0, winBounds.Width, winBounds.Height);
+                foreach (Rectangle rect in screenRects)
+                {
+                    Rectangle local = new Rectangle(
+                        rect.X - winBounds.Left, rect.Y - winBounds.Top,
+                        rect.Width, rect.Height);
+                    local.Intersect(localBounds);
+                    if (local.Width > 0 && local.Height > 0)
+                    {
+                        wg.FillRectangle(Brushes.Black, local);
+                    }
+                }
+            }
+        }
+
+        private static bool RenderWindowToBitmap(IntPtr hWnd, Bitmap bmp)
+        {
+            using (Graphics wg = Graphics.FromImage(bmp))
+            {
+                wg.Clear(Color.Black);
+                IntPtr hdc = wg.GetHdc();
+                try
+                {
+                    return Native.PrintWindow(hWnd, hdc, Native.PW_RENDERFULLCONTENT);
+                }
+                finally
+                {
+                    wg.ReleaseHdc(hdc);
+                }
+            }
+        }
+
+        /// <summary>
         /// Capture one approved top-level window into an isolated black-backed
         /// bitmap via PrintWindow(PW_RENDERFULLCONTENT) while pinning its
         /// process handle so PID/HWND recycling cannot substitute another app
-        /// (BOFF-18783 / DR10). Never falls back to CopyFromScreen.
+        /// (BOFF-18783 / DR10). Takes a confirming second capture bracketing a
+        /// foreign-child check and verifies pixel-exact RGB stability across
+        /// both frames so a transient foreign child window flashing during
+        /// PrintWindow cannot escape undetected. Never falls back to CopyFromScreen.
         /// </summary>
         private static CaptureOutcome CaptureApprovedWindow(
             Layer layer, Rectangle screen, out Rectangle capturedBounds, out Rectangle capturedFrame, out Bitmap bitmap)
@@ -1220,20 +1308,30 @@ namespace VibeDeskWindows
                 bool kept = false;
                 try
                 {
-                    using (Graphics wg = Graphics.FromImage(bmp))
+                    if (!RenderWindowToBitmap(layer.Handle, bmp))
                     {
-                        wg.Clear(Color.Black);
-                        IntPtr hdc = wg.GetHdc();
-                        bool ok;
-                        try
+                        if (!Native.IsWindow(layer.Handle) || !Native.IsWindowVisible(layer.Handle)
+                            || Native.IsIconic(layer.Handle) || IsCloaked(layer.Handle))
                         {
-                            ok = Native.PrintWindow(layer.Handle, hdc, Native.PW_RENDERFULLCONTENT);
+                            return CaptureOutcome.Skipped;
                         }
-                        finally
-                        {
-                            wg.ReleaseHdc(hdc);
-                        }
-                        if (!ok)
+                        throw new OpException("DESK_OFFLINE",
+                            "approved window could not be captured with pixel provenance (PrintWindow failed)");
+                    }
+
+                    // Mid-check foreign children, then take a confirming
+                    // PrintWindow capture and verify RGB equality so a
+                    // transient foreign child that appeared during frame 1 and
+                    // vanished before the mid-check cannot be certified.
+                    List<Rectangle> foreignMid = ForeignChildrenOf(layer.Handle, layer.Pid);
+                    if (ChildrenKey(foreignMid) != foreignKeyBefore)
+                    {
+                        return CaptureOutcome.Retry;
+                    }
+
+                    using (Bitmap confirm = new Bitmap(winBefore.Width, winBefore.Height, PixelFormat.Format32bppRgb))
+                    {
+                        if (!RenderWindowToBitmap(layer.Handle, confirm))
                         {
                             if (!Native.IsWindow(layer.Handle) || !Native.IsWindowVisible(layer.Handle)
                                 || Native.IsIconic(layer.Handle) || IsCloaked(layer.Handle))
@@ -1241,49 +1339,38 @@ namespace VibeDeskWindows
                                 return CaptureOutcome.Skipped;
                             }
                             throw new OpException("DESK_OFFLINE",
-                                "approved window could not be captured with pixel provenance (PrintWindow failed)");
+                                "approved window confirming capture failed (PrintWindow failed)");
                         }
-                    }
 
-                    // Re-verify process ownership, bounds and foreign child
-                    // windows while the process handle is still held open.
-                    uint pidAfter;
-                    Native.GetWindowThreadProcessId(layer.Handle, out pidAfter);
-                    if (pidAfter != layer.Pid)
-                    {
-                        return Native.IsWindow(layer.Handle) ? CaptureOutcome.Retry : CaptureOutcome.Skipped;
-                    }
-                    Native.RECT rectAfter;
-                    if (!Native.GetWindowRect(layer.Handle, out rectAfter))
-                    {
-                        return CaptureOutcome.Skipped;
-                    }
-                    Rectangle winAfter = Rectangle.FromLTRB(rectAfter.Left, rectAfter.Top, rectAfter.Right, rectAfter.Bottom);
-                    if (winAfter != winBefore)
-                    {
-                        return CaptureOutcome.Retry;
-                    }
-                    List<Rectangle> foreignAfter = ForeignChildrenOf(layer.Handle, layer.Pid);
-                    if (ChildrenKey(foreignAfter) != foreignKeyBefore)
-                    {
-                        return CaptureOutcome.Retry;
-                    }
-                    if (foreignBefore.Count > 0)
-                    {
-                        using (Graphics wg = Graphics.FromImage(bmp))
+                        // Re-verify process ownership, bounds and foreign child
+                        // windows while the process handle is still held open.
+                        uint pidAfter;
+                        Native.GetWindowThreadProcessId(layer.Handle, out pidAfter);
+                        if (pidAfter != layer.Pid)
                         {
-                            Rectangle localBounds = new Rectangle(0, 0, winBefore.Width, winBefore.Height);
-                            foreach (Rectangle foreign in foreignBefore)
-                            {
-                                Rectangle local = new Rectangle(
-                                    foreign.X - winBefore.Left, foreign.Y - winBefore.Top,
-                                    foreign.Width, foreign.Height);
-                                local.Intersect(localBounds);
-                                if (local.Width > 0 && local.Height > 0)
-                                {
-                                    wg.FillRectangle(Brushes.Black, local);
-                                }
-                            }
+                            return Native.IsWindow(layer.Handle) ? CaptureOutcome.Retry : CaptureOutcome.Skipped;
+                        }
+                        Native.RECT rectAfter;
+                        if (!Native.GetWindowRect(layer.Handle, out rectAfter))
+                        {
+                            return CaptureOutcome.Skipped;
+                        }
+                        Rectangle winAfter = Rectangle.FromLTRB(rectAfter.Left, rectAfter.Top, rectAfter.Right, rectAfter.Bottom);
+                        if (winAfter != winBefore)
+                        {
+                            return CaptureOutcome.Retry;
+                        }
+                        List<Rectangle> foreignAfter = ForeignChildrenOf(layer.Handle, layer.Pid);
+                        if (ChildrenKey(foreignAfter) != foreignKeyBefore)
+                        {
+                            return CaptureOutcome.Retry;
+                        }
+
+                        BlackOutLocalRects(bmp, winBefore, foreignBefore);
+                        BlackOutLocalRects(confirm, winBefore, foreignBefore);
+                        if (!BitmapsEqualRgb(bmp, confirm))
+                        {
+                            return CaptureOutcome.Retry;
                         }
                     }
 
@@ -1428,10 +1515,12 @@ namespace VibeDeskWindows
                     continue;
                 }
 
-                // Re-check occlusion after capture: paint black any unapproved
-                // window currently covering a rendered approved window, while
-                // preserving pixels of higher approved windows sitting in
-                // front of that unapproved window.
+                // Re-check Z-order and occlusion after capture: verify the
+                // rendered approved windows kept the exact same front-to-back
+                // Z-order they were painted in (retrying on any Z-order swap
+                // or disappeared window), then paint black any unapproved
+                // window covering a rendered approved window while preserving
+                // pixels of higher approved windows.
                 if (rendered.Count > 0)
                 {
                     if (scopeNames != null)
@@ -1444,14 +1533,43 @@ namespace VibeDeskWindows
                     {
                         renderedHandles.Add(cw.Handle);
                     }
+                    // `rendered` was accumulated back-to-front; reverse for front-to-back order.
+                    List<IntPtr> initialOrder = new List<IntPtr>(rendered.Count);
+                    for (int i = rendered.Count - 1; i >= 0; i--)
+                    {
+                        initialOrder.Add(rendered[i].Handle);
+                    }
+                    List<IntPtr> finalOrder = new List<IntPtr>(rendered.Count);
                     int lowestRendered = -1;
-                    for (int i = layersAfter.Count - 1; i >= 0; i--)
+                    for (int i = 0; i < layersAfter.Count; i++)
                     {
                         if (renderedHandles.Contains(layersAfter[i].Handle))
                         {
+                            finalOrder.Add(layersAfter[i].Handle);
                             lowestRendered = i;
-                            break;
                         }
+                    }
+                    bool orderChanged = finalOrder.Count != initialOrder.Count;
+                    if (!orderChanged)
+                    {
+                        for (int i = 0; i < initialOrder.Count; i++)
+                        {
+                            if (finalOrder[i] != initialOrder[i])
+                            {
+                                orderChanged = true;
+                                break;
+                            }
+                        }
+                    }
+                    if (orderChanged)
+                    {
+                        if (attempt >= 2)
+                        {
+                            throw new OpException("DESK_OFFLINE",
+                                "approved window order changed while the screenshot was composed; try again");
+                        }
+                        Thread.Sleep(100);
+                        continue;
                     }
                     using (Region aboveApproved = new Region())
                     {

@@ -1,10 +1,15 @@
 <#
-  A non-layered window that draws compositor transparency via
-  DwmEnableBlurBehindWindow (degenerate blur region enables per-pixel alpha
-  without WS_EX_LAYERED or a window region) + DwmExtendFrameIntoClientArea
-  (top 160px of the client area painted with GDI BLACK_BRUSH so alpha=0),
-  with an opaque green marker panel in the bottom half, for BOFF-18783 / DR10
-  in src/__tests__/windows.test.ts.
+  A DPI-aware non-layered window that draws compositor transparency via
+  DwmExtendFrameIntoClientArea (MARGINS = -1) + DwmEnableBlurBehindWindow
+  (degenerate blur region), without WS_EX_LAYERED or a window region, for
+  BOFF-18783 / DR10 in src/__tests__/windows.test.ts.
+
+  - OnPaintBackground fills the client area with GDI BLACK_BRUSH (ARGB
+    0x00000000, alpha=0), so DWM composites pixels behind the window straight
+    through the top transparent region.
+  - OnPaint draws an opaque green marker rectangle with GDI+
+    Color.FromArgb(255, 0, 200, 0) (alpha=255), so the marker renders solidly
+    in both unscoped CopyFromScreen and scoped PrintWindow(PW_RENDERFULLCONTENT).
 #>
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName System.Windows.Forms
@@ -13,6 +18,7 @@ Add-Type -AssemblyName System.Drawing
 Add-Type -ReferencedAssemblies 'System.Windows.Forms', 'System.Drawing' -TypeDefinition @'
 using System;
 using System.Drawing;
+using System.Drawing.Drawing2D;
 using System.Runtime.InteropServices;
 using System.Windows.Forms;
 
@@ -49,6 +55,12 @@ public static class GlassNative {
         public int Bottom;
     }
 
+    [DllImport("user32.dll")]
+    public static extern bool SetProcessDPIAware();
+
+    [DllImport("user32.dll")]
+    public static extern bool SetProcessDpiAwarenessContext(IntPtr value);
+
     [DllImport("dwmapi.dll")]
     public static extern int DwmExtendFrameIntoClientArea(IntPtr hWnd, ref MARGINS pMarInset);
 
@@ -72,10 +84,18 @@ public static class GlassNative {
 
     [DllImport("user32.dll")]
     public static extern int GetWindowRgnBox(IntPtr hWnd, out RECT rect);
+
+    public static void EnableDpiAwareness() {
+        try {
+            if (SetProcessDpiAwarenessContext(new IntPtr(-4))) return;
+        } catch (EntryPointNotFoundException) {
+        }
+        SetProcessDPIAware();
+    }
 }
 
 public class GlassForm : Form {
-    public const int GlassHeight = 160;
+    public static readonly Rectangle GreenRect = new Rectangle(40, 190, 200, 90);
     public int DwmHr;
     public int BlurHr;
 
@@ -85,15 +105,11 @@ public class GlassForm : Form {
         this.Location = new Point(120, 120);
         this.Size = new Size(460, 360);
         this.TopMost = true;
-        this.BackColor = Color.White;
+        this.BackColor = Color.Black;
     }
 
     protected override void OnHandleCreated(EventArgs e) {
         base.OnHandleCreated(e);
-        // Enable DWM per-pixel alpha transparency without WS_EX_LAYERED or a
-        // window region: degenerate blur region turns on compositor alpha
-        // without blurring, and extending glass into the top 160px makes
-        // alpha=0 pixels completely transparent to the desktop behind.
         IntPtr rgn = GlassNative.CreateRectRgn(0, 0, -1, -1);
         try {
             GlassNative.DWM_BLURBEHIND bb = new GlassNative.DWM_BLURBEHIND {
@@ -106,25 +122,33 @@ public class GlassForm : Form {
         } finally {
             if (rgn != IntPtr.Zero) GlassNative.DeleteObject(rgn);
         }
-        GlassNative.MARGINS m = new GlassNative.MARGINS { Left = 0, Right = 0, Top = GlassHeight, Bottom = 0 };
+        GlassNative.MARGINS m = new GlassNative.MARGINS { Left = -1, Right = -1, Top = -1, Bottom = -1 };
         this.DwmHr = GlassNative.DwmExtendFrameIntoClientArea(this.Handle, ref m);
     }
 
     protected override void OnPaintBackground(PaintEventArgs e) {
-        base.OnPaintBackground(e);
-        // GDI FillRect with BLACK_BRUSH writes ARGB 0x00000000 (alpha=0),
-        // unlike GDI+ Brushes.Black which writes opaque 0xFF000000.
+        // GDI BLACK_BRUSH writes ARGB 0x00000000 (alpha=0) so DWM treats the
+        // entire client area as transparent glass unless painted with alpha=255.
         IntPtr hdc = e.Graphics.GetHdc();
         try {
-            GlassNative.RECT top = new GlassNative.RECT {
+            GlassNative.RECT all = new GlassNative.RECT {
                 Left = 0,
                 Top = 0,
                 Right = this.ClientSize.Width,
-                Bottom = GlassHeight
+                Bottom = this.ClientSize.Height
             };
-            GlassNative.FillRect(hdc, ref top, GlassNative.GetStockObject(GlassNative.BLACK_BRUSH));
+            GlassNative.FillRect(hdc, ref all, GlassNative.GetStockObject(GlassNative.BLACK_BRUSH));
         } finally {
             e.Graphics.ReleaseHdc(hdc);
+        }
+    }
+
+    protected override void OnPaint(PaintEventArgs e) {
+        // GDI+ SourceCopy writes ARGB 0xFF00C800 (alpha=255) for the opaque
+        // green marker rectangle while leaving the rest of the client alpha=0.
+        e.Graphics.CompositingMode = CompositingMode.SourceCopy;
+        using (SolidBrush brush = new SolidBrush(Color.FromArgb(255, 0, 200, 0))) {
+            e.Graphics.FillRectangle(brush, GreenRect);
         }
     }
 }
@@ -135,15 +159,8 @@ function Send-Event([hashtable] $Event) {
   [Console]::Out.Flush()
 }
 
+[GlassNative]::EnableDpiAwareness()
 $form = New-Object GlassForm
-
-# Opaque green marker panel placed BELOW the 160px glass band so it renders
-# solidly with alpha=255 in both unscoped and PrintWindow scoped captures.
-$marker = New-Object System.Windows.Forms.Panel
-$marker.BackColor = [System.Drawing.Color]::FromArgb(0, 200, 0)
-$marker.Location = New-Object System.Drawing.Point(40, 190)
-$marker.Size = New-Object System.Drawing.Size(200, 90)
-$form.Controls.Add($marker)
 
 $form.Add_Shown({
     $form.Activate()
@@ -151,7 +168,7 @@ $form.Add_Shown({
     $rgnRect = New-Object GlassNative+RECT
     $rgnBox = [GlassNative]::GetWindowRgnBox($form.Handle, [ref] $rgnRect)
     $glassTopLeft = $form.PointToScreen((New-Object System.Drawing.Point(20, 20)))
-    $greenCenter = $marker.PointToScreen((New-Object System.Drawing.Point(100, 45)))
+    $greenCenter = $form.PointToScreen((New-Object System.Drawing.Point(140, 235)))
     $bounds = $form.Bounds
     Send-Event @{
       event = 'ready'

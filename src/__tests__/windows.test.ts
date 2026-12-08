@@ -1393,16 +1393,30 @@ describe.skipIf(!RUN)("the app scope on a real Windows desktop", () => {
   }, 60_000);
 
   test("scoped screenshot never leaks pixels behind a transparent non-layered window (BOFF-18783 / DR10)", async () => {
+    const screenInfo = await desk.connect();
+    const toPng = (box: Bounds): Bounds => ({
+      x: box.x - screenInfo.left,
+      y: box.y - screenInfo.top,
+      width: box.width,
+      height: box.height,
+    });
     const dir = tempDir("desk-glass-canary-");
     const canary = await startCanaryExe(
       dir,
       "canary_unapproved",
       `using System;
 using System.Drawing;
+using System.Runtime.InteropServices;
 using System.Windows.Forms;
 public static class Program {
+    [DllImport("user32.dll")]
+    private static extern bool SetProcessDPIAware();
+    [DllImport("user32.dll")]
+    private static extern bool SetProcessDpiAwarenessContext(IntPtr value);
     [STAThread]
     public static void Main() {
+        try { if (!SetProcessDpiAwarenessContext(new IntPtr(-4))) SetProcessDPIAware(); }
+        catch (EntryPointNotFoundException) { SetProcessDPIAware(); }
         Form f = new Form();
         f.FormBorderStyle = FormBorderStyle.None;
         f.StartPosition = FormStartPosition.Manual;
@@ -1443,20 +1457,26 @@ public static class Program {
       // Unscoped screenshot confirms the magenta canary actually shows
       // THROUGH the non-layered glass band inside Desk glass app itself (not
       // merely outside the glass window).
-      const glassInterior: Bounds = {
+      const glassInterior = toPng({
         x: Number(ready["glassBoxX"]),
         y: Number(ready["glassBoxY"]),
         width: Number(ready["glassBoxW"]),
         height: Number(ready["glassBoxH"]),
-      };
+      });
+      const canaryRegion = toPng({ x: 80, y: 80, width: 560, height: 440 });
       const unscoped = await run({ type: "screenshot" });
       expect(unscoped.ok).toBe(true);
+      const sampleGlass = pixelAt(
+        unscoped.screenshotPng!,
+        glassInterior.x + 20,
+        glassInterior.y + 20,
+      );
       const leakedUnscoped = countMagentaIn(
         unscoped.screenshotPng!,
         glassInterior,
       );
       console.log(
-        `[BOFF-18783] Unscoped magenta pixels through glass interior: ${leakedUnscoped}`,
+        `[BOFF-18783] Unscoped magenta pixels through glass interior: ${leakedUnscoped}, sample=${JSON.stringify(sampleGlass)}`,
       );
       expect(leakedUnscoped).toBeGreaterThan(500);
 
@@ -1471,14 +1491,12 @@ public static class Program {
       );
       expect(shot.ok).toBe(true);
       const png = shot.screenshotPng!;
-      expect(
-        countMagentaIn(png, { x: 80, y: 80, width: 560, height: 440 }),
-      ).toBe(0);
-      // Confirm the approved window's opaque green marker panel was captured.
+      expect(countMagentaIn(png, canaryRegion)).toBe(0);
+      // Confirm the approved window's opaque green marker rectangle was captured.
       const greenPixel = pixelAt(
         png,
-        Number(ready["greenX"]),
-        Number(ready["greenY"]),
+        Number(ready["greenX"]) - screenInfo.left,
+        Number(ready["greenY"]) - screenInfo.top,
       );
       expect(greenPixel[0]!).toBeLessThan(50);
       expect(greenPixel[1]!).toBeGreaterThan(150);
@@ -1510,11 +1528,12 @@ public static class Program {
   }, 120_000);
 
   test("scoped screenshot never leaks pixels of a transient window flashing during capture (BOFF-18783 / DR10)", async () => {
+    const screenInfo = await desk.connect();
     const dir = tempDir("desk-flash-canary-");
     // Place the flasher over the right side of Desk v3 app so `press` (left
     // side) remains uncovered and proves approved pixels are actually composed
     // while zero canary pixels leak during flashing.
-    const flashX = press.x + press.width + 20;
+    const flashX = press.x + screenInfo.left + press.width + 20;
     const flasher = await startCanaryExe(
       dir,
       "flash_unapproved",
@@ -1526,10 +1545,16 @@ public static class Program {
     private const int SW_HIDE = 0;
     private const int SW_SHOWNOACTIVATE = 4;
     [DllImport("user32.dll")]
+    private static extern bool SetProcessDPIAware();
+    [DllImport("user32.dll")]
+    private static extern bool SetProcessDpiAwarenessContext(IntPtr value);
+    [DllImport("user32.dll")]
     private static extern bool ShowWindow(IntPtr hWnd, int cmd);
 
     [STAThread]
     public static void Main() {
+        try { if (!SetProcessDpiAwarenessContext(new IntPtr(-4))) SetProcessDPIAware(); }
+        catch (EntryPointNotFoundException) { SetProcessDPIAware(); }
         Form f = new Form();
         f.FormBorderStyle = FormBorderStyle.None;
         f.StartPosition = FormStartPosition.Manual;
@@ -1556,7 +1581,12 @@ public static class Program {
 `,
     );
     try {
-      const region: Bounds = { x: 80, y: 80, width: 700, height: 520 };
+      const region: Bounds = {
+        x: Math.max(0, 80 - screenInfo.left),
+        y: Math.max(0, 80 - screenInfo.top),
+        width: 700,
+        height: 520,
+      };
       const marker = center(press);
       let succeeded = 0;
       let sawApprovedPixels = false;
