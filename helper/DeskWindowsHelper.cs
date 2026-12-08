@@ -1307,14 +1307,15 @@ namespace VibeDeskWindows
                 try
                 {
                     bool unmaskableBefore;
-                    List<Rectangle> foreignBefore = ForeignChildrenOf(layer.Handle, layer.Pid, out unmaskableBefore);
+                    string foreignStateBefore;
+                    List<Rectangle> foreignBefore = ForeignChildrenOf(
+                        layer.Handle, layer.Pid, out foreignStateBefore, out unmaskableBefore);
                     if (unmaskableBefore)
                     {
                         capturedBounds = winBefore;
                         capturedFrame = frameBefore;
                         return CaptureOutcome.Unstable;
                     }
-                    string foreignKeyBefore = ChildrenKey(foreignBefore);
 
                     bool secChangedBefore;
                     List<Rectangle> secretsBefore = SecretRectanglesForWindow(layer.Handle, out secChangedBefore);
@@ -1336,7 +1337,7 @@ namespace VibeDeskWindows
                                 return CaptureOutcome.Skipped;
                             }
                             throw new OpException("DESK_OFFLINE",
-                                "approved window could not be captured with pixel provenance (PrintWindow failed)");
+                                "approved window could not be captured (PrintWindow failed)");
                         }
 
                         // Re-verify process ownership, bounds, foreign children
@@ -1359,8 +1360,9 @@ namespace VibeDeskWindows
                             return CaptureOutcome.Retry;
                         }
                         bool unmaskableAfter;
-                        List<Rectangle> foreignAfter = ForeignChildrenOf(layer.Handle, layer.Pid, out unmaskableAfter);
-                        if (unmaskableAfter || ChildrenKey(foreignAfter) != foreignKeyBefore)
+                        string foreignStateAfter;
+                        ForeignChildrenOf(layer.Handle, layer.Pid, out foreignStateAfter, out unmaskableAfter);
+                        if (unmaskableAfter || foreignStateAfter != foreignStateBefore)
                         {
                             return CaptureOutcome.Retry;
                         }
@@ -2862,12 +2864,15 @@ namespace VibeDeskWindows
         /// The screen rectangles of visible child windows that a process
         /// outside the scope owns, inside one approved top-level window.
         /// </summary>
-        private static List<Rectangle> ForeignChildrenOf(IntPtr handle, uint ownerPid, out bool hasUnmaskableForeign)
+        private static List<Rectangle> ForeignChildrenOf(
+            IntPtr handle, uint ownerPid, out string stateKey, out bool hasUnmaskableForeign)
         {
             hasUnmaskableForeign = false;
-            List<Rectangle> found = new List<Rectangle>();
+            List<Rectangle> visibleFound = new List<Rectangle>();
+            StringBuilder state = new StringBuilder("|");
             bool overflow = false;
             bool unmaskable = false;
+            int totalForeign = 0;
             Native.EnumChildWindows(handle, delegate (IntPtr child, IntPtr unused)
             {
                 uint pid;
@@ -2896,19 +2901,29 @@ namespace VibeDeskWindows
                 {
                     return true;
                 }
-                Native.RECT rect;
-                if (Native.GetWindowRect(child, out rect) && rect.Right > rect.Left && rect.Bottom > rect.Top)
+                totalForeign++;
+                if (totalForeign > 1000)
                 {
-                    if (found.Count >= 1000)
-                    {
-                        overflow = true;
-                        return false;
-                    }
-                    found.Add(Rectangle.FromLTRB(rect.Left, rect.Top, rect.Right, rect.Bottom));
+                    overflow = true;
+                    return false;
                 }
-                else if (Native.IsWindow(child))
+                bool vis = Native.IsWindowVisible(child);
+                Native.RECT rect;
+                bool hasRect = Native.GetWindowRect(child, out rect) && rect.Right > rect.Left && rect.Bottom > rect.Top;
+                state.Append(child.ToInt64()).Append(':')
+                    .Append(vis ? 'V' : 'H').Append(':')
+                    .Append(hasRect ? Rectangle.FromLTRB(rect.Left, rect.Top, rect.Right, rect.Bottom).ToString() : "none")
+                    .Append(';');
+                if (vis)
                 {
-                    unmaskable = true;
+                    if (hasRect)
+                    {
+                        visibleFound.Add(Rectangle.FromLTRB(rect.Left, rect.Top, rect.Right, rect.Bottom));
+                    }
+                    else if (Native.IsWindow(child))
+                    {
+                        unmaskable = true;
+                    }
                 }
                 return true;
             }, IntPtr.Zero);
@@ -2917,8 +2932,9 @@ namespace VibeDeskWindows
                 throw new OpException("DESK_OFFLINE",
                     "too many foreign child windows inside an approved window to mask safely");
             }
+            stateKey = state.ToString();
             hasUnmaskableForeign = unmaskable;
-            return found;
+            return visibleFound;
         }
 
         /// <summary>The foreign child windows' rectangles as text, for stability comparison.</summary>
@@ -6432,6 +6448,7 @@ namespace VibeDeskWindows
         private static Native.WinEventDelegate childWinEventProc;
         private static IntPtr watchedRootHandle = IntPtr.Zero;
         private static uint watchedRootPid = 0;
+        private static HashSet<IntPtr> watchedInitialChildren = new HashSet<IntPtr>();
         private static int sawChildWindowEvent = 0;
 
         private static void OnChildWinEvent(
@@ -6451,12 +6468,27 @@ namespace VibeDeskWindows
             {
                 return;
             }
-            if (eventType == Native.EVENT_OBJECT_PARENTCHANGE)
+            // WINEVENT_OUTOFCONTEXT delivers asynchronously: if a transient
+            // window was already destroyed before delivery, live HWND queries
+            // cannot rule out that it was a foreign child of the watched window.
+            // Fail closed on lifecycle/reparent events for destroyed HWNDs.
+            if (!Native.IsWindow(hwnd))
             {
-                Interlocked.Exchange(ref sawChildWindowEvent, 1);
+                if (eventType != Native.EVENT_OBJECT_LOCATIONCHANGE)
+                {
+                    Interlocked.Exchange(ref sawChildWindowEvent, 1);
+                }
                 return;
             }
             IntPtr root = Native.GetAncestor(hwnd, Native.GA_ROOT);
+            if (eventType == Native.EVENT_OBJECT_PARENTCHANGE)
+            {
+                if (root == watchedRootHandle || watchedInitialChildren.Contains(hwnd))
+                {
+                    Interlocked.Exchange(ref sawChildWindowEvent, 1);
+                }
+                return;
+            }
             bool isChild = eventType == Native.EVENT_OBJECT_LOCATIONCHANGE
                 ? (root == watchedRootHandle)
                 : ((root == watchedRootHandle) || ((Native.Style(hwnd) & Native.WS_CHILD) != 0));
@@ -6482,13 +6514,14 @@ namespace VibeDeskWindows
             }
             watchedRootHandle = IntPtr.Zero;
             watchedRootPid = 0;
+            watchedInitialChildren.Clear();
             return Interlocked.Exchange(ref sawChildWindowEvent, 0) != 0;
         }
 
         /// <summary>
         /// Install an out-of-context WinEvent hook on the STA controls thread
-        /// to observe any foreign child window create/destroy/show/hide/reparent
-        /// event while PrintWindow captures `rootHandle` (BOFF-18783 / DR10).
+        /// to observe any foreign child window create/destroy/show/hide/move/
+        /// reparent event while PrintWindow captures `rootHandle` (BOFF-18783 / DR10).
         /// </summary>
         public static void StartChildWatch(IntPtr rootHandle, uint rootPid)
         {
@@ -6504,6 +6537,12 @@ namespace VibeDeskWindows
                 StopChildWatchOnUiThread();
                 watchedRootHandle = rootHandle;
                 watchedRootPid = rootPid;
+                watchedInitialChildren.Clear();
+                Native.EnumChildWindows(rootHandle, delegate (IntPtr child, IntPtr unused)
+                {
+                    watchedInitialChildren.Add(child);
+                    return true;
+                }, IntPtr.Zero);
                 Interlocked.Exchange(ref sawChildWindowEvent, 0);
                 if (childWinEventProc == null)
                 {
