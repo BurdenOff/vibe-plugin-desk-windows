@@ -239,7 +239,7 @@ async function startCanaryExe(
   dir: string,
   exeName: string,
   source: string,
-): Promise<{ stop: () => void }> {
+): Promise<{ ready: Record<string, unknown>; stop: () => void }> {
   const csPath = join(dir, `${exeName}.cs`);
   const exePath = join(dir, `${exeName}.exe`);
   writeFileSync(csPath, source, "utf8");
@@ -278,7 +278,16 @@ async function startCanaryExe(
     err += chunk.toString("utf8");
   });
   const deadline = Date.now() + 15_000;
-  while (!out.includes('"ready"')) {
+  let ready: Record<string, unknown> | undefined;
+  while (!ready) {
+    const nl = out.indexOf("\n");
+    if (nl !== -1) {
+      const line = out.slice(0, nl).trim();
+      if (line.includes('"ready"')) {
+        ready = JSON.parse(line) as Record<string, unknown>;
+        break;
+      }
+    }
     if (Date.now() > deadline) {
       child.kill();
       throw new Error(
@@ -287,7 +296,7 @@ async function startCanaryExe(
     }
     await Bun.sleep(50);
   }
-  return { stop: () => child.kill() };
+  return { ready, stop: () => child.kill() };
 }
 
 const center = (b: Bounds) => ({
@@ -1571,9 +1580,9 @@ public static class Program {
             ShowWindow(f.Handle, visible ? SW_SHOWNOACTIVATE : SW_HIDE);
         };
         f.Shown += delegate {
-            t.Start();
-            Console.WriteLine("{\\"event\\":\\"ready\\"}");
+            Console.WriteLine("{\\"event\\":\\"ready\\",\\"left\\":" + f.Left + ",\\"top\\":" + f.Top + ",\\"width\\":" + f.Width + ",\\"height\\":" + f.Height + "}");
             Console.Out.Flush();
+            t.Start();
         };
         Application.Run(f);
     }
@@ -1581,12 +1590,36 @@ public static class Program {
 `,
     );
     try {
-      const region: Bounds = {
-        x: Math.max(0, 80 - screenInfo.left),
-        y: Math.max(0, 80 - screenInfo.top),
-        width: 700,
-        height: 520,
+      const flashBounds: Bounds = {
+        x: Math.max(0, Number(flasher.ready["left"]) - screenInfo.left),
+        y: Math.max(0, Number(flasher.ready["top"]) - screenInfo.top),
+        width: Number(flasher.ready["width"]),
+        height: Number(flasher.ready["height"]),
       };
+      const fullCanvas: Bounds = {
+        x: 0,
+        y: 0,
+        width: screenInfo.width,
+        height: screenInfo.height,
+      };
+      // Positive control: prove the flashing unapproved canary actually paints
+      // magenta over the approved window on unscoped screenshots.
+      let unscopedMagenta = 0;
+      for (let i = 0; i < 20 && unscopedMagenta <= 500; i++) {
+        const unscoped = await run({ type: "screenshot" });
+        expect(unscoped.ok).toBe(true);
+        unscopedMagenta = Math.max(
+          unscopedMagenta,
+          countMagentaIn(unscoped.screenshotPng!, flashBounds),
+        );
+        if (unscopedMagenta <= 500) {
+          await Bun.sleep(15);
+        }
+      }
+      console.log(
+        `[BOFF-18783] Flashing canary positive control (unscoped magenta): ${unscopedMagenta}`,
+      );
+      expect(unscopedMagenta).toBeGreaterThan(500);
       const marker = center(press);
       let succeeded = 0;
       let sawApprovedPixels = false;
@@ -1597,7 +1630,7 @@ public static class Program {
         times.push(Math.round(performance.now() - t0));
         if (shot.ok) {
           succeeded++;
-          expect(countMagentaIn(shot.screenshotPng!, region)).toBe(0);
+          expect(countMagentaIn(shot.screenshotPng!, fullCanvas)).toBe(0);
           const p = pixelAt(shot.screenshotPng!, marker.x, marker.y);
           if (p[0]! !== 0 || p[1]! !== 0 || p[2]! !== 0) {
             sawApprovedPixels = true;

@@ -1112,7 +1112,8 @@ namespace VibeDeskWindows
         {
             Captured,
             Skipped,
-            Retry
+            Retry,
+            Unstable
         }
 
         private class CapturedWindow
@@ -1370,7 +1371,9 @@ namespace VibeDeskWindows
                         BlackOutLocalRects(confirm, winBefore, foreignBefore);
                         if (!BitmapsEqualRgb(bmp, confirm))
                         {
-                            return CaptureOutcome.Retry;
+                            capturedBounds = winBefore;
+                            capturedFrame = frameBefore;
+                            return CaptureOutcome.Unstable;
                         }
                     }
 
@@ -1479,6 +1482,34 @@ namespace VibeDeskWindows
                         needRetry = true;
                         break;
                     }
+                    if (outcome == CaptureOutcome.Unstable)
+                    {
+                        if (attempt < 2)
+                        {
+                            needRetry = true;
+                            break;
+                        }
+                        // On the final attempt, isolate a continuously animating
+                        // approved window by painting its region black so other
+                        // approved windows still render without exposing
+                        // unverified pixels.
+                        Rectangle unstableClip = Rectangle.Intersect(Rectangle.Intersect(frame, bounds), screen);
+                        if (unstableClip.Width > 0 && unstableClip.Height > 0)
+                        {
+                            graphics.FillRectangle(
+                                Brushes.Black,
+                                unstableClip.Left - screen.Left,
+                                unstableClip.Top - screen.Top,
+                                unstableClip.Width,
+                                unstableClip.Height);
+                            CapturedWindow cw = new CapturedWindow();
+                            cw.Handle = layer.Handle;
+                            cw.Pid = layer.Pid;
+                            cw.Bounds = bounds;
+                            rendered.Add(cw);
+                        }
+                        continue;
+                    }
                     if (outcome == CaptureOutcome.Skipped)
                     {
                         continue;
@@ -1571,6 +1602,7 @@ namespace VibeDeskWindows
                         Thread.Sleep(100);
                         continue;
                     }
+                    bool newlyCoveredApproved = false;
                     using (Region aboveApproved = new Region())
                     {
                         aboveApproved.MakeEmpty();
@@ -1588,6 +1620,25 @@ namespace VibeDeskWindows
                                 {
                                     aboveApproved.Union(box);
                                 }
+                                else
+                                {
+                                    // A newly visible approved window opened
+                                    // above a rendered window during capture.
+                                    // Retry on early attempts; on the final
+                                    // attempt mask its uncovered rectangle so
+                                    // pixels from underneath are never leaked.
+                                    if (attempt < 2)
+                                    {
+                                        newlyCoveredApproved = true;
+                                        break;
+                                    }
+                                    using (Region cover = new Region(box))
+                                    {
+                                        cover.Exclude(aboveApproved);
+                                        cover.Translate(-screen.Left, -screen.Top);
+                                        graphics.FillRegion(Brushes.Black, cover);
+                                    }
+                                }
                             }
                             else
                             {
@@ -1599,6 +1650,11 @@ namespace VibeDeskWindows
                                 }
                             }
                         }
+                    }
+                    if (newlyCoveredApproved)
+                    {
+                        Thread.Sleep(100);
+                        continue;
                     }
                 }
 
