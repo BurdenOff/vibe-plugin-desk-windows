@@ -92,6 +92,26 @@ export function defaultTaskkill(env: Record<string, string>): string {
   return win32.join(systemRoot(env), "System32", "taskkill.exe");
 }
 
+/** `mstsc.exe` by its absolute path, to launch Remote Desktop sessions (P5-19e). */
+export function defaultMstsc(env: Record<string, string>): string {
+  return win32.join(systemRoot(env), "System32", "mstsc.exe");
+}
+
+/** `cmdkey.exe` by its absolute path, to stage and remove temporary RDP credentials (P5-19e). */
+export function defaultCmdkey(env: Record<string, string>): string {
+  return win32.join(systemRoot(env), "System32", "cmdkey.exe");
+}
+
+/** `icacls.exe` by its absolute path, to lock temporary RDP files to the robot user (P5-19e). */
+export function defaultIcacls(env: Record<string, string>): string {
+  return win32.join(systemRoot(env), "System32", "icacls.exe");
+}
+
+/** `whoami.exe` by its absolute path, to resolve the current robot user's SID for ACLs (P5-19e). */
+export function defaultWhoami(env: Record<string, string>): string {
+  return win32.join(systemRoot(env), "System32", "whoami.exe");
+}
+
 /**
  * The helper command line. `-ExecutionPolicy Bypass` applies to this one
  * process only; the machine's policy is not changed. `-NoProfile` keeps the

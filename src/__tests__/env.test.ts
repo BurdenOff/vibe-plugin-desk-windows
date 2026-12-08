@@ -2,8 +2,12 @@ import { describe, expect, test } from "bun:test";
 
 import {
   defaultCmd,
+  defaultCmdkey,
+  defaultIcacls,
+  defaultMstsc,
   defaultPowerShell,
   defaultTaskkill,
+  defaultWhoami,
   deskEnv,
   helperCommand,
   PASSED_ENV,
@@ -49,6 +53,10 @@ describe("system paths", () => {
     );
     expect(defaultCmd(env)).toBe("D:\\Win\\System32\\cmd.exe");
     expect(defaultTaskkill(env)).toBe("D:\\Win\\System32\\taskkill.exe");
+    expect(defaultMstsc(env)).toBe("D:\\Win\\System32\\mstsc.exe");
+    expect(defaultCmdkey(env)).toBe("D:\\Win\\System32\\cmdkey.exe");
+    expect(defaultIcacls(env)).toBe("D:\\Win\\System32\\icacls.exe");
+    expect(defaultWhoami(env)).toBe("D:\\Win\\System32\\whoami.exe");
   });
 
   test("a relative or quoted SystemRoot falls back to C:\\Windows", () => {
