@@ -177,6 +177,35 @@ describe("app scope on the Windows desk (BOFF-18648)", () => {
     }
   });
 
+  test("a scoped screenshot without verified per-window pixel provenance is refused (BOFF-18783 / DR10)", async () => {
+    const unverified = new WindowsDeskBackend({
+      start: fakeStarter("ready", [], { FAKE_UNVERIFIED_PROVENANCE: "1" }),
+      shell: posixShell,
+      env: { PATH: process.env.PATH ?? "", SystemRoot: "C:\\Windows" },
+    });
+    desks.push(unverified);
+    const result = await scoped(
+      unverified,
+      { type: "screenshot" },
+      { apps: ["notepad"] },
+    );
+    expect(result).toEqual({
+      ok: false,
+      error: {
+        code: "DESK_OFFLINE",
+        message: "scoped screenshot lacks verified per-window pixel provenance",
+      },
+    });
+    expect(result.screenshotPng).toBeUndefined();
+    // Unscoped screenshots (cloud desks) do not require window-composition provenance.
+    const unscoped = await unverified.act(
+      { type: "screenshot" },
+      { deskId: "d", signal: new AbortController().signal, paths: {} },
+    );
+    expect(unscoped.ok).toBe(true);
+    expect(unscoped.screenshotPng).toBeDefined();
+  });
+
   test("without a scope (a cloud or unscoped desk) nothing changes", async () => {
     const backend = desk();
     const result = await backend.act(

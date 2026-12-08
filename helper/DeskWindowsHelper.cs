@@ -84,6 +84,7 @@ using System.Collections.Generic;
 using System.ComponentModel;
 using System.Diagnostics;
 using System.Drawing;
+using System.Drawing.Drawing2D;
 using System.Drawing.Imaging;
 using System.IO;
 using System.Runtime.InteropServices;
@@ -325,16 +326,12 @@ namespace VibeDeskWindows
         [DllImport("dwmapi.dll", EntryPoint = "DwmGetWindowAttribute")]
         public static extern int DwmGetWindowRect(IntPtr hWnd, int attribute, out RECT value, int size);
 
-        // App scope (BOFF-18648): see-through windows, the DPI for rounded
-        // corners, and keys the person already holds.
-        public const long WS_EX_LAYERED = 0x00080000L;
-        public const int ERROR_REGION = 0;
+        // App scope (BOFF-18648, BOFF-18783): per-window screenshot
+        // composition (PW_RENDERFULLCONTENT) and keys the person already holds.
+        public const uint PW_RENDERFULLCONTENT = 0x00000002;
 
-        [DllImport("user32.dll")]
-        public static extern int GetWindowRgnBox(IntPtr hWnd, out RECT rect);
-
-        [DllImport("user32.dll")]
-        public static extern uint GetDpiForWindow(IntPtr hWnd);
+        [DllImport("user32.dll", SetLastError = true)]
+        public static extern bool PrintWindow(IntPtr hWnd, IntPtr hdcBlt, uint nFlags);
 
         [DllImport("user32.dll")]
         public static extern short GetAsyncKeyState(int vk);
@@ -442,6 +439,52 @@ namespace VibeDeskWindows
 
         [DllImport("kernel32.dll", SetLastError = true)]
         public static extern bool SetHandleInformation(IntPtr handle, uint mask, uint flags);
+
+        public const long WS_EX_LAYERED = 0x00080000L;
+
+        [DllImport("gdi32.dll")]
+        public static extern IntPtr CreateRectRgn(int left, int top, int right, int bottom);
+
+        [DllImport("gdi32.dll")]
+        public static extern bool DeleteObject(IntPtr obj);
+
+        [DllImport("user32.dll")]
+        public static extern int GetWindowRgn(IntPtr hWnd, IntPtr hRgn);
+
+        [DllImport("dwmapi.dll")]
+        public static extern int DwmIsCompositionEnabled(out bool enabled);
+
+        public const int GWL_STYLE = -16;
+        public const long WS_CHILD = 0x40000000L;
+        public const uint EVENT_OBJECT_CREATE = 0x8000;
+        public const uint EVENT_OBJECT_DESTROY = 0x8001;
+        public const uint EVENT_OBJECT_SHOW = 0x8002;
+        public const uint EVENT_OBJECT_HIDE = 0x8003;
+        public const uint EVENT_OBJECT_LOCATIONCHANGE = 0x800B;
+        public const uint EVENT_OBJECT_PARENTCHANGE = 0x800F;
+        public const uint WINEVENT_OUTOFCONTEXT = 0x0000;
+        public const uint WINEVENT_SKIPOWNPROCESS = 0x0002;
+
+        public delegate void WinEventDelegate(
+            IntPtr hWinEventHook, uint eventType, IntPtr hwnd,
+            int idObject, int idChild, uint dwEventThread, uint dwmsEventTime);
+
+        [DllImport("user32.dll")]
+        public static extern IntPtr SetWinEventHook(
+            uint eventMin, uint eventMax, IntPtr hmodWinEventProc,
+            WinEventDelegate lpfnWinEventProc, uint idProcess, uint idThread, uint dwFlags);
+
+        [DllImport("user32.dll")]
+        public static extern bool UnhookWinEvent(IntPtr hWinEventHook);
+
+        public static long Style(IntPtr hWnd)
+        {
+            if (IntPtr.Size == 8)
+            {
+                return GetWindowLongPtr64(hWnd, GWL_STYLE).ToInt64();
+            }
+            return GetWindowLong32(hWnd, GWL_STYLE);
+        }
 
         public static long ExStyle(IntPtr hWnd)
         {
@@ -1033,24 +1076,30 @@ namespace VibeDeskWindows
             {
                 using (Graphics graphics = Graphics.FromImage(image))
                 {
-                    // With an app scope the window layout is read before and
-                    // after the capture, and only what approved apps show on
-                    // top in both is kept: a window that moved meanwhile is
-                    // never shown where it was not checked (BOFF-18648).
-                    // With an app scope the frame is kept only when the
-                    // window layout (each window, its place and its order) is
-                    // the same before and after the capture; otherwise it is
-                    // taken again, up to three times (BOFF-18648).
-                    Region keep = null;
-                    for (int attempt = 0; ; attempt++)
+                    if (appScope != null)
                     {
-                        string layoutBefore = null;
-                        List<Layer> layers = null;
-                        if (appScope != null)
+                        // With an app scope (BOFF-18783 / DR10) the desktop
+                        // framebuffer is never read: the screenshot is
+                        // composed strictly from per-window captures
+                        // (PrintWindow PW_RENDERFULLCONTENT) of approved
+                        // windows onto a black canvas, so unapproved pixels
+                        // behind transparent non-layered windows or from
+                        // transient windows flashing during capture cannot
+                        // enter the image.
+                        int masked = ComposeScopedScreenshot(graphics, screen);
+                        reply["scoped"] = true;
+                        reply["provenance"] = "window-composition";
+                        if (uiaError == null)
                         {
-                            layers = Layers();
-                            layoutBefore = LayoutKey(layers) + ChildrenKey(ForeignChildren(layers));
+                            reply["masked"] = masked;
                         }
+                        else
+                        {
+                            reply["unmasked"] = uiaError;
+                        }
+                    }
+                    else
+                    {
                         try
                         {
                             graphics.CopyFromScreen(screen.Left, screen.Top, 0, 0, screen.Size, CopyPixelOperation.SourceCopy);
@@ -1060,68 +1109,24 @@ namespace VibeDeskWindows
                             throw new OpException("DESK_OFFLINE",
                                 "the screen cannot be captured (it is locked, or the secure desktop is showing): " + Clip(ex.Message, 100));
                         }
-                        if (layers == null)
+                        if (uiaError == null)
                         {
-                            break;
-                        }
-                        List<Layer> layersAfter = Layers();
-                        if (LayoutKey(layersAfter) + ChildrenKey(ForeignChildren(layersAfter)) == layoutBefore)
-                        {
-                            keep = VisibleInScope(layers);
-                            // Child windows that another app's process draws
-                            // inside an approved window are black too.
-                            foreach (Rectangle foreign in ForeignChildren(layers))
+                            List<Rectangle> secrets;
+                            try
                             {
-                                keep.Exclude(foreign);
+                                secrets = SecretRectangles();
                             }
-                            break;
-                        }
-                        if (attempt >= 2)
-                        {
-                            throw new OpException("DESK_OFFLINE",
-                                "the windows kept moving while the screen was captured, so what the approved apps show cannot be told apart; try again");
-                        }
-                        Thread.Sleep(100);
-                    }
-                    if (keep != null)
-                    {
-                        using (Region hidden = new Region(screen))
-                        {
-                            hidden.Exclude(keep);
-                            hidden.Translate(-screen.Left, -screen.Top);
-                            graphics.FillRegion(Brushes.Black, hidden);
-                        }
-                        keep.Dispose();
-                        reply["scoped"] = true;
-                    }
-                    if (uiaError == null)
-                    {
-                        List<Rectangle> secrets;
-                        try
-                        {
-                            secrets = SecretRectangles();
-                        }
-                        catch (Exception ex)
-                        {
-                            // Never return an unmasked frame silently.
-                            throw new OpException("DESK_OFFLINE", "secret fields could not be located: " + Clip(ex.Message, 120));
-                        }
-                        int masked = 0;
-                        foreach (Rectangle secret in secrets)
-                        {
-                            Rectangle local = new Rectangle(secret.X - screen.Left, secret.Y - screen.Top, secret.Width, secret.Height);
-                            local.Intersect(new Rectangle(0, 0, screen.Width, screen.Height));
-                            if (local.Width > 0 && local.Height > 0)
+                            catch (Exception ex)
                             {
-                                graphics.FillRectangle(Brushes.Black, local);
-                                masked++;
+                                // Never return an unmasked frame silently.
+                                throw new OpException("DESK_OFFLINE", "secret fields could not be located: " + Clip(ex.Message, 120));
                             }
+                            reply["masked"] = MaskRectangles(graphics, screen, secrets);
                         }
-                        reply["masked"] = masked;
-                    }
-                    else
-                    {
-                        reply["unmasked"] = uiaError;
+                        else
+                        {
+                            reply["unmasked"] = uiaError;
+                        }
                     }
                 }
                 using (MemoryStream png = new MemoryStream())
@@ -1131,6 +1136,799 @@ namespace VibeDeskWindows
                 }
             }
             return reply;
+        }
+
+        private static int MaskRectangles(Graphics graphics, Rectangle screen, List<Rectangle> secrets)
+        {
+            int masked = 0;
+            foreach (Rectangle secret in secrets)
+            {
+                Rectangle local = new Rectangle(secret.X - screen.Left, secret.Y - screen.Top, secret.Width, secret.Height);
+                local.Intersect(new Rectangle(0, 0, screen.Width, screen.Height));
+                if (local.Width > 0 && local.Height > 0)
+                {
+                    graphics.FillRectangle(Brushes.Black, local);
+                    masked++;
+                }
+            }
+            return masked;
+        }
+
+        private enum CaptureOutcome
+        {
+            Captured,
+            Skipped,
+            Retry,
+            Unstable
+        }
+
+        private class CapturedWindow
+        {
+            public IntPtr Handle;
+            public uint Pid;
+            public Rectangle Bounds;
+        }
+
+        /// <summary>
+        /// Verify that the already-opened process handle belongs to an
+        /// approved app, reading the image name directly from the handle
+        /// rather than any PID-keyed cache (BOFF-18783 / DR10).
+        /// </summary>
+        private static bool ProcessHandleInScope(IntPtr process)
+        {
+            if (appScope == null)
+            {
+                return true;
+            }
+            if (process == IntPtr.Zero)
+            {
+                return false;
+            }
+            StringBuilder path = new StringBuilder(1024);
+            int length = path.Capacity;
+            if (!Native.QueryFullProcessImageNameW(process, 0, path, ref length) || length <= 0)
+            {
+                return false;
+            }
+            string exe = Path.GetFileName(path.ToString(0, length)).Trim().ToLowerInvariant();
+            if (exe.Length == 0)
+            {
+                return false;
+            }
+            string bare = exe.EndsWith(".exe", StringComparison.Ordinal) ? exe.Substring(0, exe.Length - 4) : exe;
+            return appScope.Contains(exe) || (bare.Length > 0 && appScope.Contains(bare));
+        }
+
+        private static void BlackOutLocalRects(Bitmap bmp, Rectangle winBounds, List<Rectangle> screenRects)
+        {
+            if (screenRects.Count == 0)
+            {
+                return;
+            }
+            using (Graphics wg = Graphics.FromImage(bmp))
+            {
+                Rectangle localBounds = new Rectangle(0, 0, winBounds.Width, winBounds.Height);
+                foreach (Rectangle rect in screenRects)
+                {
+                    Rectangle local = new Rectangle(
+                        rect.X - winBounds.Left, rect.Y - winBounds.Top,
+                        rect.Width, rect.Height);
+                    local.Intersect(localBounds);
+                    if (local.Width > 0 && local.Height > 0)
+                    {
+                        wg.FillRectangle(Brushes.Black, local);
+                    }
+                }
+            }
+        }
+
+        private static bool RenderWindowToBitmap(IntPtr hWnd, Bitmap bmp)
+        {
+            using (Graphics wg = Graphics.FromImage(bmp))
+            {
+                wg.Clear(Color.Black);
+                IntPtr hdc = wg.GetHdc();
+                try
+                {
+                    return Native.PrintWindow(hWnd, hdc, Native.PW_RENDERFULLCONTENT);
+                }
+                finally
+                {
+                    wg.ReleaseHdc(hdc);
+                }
+            }
+        }
+
+        /// <summary>
+        /// Capture one approved top-level window into an isolated black-backed
+        /// bitmap via PrintWindow(PW_RENDERFULLCONTENT) while pinning its
+        /// process handle so PID/HWND recycling cannot substitute another app
+        /// (BOFF-18783 / DR10). Takes a confirming second capture bracketing a
+        /// foreign-child check and verifies pixel-exact RGB stability across
+        /// both frames so a transient foreign child window flashing during
+        /// PrintWindow cannot escape undetected. Never falls back to CopyFromScreen.
+        /// </summary>
+        private static CaptureOutcome CaptureApprovedWindow(
+            Layer layer, Rectangle screen,
+            out Rectangle capturedBounds, out Rectangle capturedFrame,
+            out Bitmap bitmap, out int maskedSecrets)
+        {
+            capturedBounds = Rectangle.Empty;
+            capturedFrame = Rectangle.Empty;
+            bitmap = null;
+            maskedSecrets = 0;
+
+            IntPtr proc = Native.OpenProcess(Native.PROCESS_QUERY_LIMITED_INFORMATION, false, layer.Pid);
+            if (proc == IntPtr.Zero)
+            {
+                if (!Native.IsWindow(layer.Handle) || !Native.IsWindowVisible(layer.Handle)
+                    || Native.IsIconic(layer.Handle) || IsCloaked(layer.Handle))
+                {
+                    return CaptureOutcome.Skipped;
+                }
+                throw new OpException("DESK_OFFLINE",
+                    "approved window process could not be verified for pixel provenance");
+            }
+            try
+            {
+                if (!Native.IsWindow(layer.Handle) || !Native.IsWindowVisible(layer.Handle)
+                    || Native.IsIconic(layer.Handle) || IsCloaked(layer.Handle))
+                {
+                    return CaptureOutcome.Skipped;
+                }
+                // Verify the executable directly on the pinned process handle
+                // (never trusting any PID-keyed cache across retries).
+                if (!ProcessHandleInScope(proc))
+                {
+                    return CaptureOutcome.Retry;
+                }
+                uint pidBefore;
+                Native.GetWindowThreadProcessId(layer.Handle, out pidBefore);
+                if (pidBefore != layer.Pid)
+                {
+                    return Native.IsWindow(layer.Handle) ? CaptureOutcome.Retry : CaptureOutcome.Skipped;
+                }
+                Native.RECT rectBefore;
+                if (!Native.GetWindowRect(layer.Handle, out rectBefore)
+                    || rectBefore.Right <= rectBefore.Left || rectBefore.Bottom <= rectBefore.Top)
+                {
+                    return CaptureOutcome.Skipped;
+                }
+                Rectangle winBefore = Rectangle.FromLTRB(rectBefore.Left, rectBefore.Top, rectBefore.Right, rectBefore.Bottom);
+                Rectangle frameBefore = FrameOfHandle(layer.Handle, winBefore);
+                Rectangle visibleClip = Rectangle.Intersect(Rectangle.Intersect(frameBefore, winBefore), screen);
+                if (visibleClip.Width <= 0 || visibleClip.Height <= 0)
+                {
+                    return CaptureOutcome.Skipped;
+                }
+                if (winBefore.Width > 16384 || winBefore.Height > 16384)
+                {
+                    throw new OpException("DESK_OFFLINE",
+                        "approved window is too large to capture with pixel provenance");
+                }
+
+                // Monitor child-window creation, visibility, location,
+                // destruction and reparenting continuously across the
+                // PrintWindow(PW_RENDERFULLCONTENT) DWM surface capture so a
+                // transient or moving foreign child window cannot escape
+                // redaction, without penalizing ordinary animations in the
+                // approved window itself.
+                StewardControls.StartChildWatch(layer.Handle, layer.Pid);
+                bool childWatchStopped = false;
+                try
+                {
+                    bool unmaskableBefore;
+                    string foreignStateBefore;
+                    List<Rectangle> foreignBefore = ForeignChildrenOf(
+                        layer.Handle, layer.Pid, out foreignStateBefore, out unmaskableBefore);
+                    if (unmaskableBefore)
+                    {
+                        capturedBounds = winBefore;
+                        capturedFrame = frameBefore;
+                        return CaptureOutcome.Unstable;
+                    }
+
+                    bool secChangedBefore;
+                    List<Rectangle> secretsBefore = SecretRectanglesForWindow(layer.Handle, out secChangedBefore);
+                    if (secChangedBefore)
+                    {
+                        return CaptureOutcome.Retry;
+                    }
+                    string secretsKeyBefore = ChildrenKey(secretsBefore);
+
+                    Bitmap bmp = new Bitmap(winBefore.Width, winBefore.Height, PixelFormat.Format32bppRgb);
+                    bool kept = false;
+                    try
+                    {
+                        if (!RenderWindowToBitmap(layer.Handle, bmp))
+                        {
+                            if (!Native.IsWindow(layer.Handle) || !Native.IsWindowVisible(layer.Handle)
+                                || Native.IsIconic(layer.Handle) || IsCloaked(layer.Handle))
+                            {
+                                return CaptureOutcome.Skipped;
+                            }
+                            throw new OpException("DESK_OFFLINE",
+                                "approved window could not be captured (PrintWindow failed)");
+                        }
+
+                        // Re-verify process ownership, bounds, foreign children
+                        // and secret-field bounds while the process handle is
+                        // still held open.
+                        uint pidAfter;
+                        Native.GetWindowThreadProcessId(layer.Handle, out pidAfter);
+                        if (pidAfter != layer.Pid)
+                        {
+                            return Native.IsWindow(layer.Handle) ? CaptureOutcome.Retry : CaptureOutcome.Skipped;
+                        }
+                        Native.RECT rectAfter;
+                        if (!Native.GetWindowRect(layer.Handle, out rectAfter))
+                        {
+                            return CaptureOutcome.Skipped;
+                        }
+                        Rectangle winAfter = Rectangle.FromLTRB(rectAfter.Left, rectAfter.Top, rectAfter.Right, rectAfter.Bottom);
+                        if (winAfter != winBefore)
+                        {
+                            return CaptureOutcome.Retry;
+                        }
+                        bool unmaskableAfter;
+                        string foreignStateAfter;
+                        ForeignChildrenOf(layer.Handle, layer.Pid, out foreignStateAfter, out unmaskableAfter);
+                        if (unmaskableAfter || foreignStateAfter != foreignStateBefore)
+                        {
+                            return CaptureOutcome.Retry;
+                        }
+                        bool secChangedAfter;
+                        List<Rectangle> secretsAfter = SecretRectanglesForWindow(layer.Handle, out secChangedAfter);
+                        if (secChangedAfter || ChildrenKey(secretsAfter) != secretsKeyBefore)
+                        {
+                            return CaptureOutcome.Retry;
+                        }
+
+                        // Drain any WinEvent notifications queued during the
+                        // render; any foreign child lifecycle, move, or
+                        // reparent event forces a retry.
+                        childWatchStopped = true;
+                        if (StewardControls.StopChildWatch())
+                        {
+                            return CaptureOutcome.Retry;
+                        }
+
+                        BlackOutLocalRects(bmp, winBefore, foreignBefore);
+                        BlackOutLocalRects(bmp, winBefore, secretsBefore);
+
+                        capturedBounds = winBefore;
+                        capturedFrame = frameBefore;
+                        bitmap = bmp;
+                        maskedSecrets = secretsBefore.Count;
+                        kept = true;
+                        return CaptureOutcome.Captured;
+                    }
+                    finally
+                    {
+                        if (!kept)
+                        {
+                            bmp.Dispose();
+                        }
+                    }
+                }
+                finally
+                {
+                    if (!childWatchStopped)
+                    {
+                        StewardControls.StopChildWatch();
+                    }
+                }
+            }
+            finally
+            {
+                Native.CloseHandle(proc);
+            }
+        }
+
+        /// <summary>
+        /// Compute which layers in `layers` (front to back) have at least one
+        /// uncovered pixel inside `screen`, so fully occluded approved windows
+        /// are never passed to PrintWindow. Shaped approved windows (those with
+        /// a custom `GetWindowRgn`) only occlude their actual painted region so
+        /// approved windows visible through their cutouts are still captured.
+        /// </summary>
+        private static bool[] VisibleLayers(List<Layer> layers, Rectangle screen, Graphics graphics)
+        {
+            bool[] hasPixels = new bool[layers.Count];
+            using (Region covered = new Region())
+            {
+                covered.MakeEmpty();
+                for (int i = 0; i < layers.Count; i++)
+                {
+                    Rectangle box = Rectangle.Intersect(layers[i].Box, screen);
+                    if (box.Width > 0 && box.Height > 0)
+                    {
+                        if (layers[i].InScope)
+                        {
+                            using (Region uncovered = new Region(box))
+                            {
+                                uncovered.Exclude(covered);
+                                hasPixels[i] = !uncovered.IsEmpty(graphics);
+                            }
+                            if (layers[i].Shaped)
+                            {
+                                Region shape = WindowShapeRegion(layers[i].Handle, layers[i].Bounds);
+                                if (shape != null)
+                                {
+                                    using (shape)
+                                    {
+                                        shape.Intersect(box);
+                                        covered.Union(shape);
+                                    }
+                                }
+                            }
+                            else
+                            {
+                                covered.Union(box);
+                            }
+                        }
+                        else
+                        {
+                            covered.Union(box);
+                        }
+                    }
+                }
+            }
+            return hasPixels;
+        }
+
+        /// <summary>
+        /// Return a managed Region describing `handle`'s window shape in screen
+        /// coordinates when it has a custom window region (`GetWindowRgn`), or
+        /// null for ordinary rectangular windows.
+        /// </summary>
+        private static Region WindowShapeRegion(IntPtr handle, Rectangle winBounds)
+        {
+            IntPtr hrgn = Native.CreateRectRgn(0, 0, 0, 0);
+            if (hrgn == IntPtr.Zero)
+            {
+                return null;
+            }
+            try
+            {
+                int rgnType = Native.GetWindowRgn(handle, hrgn);
+                if (rgnType == 0) // ERROR: no custom window region
+                {
+                    return null;
+                }
+                Region managed = Region.FromHrgn(hrgn);
+                managed.Translate(winBounds.Left, winBounds.Top);
+                return managed;
+            }
+            finally
+            {
+                Native.DeleteObject(hrgn);
+            }
+        }
+
+        /// <summary>
+        /// Compose a scoped screenshot strictly from approved windows drawn
+        /// back-to-front onto a black canvas via `PrintWindow(PW_RENDERFULLCONTENT)`
+        /// (with DWM composition required), painting unapproved windows' frames
+        /// black without ever reading the desktop framebuffer (BOFF-18783 / DR10).
+        /// Approved applications are already trusted by the user's allow list
+        /// for their own window content (spec 13 section 3.1); per-window
+        /// composition ensures unapproved windows, pixels behind transparent
+        /// non-layered DWM glass windows, and transient unapproved windows
+        /// flashing over the desktop never enter the image.
+        /// </summary>
+        private static int ComposeScopedScreenshot(Graphics graphics, Rectangle screen)
+        {
+            if (uiaError != null)
+            {
+                throw new OpException("DESK_OFFLINE",
+                    "scoped screenshots require UI Automation to mask sensitive fields: " + uiaError);
+            }
+            bool dwmEnabled = false;
+            if (Native.DwmIsCompositionEnabled(out dwmEnabled) != 0 || !dwmEnabled)
+            {
+                throw new OpException("DESK_OFFLINE",
+                    "scoped screenshots require DWM composition for per-window capture");
+            }
+            for (int attempt = 0; ; attempt++)
+            {
+                if (scopeNames != null)
+                {
+                    // Drop any cached PID->name mapping before each attempt so
+                    // recycled PIDs are always re-checked from scratch.
+                    scopeNames.Clear();
+                }
+                graphics.Clear(Color.Black);
+                graphics.CompositingMode = CompositingMode.SourceCopy;
+                List<Layer> layers = Layers();
+                bool[] visible = VisibleLayers(layers, screen, graphics);
+                List<CapturedWindow> rendered = new List<CapturedWindow>();
+                HashSet<IntPtr> skippedOccluded = new HashSet<IntPtr>();
+                int totalMaskedSecrets = 0;
+                bool needRetry = false;
+
+                for (int i = layers.Count - 1; i >= 0; i--)
+                {
+                    Layer layer = layers[i];
+                    if (!layer.InScope)
+                    {
+                        Rectangle cover = Rectangle.Intersect(layer.Box, screen);
+                        if (cover.Width > 0 && cover.Height > 0)
+                        {
+                            graphics.FillRectangle(
+                                Brushes.Black,
+                                cover.Left - screen.Left,
+                                cover.Top - screen.Top,
+                                cover.Width,
+                                cover.Height);
+                        }
+                        continue;
+                    }
+                    if (!visible[i])
+                    {
+                        skippedOccluded.Add(layer.Handle);
+                        continue;
+                    }
+
+                    Rectangle bounds;
+                    Rectangle frame;
+                    Bitmap bmp;
+                    int windowSecrets;
+                    CaptureOutcome outcome = CaptureApprovedWindow(layer, screen, out bounds, out frame, out bmp, out windowSecrets);
+                    if (outcome == CaptureOutcome.Retry)
+                    {
+                        needRetry = true;
+                        break;
+                    }
+                    if (outcome == CaptureOutcome.Unstable)
+                    {
+                        if (attempt < 2)
+                        {
+                            needRetry = true;
+                            break;
+                        }
+                        // On the final attempt, isolate a continuously animating
+                        // or unmaskable approved window by painting its region
+                        // black so other approved windows still render without
+                        // exposing unverified pixels.
+                        Rectangle unstableClip = Rectangle.Intersect(Rectangle.Intersect(frame, bounds), screen);
+                        if (unstableClip.Width > 0 && unstableClip.Height > 0)
+                        {
+                            graphics.FillRectangle(
+                                Brushes.Black,
+                                unstableClip.Left - screen.Left,
+                                unstableClip.Top - screen.Top,
+                                unstableClip.Width,
+                                unstableClip.Height);
+                            CapturedWindow cw = new CapturedWindow();
+                            cw.Handle = layer.Handle;
+                            cw.Pid = layer.Pid;
+                            cw.Bounds = bounds;
+                            rendered.Add(cw);
+                        }
+                        continue;
+                    }
+                    if (outcome == CaptureOutcome.Skipped)
+                    {
+                        continue;
+                    }
+                    using (bmp)
+                    {
+                        Rectangle clip = Rectangle.Intersect(Rectangle.Intersect(frame, bounds), screen);
+                        if (clip.Width > 0 && clip.Height > 0)
+                        {
+                            Rectangle src = new Rectangle(
+                                clip.Left - bounds.Left, clip.Top - bounds.Top,
+                                clip.Width, clip.Height);
+                            Rectangle dst = new Rectangle(
+                                clip.Left - screen.Left, clip.Top - screen.Top,
+                                clip.Width, clip.Height);
+                            Region shape = layer.Shaped ? WindowShapeRegion(layer.Handle, bounds) : null;
+                            if (shape != null)
+                            {
+                                using (shape)
+                                {
+                                    GraphicsState saved = graphics.Save();
+                                    try
+                                    {
+                                        shape.Translate(-screen.Left, -screen.Top);
+                                        graphics.SetClip(shape, CombineMode.Intersect);
+                                        graphics.DrawImage(bmp, dst, src, GraphicsUnit.Pixel);
+                                    }
+                                    finally
+                                    {
+                                        graphics.Restore(saved);
+                                    }
+                                }
+                            }
+                            else
+                            {
+                                graphics.DrawImage(bmp, dst, src, GraphicsUnit.Pixel);
+                            }
+                            CapturedWindow cw = new CapturedWindow();
+                            cw.Handle = layer.Handle;
+                            cw.Pid = layer.Pid;
+                            cw.Bounds = bounds;
+                            rendered.Add(cw);
+                            totalMaskedSecrets += windowSecrets;
+                        }
+                    }
+                }
+
+                if (needRetry)
+                {
+                    if (attempt >= 2)
+                    {
+                        throw new OpException("DESK_OFFLINE",
+                            "approved windows kept changing while the screenshot was composed; try again");
+                    }
+                    Thread.Sleep(100);
+                    continue;
+                }
+
+                // Re-check Z-order and occlusion after capture: verify the
+                // rendered approved windows kept the exact same front-to-back
+                // Z-order they were painted in (retrying on any Z-order swap
+                // or disappeared window), then paint black any unapproved
+                // window covering a rendered approved window while preserving
+                // pixels of higher approved windows.
+                if (rendered.Count > 0 || skippedOccluded.Count > 0)
+                {
+                    if (scopeNames != null)
+                    {
+                        scopeNames.Clear();
+                    }
+                    List<Layer> layersAfter = Layers();
+                    if (skippedOccluded.Count > 0)
+                    {
+                        bool[] visibleAfter = VisibleLayers(layersAfter, screen, graphics);
+                        bool exposedSkipped = false;
+                        for (int i = 0; i < layersAfter.Count; i++)
+                        {
+                            if (layersAfter[i].InScope && visibleAfter[i] && skippedOccluded.Contains(layersAfter[i].Handle))
+                            {
+                                exposedSkipped = true;
+                                break;
+                            }
+                        }
+                        if (exposedSkipped)
+                        {
+                            if (attempt >= 2)
+                            {
+                                throw new OpException("DESK_OFFLINE",
+                                    "occluded approved windows kept shifting while the screenshot was composed; try again");
+                            }
+                            Thread.Sleep(100);
+                            continue;
+                        }
+                    }
+                    HashSet<IntPtr> renderedHandles = new HashSet<IntPtr>();
+                    foreach (CapturedWindow cw in rendered)
+                    {
+                        renderedHandles.Add(cw.Handle);
+                    }
+                    // `rendered` was accumulated back-to-front; reverse for front-to-back order.
+                    List<IntPtr> initialOrder = new List<IntPtr>(rendered.Count);
+                    for (int i = rendered.Count - 1; i >= 0; i--)
+                    {
+                        initialOrder.Add(rendered[i].Handle);
+                    }
+                    List<IntPtr> finalOrder = new List<IntPtr>(rendered.Count);
+                    int lowestRendered = -1;
+                    for (int i = 0; i < layersAfter.Count; i++)
+                    {
+                        if (renderedHandles.Contains(layersAfter[i].Handle))
+                        {
+                            finalOrder.Add(layersAfter[i].Handle);
+                            lowestRendered = i;
+                        }
+                    }
+                    bool orderChanged = finalOrder.Count != initialOrder.Count;
+                    if (!orderChanged)
+                    {
+                        for (int i = 0; i < initialOrder.Count; i++)
+                        {
+                            if (finalOrder[i] != initialOrder[i])
+                            {
+                                orderChanged = true;
+                                break;
+                            }
+                        }
+                    }
+                    if (orderChanged)
+                    {
+                        if (attempt >= 2)
+                        {
+                            throw new OpException("DESK_OFFLINE",
+                                "approved window order changed while the screenshot was composed; try again");
+                        }
+                        Thread.Sleep(100);
+                        continue;
+                    }
+                    bool newlyCoveredApproved = false;
+                    using (Region aboveApproved = new Region())
+                    {
+                        aboveApproved.MakeEmpty();
+                        for (int i = 0; i < lowestRendered; i++)
+                        {
+                            Layer layerAfter = layersAfter[i];
+                            Rectangle box = Rectangle.Intersect(layerAfter.Box, screen);
+                            if (box.Width <= 0 || box.Height <= 0)
+                            {
+                                continue;
+                            }
+                            if (layerAfter.InScope)
+                            {
+                                if (renderedHandles.Contains(layerAfter.Handle))
+                                {
+                                    if (layerAfter.Shaped)
+                                    {
+                                        Region paintedShape = WindowShapeRegion(layerAfter.Handle, layerAfter.Bounds);
+                                        if (paintedShape != null)
+                                        {
+                                            using (paintedShape)
+                                            {
+                                                paintedShape.Intersect(box);
+                                                aboveApproved.Union(paintedShape);
+                                            }
+                                        }
+                                    }
+                                    else
+                                    {
+                                        aboveApproved.Union(box);
+                                    }
+                                }
+                                else
+                                {
+                                    // A newly visible approved window opened
+                                    // above a rendered window during capture.
+                                    // Retry on early attempts; on the final
+                                    // attempt mask its uncovered rectangle so
+                                    // pixels from underneath are never leaked.
+                                    if (attempt < 2)
+                                    {
+                                        newlyCoveredApproved = true;
+                                        break;
+                                    }
+                                    using (Region cover = new Region(box))
+                                    {
+                                        cover.Exclude(aboveApproved);
+                                        cover.Translate(-screen.Left, -screen.Top);
+                                        graphics.FillRegion(Brushes.Black, cover);
+                                    }
+                                }
+                            }
+                            else
+                            {
+                                using (Region cover = new Region(box))
+                                {
+                                    cover.Exclude(aboveApproved);
+                                    cover.Translate(-screen.Left, -screen.Top);
+                                    graphics.FillRegion(Brushes.Black, cover);
+                                }
+                            }
+                        }
+                    }
+                    if (newlyCoveredApproved)
+                    {
+                        Thread.Sleep(100);
+                        continue;
+                    }
+                }
+
+                // Re-check that the desktop did not lock or switch to the
+                // secure desktop while composing, and that every rendered
+                // window kept its ownership and bounds.
+                RequireUserDesktop();
+
+                bool windowChanged = false;
+                foreach (CapturedWindow cw in rendered)
+                {
+                    uint pidNow;
+                    Native.RECT rectNow;
+                    if (!Native.IsWindow(cw.Handle)
+                        || !Native.IsWindowVisible(cw.Handle)
+                        || Native.IsIconic(cw.Handle)
+                        || IsCloaked(cw.Handle)
+                        || Native.GetWindowThreadProcessId(cw.Handle, out pidNow) == 0
+                        || pidNow != cw.Pid
+                        || !Native.GetWindowRect(cw.Handle, out rectNow)
+                        || Rectangle.FromLTRB(rectNow.Left, rectNow.Top, rectNow.Right, rectNow.Bottom) != cw.Bounds)
+                    {
+                        windowChanged = true;
+                        break;
+                    }
+                    IntPtr checkProc = Native.OpenProcess(Native.PROCESS_QUERY_LIMITED_INFORMATION, false, pidNow);
+                    bool stillApproved = false;
+                    if (checkProc != IntPtr.Zero)
+                    {
+                        try
+                        {
+                            stillApproved = ProcessHandleInScope(checkProc);
+                        }
+                        finally
+                        {
+                            Native.CloseHandle(checkProc);
+                        }
+                    }
+                    if (!stillApproved)
+                    {
+                        windowChanged = true;
+                        break;
+                    }
+                }
+
+                if (windowChanged)
+                {
+                    if (attempt >= 2)
+                    {
+                        throw new OpException("DESK_OFFLINE",
+                            "approved windows kept changing while composing the screenshot; try again");
+                    }
+                    Thread.Sleep(100);
+                    continue;
+                }
+
+                return totalMaskedSecrets;
+            }
+        }
+
+        /// <summary>
+        /// Password fields, and edit fields whose name says they hold a secret,
+        /// inside one approved top-level window. Called around each window's
+        /// PrintWindow capture so redaction bounds are validated per window and
+        /// applied directly to its bitmap before composition. Reports
+        /// `windowChanged = true` if the window disappeared before its controls
+        /// could be inspected.
+        /// </summary>
+        private static List<Rectangle> SecretRectanglesForWindow(IntPtr handle, out bool windowChanged)
+        {
+            windowChanged = false;
+            List<Rectangle> rects = new List<Rectangle>();
+            CacheRequest cache = new CacheRequest();
+            cache.Add(AutomationElement.NameProperty);
+            cache.Add(AutomationElement.ControlTypeProperty);
+            cache.Add(AutomationElement.IsPasswordProperty);
+            cache.Add(AutomationElement.BoundingRectangleProperty);
+            Condition candidates = new AndCondition(
+                new PropertyCondition(AutomationElement.IsOffscreenProperty, false),
+                new OrCondition(
+                    new PropertyCondition(AutomationElement.IsPasswordProperty, true),
+                    new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Edit)));
+
+            AutomationElementCollection found;
+            try
+            {
+                AutomationElement root = AutomationElement.FromHandle(handle);
+                using (cache.Activate())
+                {
+                    found = root.FindAll(TreeScope.Subtree, candidates);
+                }
+            }
+            catch (ElementNotAvailableException)
+            {
+                windowChanged = true;
+                return rects;
+            }
+            catch (Exception ex)
+            {
+                throw new OpException("DESK_OFFLINE", "secret fields could not be located: " + Clip(ex.Message, 120));
+            }
+            foreach (AutomationElement element in found)
+            {
+                bool password = CachedBool(element, AutomationElement.IsPasswordProperty);
+                string name = CachedString(element, AutomationElement.NameProperty);
+                if (!password && !SecretName.IsMatch(name))
+                {
+                    continue;
+                }
+                Rectangle box = CachedBounds(element);
+                if (box.Width > 0 && box.Height > 0)
+                {
+                    rects.Add(box);
+                }
+            }
+            return rects;
         }
 
         /// <summary>Password fields, and edit fields whose name says they hold a secret, on screen.</summary>
@@ -2110,24 +2908,22 @@ namespace VibeDeskWindows
         {
             public IntPtr Handle;
             public Rectangle Box;
+            public Rectangle Bounds;
             public uint Pid;
             public bool InScope;
-            /// <summary>Layered or shaped: what lies beneath can show through it.</summary>
-            public bool SeeThrough;
-            /// <summary>The radius of the corners Windows 11 rounds, in pixels.</summary>
-            public int Corner;
+            public bool Shaped;
         }
 
         /// <summary>
         /// The window's visible frame: DWM's extended frame bounds, which
-        /// leave out the invisible resize borders, else the window rectangle.
+        /// leave out the invisible resize borders, else the fallback rectangle.
         /// </summary>
-        private static Rectangle FrameOf(WindowInfo window)
+        private static Rectangle FrameOfHandle(IntPtr handle, Rectangle fallback)
         {
             try
             {
                 Native.RECT frame;
-                if (Native.DwmGetWindowRect(window.Handle, Native.DWMWA_EXTENDED_FRAME_BOUNDS, out frame, Marshal.SizeOf(typeof(Native.RECT))) == 0
+                if (Native.DwmGetWindowRect(handle, Native.DWMWA_EXTENDED_FRAME_BOUNDS, out frame, Marshal.SizeOf(typeof(Native.RECT))) == 0
                     && frame.Right > frame.Left && frame.Bottom > frame.Top)
                 {
                     return Rectangle.FromLTRB(frame.Left, frame.Top, frame.Right, frame.Bottom);
@@ -2136,7 +2932,12 @@ namespace VibeDeskWindows
             catch (DllNotFoundException)
             {
             }
-            return window.Bounds;
+            return fallback;
+        }
+
+        private static Rectangle FrameOf(WindowInfo window)
+        {
+            return FrameOfHandle(window.Handle, window.Bounds);
         }
 
         /// <summary>The visible top-level windows, front to back (the helper's own left out).</summary>
@@ -2152,12 +2953,21 @@ namespace VibeDeskWindows
                 Layer layer = new Layer();
                 layer.Handle = window.Handle;
                 layer.Box = FrameOf(window);
+                layer.Bounds = window.Bounds;
                 layer.Pid = window.Pid;
                 layer.InScope = PidInScope(window.Pid);
-                Native.RECT shape;
-                layer.SeeThrough = (Native.ExStyle(window.Handle) & Native.WS_EX_LAYERED) != 0
-                    || Native.GetWindowRgnBox(window.Handle, out shape) != Native.ERROR_REGION;
-                layer.Corner = CornerOf(window.Handle);
+                IntPtr hrgn = Native.CreateRectRgn(0, 0, 0, 0);
+                if (hrgn != IntPtr.Zero)
+                {
+                    try
+                    {
+                        layer.Shaped = Native.GetWindowRgn(window.Handle, hrgn) != 0;
+                    }
+                    finally
+                    {
+                        Native.DeleteObject(hrgn);
+                    }
+                }
                 layers.Add(layer);
             }
             return layers;
@@ -2165,52 +2975,88 @@ namespace VibeDeskWindows
 
         /// <summary>
         /// The screen rectangles of visible child windows that a process
-        /// outside the scope owns, inside the approved top-level windows.
+        /// outside the scope owns, inside one approved top-level window.
         /// </summary>
-        private static List<Rectangle> ForeignChildren(List<Layer> layers)
+        private static List<Rectangle> ForeignChildrenOf(
+            IntPtr handle, uint ownerPid, out string stateKey, out bool hasUnmaskableForeign)
         {
-            List<Rectangle> found = new List<Rectangle>();
-            foreach (Layer layer in layers)
+            hasUnmaskableForeign = false;
+            List<Rectangle> visibleFound = new List<Rectangle>();
+            StringBuilder state = new StringBuilder("|");
+            bool overflow = false;
+            bool unmaskable = false;
+            int totalForeign = 0;
+            Native.EnumChildWindows(handle, delegate (IntPtr child, IntPtr unused)
             {
-                if (!layer.InScope)
+                uint pid;
+                Native.GetWindowThreadProcessId(child, out pid);
+                if (pid == ownerPid)
                 {
-                    continue;
+                    return true;
                 }
-                Native.EnumChildWindows(layer.Handle, delegate (IntPtr child, IntPtr unused)
+                bool approved = false;
+                if (pid != 0)
                 {
-                    uint pid;
-                    Native.GetWindowThreadProcessId(child, out pid);
-                    Native.RECT rect;
-                    if (pid != layer.Pid && !PidInScope(pid) && Native.IsWindowVisible(child)
-                        && Native.GetWindowRect(child, out rect) && rect.Right > rect.Left && rect.Bottom > rect.Top)
+                    IntPtr childProc = Native.OpenProcess(Native.PROCESS_QUERY_LIMITED_INFORMATION, false, pid);
+                    if (childProc != IntPtr.Zero)
                     {
-                        found.Add(Rectangle.FromLTRB(rect.Left, rect.Top, rect.Right, rect.Bottom));
+                        try
+                        {
+                            approved = ProcessHandleInScope(childProc);
+                        }
+                        finally
+                        {
+                            Native.CloseHandle(childProc);
+                        }
                     }
-                    return found.Count < 1000;
-                }, IntPtr.Zero);
+                }
+                if (approved)
+                {
+                    return true;
+                }
+                totalForeign++;
+                if (totalForeign > 1000)
+                {
+                    overflow = true;
+                    return false;
+                }
+                bool vis = Native.IsWindowVisible(child);
+                Native.RECT rect;
+                bool hasRect = Native.GetWindowRect(child, out rect) && rect.Right > rect.Left && rect.Bottom > rect.Top;
+                state.Append(child.ToInt64()).Append(':')
+                    .Append(vis ? 'V' : 'H').Append(':')
+                    .Append(hasRect ? Rectangle.FromLTRB(rect.Left, rect.Top, rect.Right, rect.Bottom).ToString() : "none")
+                    .Append(';');
+                if (vis)
+                {
+                    if (hasRect)
+                    {
+                        visibleFound.Add(Rectangle.FromLTRB(rect.Left, rect.Top, rect.Right, rect.Bottom));
+                    }
+                    else if (Native.IsWindow(child))
+                    {
+                        unmaskable = true;
+                    }
+                }
+                return true;
+            }, IntPtr.Zero);
+            if (overflow)
+            {
+                throw new OpException("DESK_OFFLINE",
+                    "too many foreign child windows inside an approved window to mask safely");
             }
-            return found;
+            stateKey = state.ToString();
+            hasUnmaskableForeign = unmaskable;
+            return visibleFound;
         }
 
-        /// <summary>The foreign child windows' rectangles as text, for the layout comparison.</summary>
+        /// <summary>The foreign child windows' rectangles as text, for stability comparison.</summary>
         private static string ChildrenKey(List<Rectangle> children)
         {
             StringBuilder key = new StringBuilder("|");
             foreach (Rectangle child in children)
             {
                 key.Append(child.ToString()).Append(';');
-            }
-            return key.ToString();
-        }
-
-        /// <summary>The window layout as text: each window's handle, frame and kind, front to back.</summary>
-        private static string LayoutKey(List<Layer> layers)
-        {
-            StringBuilder key = new StringBuilder();
-            foreach (Layer layer in layers)
-            {
-                key.Append(layer.Handle.ToInt64()).Append(':').Append(layer.Box.ToString())
-                    .Append(layer.SeeThrough ? 't' : 'o').Append(';');
             }
             return key.ToString();
         }
@@ -2251,114 +3097,6 @@ namespace VibeDeskWindows
             }
             Layer top = LayerAt(layers, box.X + box.Width / 2, box.Y + box.Height / 2);
             return top != null && top.Pid == pid;
-        }
-
-        /// <summary>
-        /// The radius of the rounded corners Windows 11 draws around a
-        /// window (8 pixels at 96 DPI), or 8 when the DPI is unknown. A
-        /// corner shows whatever lies beneath it.
-        /// </summary>
-        private static int CornerOf(IntPtr window)
-        {
-            try
-            {
-                uint dpi = Native.GetDpiForWindow(window);
-                return dpi > 0 ? (int)Math.Ceiling(8 * dpi / 96.0) : 8;
-            }
-            catch (EntryPointNotFoundException)
-            {
-                return 8;
-            }
-        }
-
-        /// <summary>A window's frame without its four corner squares, which may be rounded off.</summary>
-        private static Region Opaque(Layer layer)
-        {
-            Region region = new Region(layer.Box);
-            int c = Math.Min(layer.Corner, Math.Min(layer.Box.Width, layer.Box.Height) / 2);
-            if (c > 0)
-            {
-                Rectangle b = layer.Box;
-                region.Exclude(new Rectangle(b.Left, b.Top, c, c));
-                region.Exclude(new Rectangle(b.Right - c, b.Top, c, c));
-                region.Exclude(new Rectangle(b.Left, b.Bottom - c, c, c));
-                region.Exclude(new Rectangle(b.Right - c, b.Bottom - c, c, c));
-            }
-            return region;
-        }
-
-        /// <summary>
-        /// The part of the screen that approved apps' windows show on top.
-        /// A window counts only where it is surely opaque: its frame without
-        /// the rounded corners, and not at all when it is layered or shaped
-        /// (it may be transparent anywhere), unless an approved, opaque
-        /// window lies beneath that spot with nothing else in between. What
-        /// shows through anywhere else (another app, the desktop) is black.
-        /// </summary>
-        private static Region VisibleInScope(List<Layer> layers)
-        {
-            Region visible = new Region();
-            visible.MakeEmpty();
-            using (Region covered = new Region())
-            {
-                covered.MakeEmpty();
-                for (int i = 0; i < layers.Count; i++)
-                {
-                    Layer layer = layers[i];
-                    if (layer.InScope)
-                    {
-                        using (Region shown = layer.SeeThrough ? new Region() : Opaque(layer))
-                        {
-                            if (layer.SeeThrough)
-                            {
-                                shown.MakeEmpty();
-                            }
-                            shown.Exclude(covered);
-                            visible.Union(shown);
-                            // Where the window may be see-through, keep only
-                            // what an approved opaque window directly beneath
-                            // draws.
-                            using (Region through = new Region(layer.Box))
-                            {
-                                through.Exclude(covered);
-                                if (!layer.SeeThrough)
-                                {
-                                    using (Region solid = Opaque(layer))
-                                    {
-                                        through.Exclude(solid);
-                                    }
-                                }
-                                for (int j = i + 1; j < layers.Count; j++)
-                                {
-                                    Layer below = layers[j];
-                                    if (below.SeeThrough)
-                                    {
-                                        // An approved see-through window lets
-                                        // the next one show; another app's may
-                                        // draw over it, so that spot stays black.
-                                        if (!below.InScope)
-                                        {
-                                            through.Exclude(below.Box);
-                                        }
-                                        continue;
-                                    }
-                                    using (Region part = Opaque(below))
-                                    {
-                                        part.Intersect(through);
-                                        if (below.InScope)
-                                        {
-                                            visible.Union(part);
-                                        }
-                                    }
-                                    through.Exclude(below.Box);
-                                }
-                            }
-                        }
-                    }
-                    covered.Union(layer.Box);
-                }
-            }
-            return visible;
         }
 
         // ------------------------------------------------------------------
@@ -5811,12 +6549,148 @@ namespace VibeDeskWindows
         {
             try
             {
-                Post(delegate { UserInput.Watch(false); window.HideAll(); Application.ExitThread(); });
+                Post(delegate { StopChildWatchOnUiThread(); UserInput.Watch(false); window.HideAll(); Application.ExitThread(); });
             }
             catch (OpException)
             {
                 // never started
             }
+        }
+
+        private static IntPtr childWinEventHook = IntPtr.Zero;
+        private static Native.WinEventDelegate childWinEventProc;
+        private static IntPtr watchedRootHandle = IntPtr.Zero;
+        private static uint watchedRootPid = 0;
+        private static HashSet<IntPtr> watchedInitialChildren = new HashSet<IntPtr>();
+        private static int sawChildWindowEvent = 0;
+
+        private static void OnChildWinEvent(
+            IntPtr hWinEventHook, uint eventType, IntPtr hwnd,
+            int idObject, int idChild, uint dwEventThread, uint dwmsEventTime)
+        {
+            if (idObject != 0 || idChild != 0 || hwnd == IntPtr.Zero || hwnd == watchedRootHandle)
+            {
+                return;
+            }
+            if (eventType != Native.EVENT_OBJECT_CREATE
+                && eventType != Native.EVENT_OBJECT_DESTROY
+                && eventType != Native.EVENT_OBJECT_SHOW
+                && eventType != Native.EVENT_OBJECT_HIDE
+                && eventType != Native.EVENT_OBJECT_LOCATIONCHANGE
+                && eventType != Native.EVENT_OBJECT_PARENTCHANGE)
+            {
+                return;
+            }
+            // WINEVENT_OUTOFCONTEXT delivers asynchronously: if a transient
+            // window was already destroyed before delivery, or if ANY window
+            // reparent occurred (where the child may have been reparented into
+            // and back out of the watched tree before delivery), fail closed so
+            // foreign child pixels cannot escape detection.
+            if (eventType == Native.EVENT_OBJECT_PARENTCHANGE)
+            {
+                Interlocked.Exchange(ref sawChildWindowEvent, 1);
+                return;
+            }
+            if (!Native.IsWindow(hwnd))
+            {
+                if (eventType != Native.EVENT_OBJECT_LOCATIONCHANGE)
+                {
+                    Interlocked.Exchange(ref sawChildWindowEvent, 1);
+                }
+                return;
+            }
+            // For live HWNDs on non-reparent events, only invalidate when the
+            // event affects the watched window's hierarchy (or a child that
+            // belonged to it when capture started); unrelated desktop window
+            // trees are ignored.
+            IntPtr root = Native.GetAncestor(hwnd, Native.GA_ROOT);
+            bool inWatchedTree = (root == watchedRootHandle) || watchedInitialChildren.Contains(hwnd);
+            if (!inWatchedTree)
+            {
+                return;
+            }
+            uint pid;
+            Native.GetWindowThreadProcessId(hwnd, out pid);
+            if (pid == 0 || pid != watchedRootPid)
+            {
+                Interlocked.Exchange(ref sawChildWindowEvent, 1);
+            }
+        }
+
+        private static bool StopChildWatchOnUiThread()
+        {
+            if (childWinEventHook != IntPtr.Zero)
+            {
+                Application.DoEvents();
+                Native.UnhookWinEvent(childWinEventHook);
+                childWinEventHook = IntPtr.Zero;
+            }
+            watchedRootHandle = IntPtr.Zero;
+            watchedRootPid = 0;
+            watchedInitialChildren.Clear();
+            return Interlocked.Exchange(ref sawChildWindowEvent, 0) != 0;
+        }
+
+        /// <summary>
+        /// Install an out-of-context WinEvent hook on the STA controls thread
+        /// to observe any foreign child window create/destroy/show/hide/move/
+        /// reparent event while PrintWindow captures `rootHandle` (BOFF-18783 / DR10).
+        /// </summary>
+        public static void StartChildWatch(IntPtr rootHandle, uint rootPid)
+        {
+            ControlWindow current = window;
+            if (current == null || !current.IsHandleCreated)
+            {
+                throw new OpException("DESK_OFFLINE",
+                    "child-window provenance watch cannot run without the helper controls thread");
+            }
+            bool installed = false;
+            current.Invoke((MethodInvoker)delegate
+            {
+                StopChildWatchOnUiThread();
+                watchedRootHandle = rootHandle;
+                watchedRootPid = rootPid;
+                watchedInitialChildren.Clear();
+                Native.EnumChildWindows(rootHandle, delegate (IntPtr child, IntPtr unused)
+                {
+                    watchedInitialChildren.Add(child);
+                    return true;
+                }, IntPtr.Zero);
+                Interlocked.Exchange(ref sawChildWindowEvent, 0);
+                if (childWinEventProc == null)
+                {
+                    childWinEventProc = new Native.WinEventDelegate(OnChildWinEvent);
+                }
+                childWinEventHook = Native.SetWinEventHook(
+                    Native.EVENT_OBJECT_CREATE,
+                    Native.EVENT_OBJECT_PARENTCHANGE,
+                    IntPtr.Zero,
+                    childWinEventProc,
+                    0,
+                    0,
+                    Native.WINEVENT_OUTOFCONTEXT | Native.WINEVENT_SKIPOWNPROCESS);
+                installed = childWinEventHook != IntPtr.Zero;
+            });
+            if (!installed)
+            {
+                throw new OpException("DESK_OFFLINE",
+                    "could not install child-window provenance hook for scoped screenshot");
+            }
+        }
+
+        public static bool StopChildWatch()
+        {
+            ControlWindow current = window;
+            if (current == null || !current.IsHandleCreated)
+            {
+                return true;
+            }
+            bool saw = false;
+            current.Invoke((MethodInvoker)delegate
+            {
+                saw = StopChildWatchOnUiThread();
+            });
+            return saw;
         }
 
         /// <summary>holder: who is in control; product: what the menu item stops.</summary>

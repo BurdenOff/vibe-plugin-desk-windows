@@ -1023,6 +1023,15 @@ export class WindowsDeskBackend implements DeskBackend {
     switch (action.type) {
       case "screenshot": {
         const reply = await call("screenshot");
+        if (scope && reply["provenance"] !== "window-composition") {
+          // DR10 / BOFF-18783: a scoped Windows screenshot is kept only when
+          // the helper confirms per-window composition (no desktop framebuffer
+          // read). Refuse closed when that provenance is absent.
+          return fail(
+            "DESK_OFFLINE",
+            "scoped screenshot lacks verified per-window pixel provenance",
+          );
+        }
         const png = typeof reply["png"] === "string" ? reply["png"] : "";
         if (!png) return fail("DESK_OFFLINE", "the screenshot was empty");
         return {
