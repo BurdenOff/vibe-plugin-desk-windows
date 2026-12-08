@@ -1428,9 +1428,9 @@ namespace VibeDeskWindows
         /// <summary>
         /// Compute which layers in `layers` (front to back) have at least one
         /// uncovered pixel inside `screen`, so fully occluded approved windows
-        /// are never passed to PrintWindow. Transparent/layered or shaped
-        /// approved overlays are NOT treated as occluding approved windows
-        /// beneath them so visible pixels through their holes are preserved.
+        /// are never passed to PrintWindow. Shaped approved windows (those with
+        /// a custom `GetWindowRgn`) only occlude their actual painted region so
+        /// approved windows visible through their cutouts are still captured.
         /// </summary>
         private static bool[] VisibleLayers(List<Layer> layers, Rectangle screen, Graphics graphics)
         {
@@ -1450,7 +1450,19 @@ namespace VibeDeskWindows
                                 uncovered.Exclude(covered);
                                 hasPixels[i] = !uncovered.IsEmpty(graphics);
                             }
-                            if (!layers[i].Layered && !layers[i].Shaped)
+                            if (layers[i].Shaped)
+                            {
+                                Region shape = WindowShapeRegion(layers[i].Handle, layers[i].Bounds);
+                                if (shape != null)
+                                {
+                                    using (shape)
+                                    {
+                                        shape.Intersect(box);
+                                        covered.Union(shape);
+                                    }
+                                }
+                            }
+                            else
                             {
                                 covered.Union(box);
                             }
@@ -1749,7 +1761,22 @@ namespace VibeDeskWindows
                             {
                                 if (renderedHandles.Contains(layerAfter.Handle))
                                 {
-                                    aboveApproved.Union(box);
+                                    if (layerAfter.Shaped)
+                                    {
+                                        Region paintedShape = WindowShapeRegion(layerAfter.Handle, layerAfter.Bounds);
+                                        if (paintedShape != null)
+                                        {
+                                            using (paintedShape)
+                                            {
+                                                paintedShape.Intersect(box);
+                                                aboveApproved.Union(paintedShape);
+                                            }
+                                        }
+                                    }
+                                    else
+                                    {
+                                        aboveApproved.Union(box);
+                                    }
                                 }
                                 else
                                 {
@@ -2881,9 +2908,9 @@ namespace VibeDeskWindows
         {
             public IntPtr Handle;
             public Rectangle Box;
+            public Rectangle Bounds;
             public uint Pid;
             public bool InScope;
-            public bool Layered;
             public bool Shaped;
         }
 
@@ -2926,9 +2953,9 @@ namespace VibeDeskWindows
                 Layer layer = new Layer();
                 layer.Handle = window.Handle;
                 layer.Box = FrameOf(window);
+                layer.Bounds = window.Bounds;
                 layer.Pid = window.Pid;
                 layer.InScope = PidInScope(window.Pid);
-                layer.Layered = (Native.ExStyle(window.Handle) & Native.WS_EX_LAYERED) != 0;
                 IntPtr hrgn = Native.CreateRectRgn(0, 0, 0, 0);
                 if (hrgn != IntPtr.Zero)
                 {
@@ -6555,9 +6582,15 @@ namespace VibeDeskWindows
                 return;
             }
             // WINEVENT_OUTOFCONTEXT delivers asynchronously: if a transient
-            // window was already destroyed before delivery, live HWND queries
-            // cannot rule out that it was a foreign child of the watched window.
-            // Fail closed on lifecycle/reparent events for destroyed HWNDs.
+            // window was already destroyed before delivery, or if ANY window
+            // reparent occurred (where the child may have been reparented into
+            // and back out of the watched tree before delivery), fail closed so
+            // foreign child pixels cannot escape detection.
+            if (eventType == Native.EVENT_OBJECT_PARENTCHANGE)
+            {
+                Interlocked.Exchange(ref sawChildWindowEvent, 1);
+                return;
+            }
             if (!Native.IsWindow(hwnd))
             {
                 if (eventType != Native.EVENT_OBJECT_LOCATIONCHANGE)
@@ -6566,18 +6599,14 @@ namespace VibeDeskWindows
                 }
                 return;
             }
-            // For live HWNDs, only invalidate when the event affects the
-            // watched window's hierarchy (or a child that belonged to it when
-            // capture started); unrelated desktop window trees are ignored.
+            // For live HWNDs on non-reparent events, only invalidate when the
+            // event affects the watched window's hierarchy (or a child that
+            // belonged to it when capture started); unrelated desktop window
+            // trees are ignored.
             IntPtr root = Native.GetAncestor(hwnd, Native.GA_ROOT);
             bool inWatchedTree = (root == watchedRootHandle) || watchedInitialChildren.Contains(hwnd);
             if (!inWatchedTree)
             {
-                return;
-            }
-            if (eventType == Native.EVENT_OBJECT_PARENTCHANGE)
-            {
-                Interlocked.Exchange(ref sawChildWindowEvent, 1);
                 return;
             }
             uint pid;
