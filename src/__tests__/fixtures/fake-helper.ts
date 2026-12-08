@@ -577,6 +577,12 @@ process.stdin.on("data", (chunk: Buffer) => {
           message: "ref e9 is unknown; take a new snapshot",
         });
         break;
+      case "cred_write":
+        write({ id: req.id, ok: true, staged: true });
+        break;
+      case "cred_delete":
+        write({ id: req.id, ok: true, deleted: true, notFound: false });
+        break;
       case "weird":
         write({ id: req.id, ok: false, code: "SOMETHING_ELSE" });
         break;
@@ -593,6 +599,9 @@ process.stdin.on("data", (chunk: Buffer) => {
                 ...(process.env.FAKE_UNVERIFIED_PROVENANCE
                   ? {}
                   : { provenance: "window-composition" }),
+                ...(process.env.FAKE_SECRET_MASK_FAILED
+                  ? { secretMaskFailed: true }
+                  : {}),
               }
             : {}),
           ...(mode === "no-uia"

@@ -1648,4 +1648,129 @@ public static class Program {
       flasher.stop();
     }
   }, 120_000);
+
+  test("native Win32 CredWriteW/CredDeleteW stages and deletes RDP credentials over stdin JSON without overwriting existing entries (H2 / M4 / BOFF-19434)", async () => {
+    const helper = await (
+      desk as unknown as {
+        ensureHelper(): Promise<{
+          request(
+            op: string,
+            args?: Record<string, unknown>,
+          ): Promise<Record<string, unknown>>;
+        }>;
+      }
+    ).ensureHelper();
+    const target = `TERMSRV/vibe-test-${Date.now()}.invalid`;
+    try {
+      // Ensure clean slate (idempotent delete when absent).
+      const clean = await helper.request("cred_delete", { target });
+      expect(clean["notFound"]).toBe(true);
+
+      // Stage credential via native CredWriteW (never argv or env).
+      const staged = await helper.request("cred_write", {
+        target,
+        username: "CORP\\rpabot",
+        password: "Win32CredWrite!Test#2026",
+      });
+      expect(staged["staged"]).toBe(true);
+
+      // M4: second write to the same target must refuse to overwrite existing entry.
+      let dupErr: unknown;
+      try {
+        await helper.request("cred_write", {
+          target,
+          username: "CORP\\other",
+          password: "OtherPassword!2026",
+        });
+      } catch (err) {
+        dupErr = err;
+      }
+      expect(dupErr).toBeDefined();
+      expect((dupErr as { code?: string }).code).toBe("CREDENTIAL_EXISTS");
+
+      // Delete staged credential via native CredDeleteW.
+      const deleted = await helper.request("cred_delete", { target });
+      expect(deleted["deleted"]).toBe(true);
+
+      // Second delete is idempotent.
+      const again = await helper.request("cred_delete", { target });
+      expect(again["notFound"]).toBe(true);
+    } finally {
+      await helper.request("cred_delete", { target }).catch(() => undefined);
+    }
+  }, 60_000);
+
+  test("scoped screenshot blacks out affected window when UIA secret field reports empty bounds (M3 / BOFF-19434)", async () => {
+    const screenInfo = await desk.connect();
+    const dir = tempDir("desk-unmaskable-secret-");
+    const app = await startCanaryExe(
+      dir,
+      "unmaskable_secret_app",
+      `using System;
+using System.Drawing;
+using System.Runtime.InteropServices;
+using System.Windows.Forms;
+public class EmptyBoundsPasswordBox : TextBox {
+    public EmptyBoundsPasswordBox() {
+        this.UseSystemPasswordChar = true;
+    }
+    protected override AccessibleObject CreateAccessibilityInstance() {
+        return new EmptyBoundsAccessibleObject(this);
+    }
+    private class EmptyBoundsAccessibleObject : ControlAccessibleObject {
+        public EmptyBoundsAccessibleObject(Control owner) : base(owner) {}
+        public override Rectangle Bounds {
+            get { return Rectangle.Empty; }
+        }
+    }
+}
+public static class Program {
+    [DllImport("user32.dll")]
+    private static extern bool SetProcessDPIAware();
+    [DllImport("user32.dll")]
+    private static extern bool SetProcessDpiAwarenessContext(IntPtr value);
+    [STAThread]
+    public static void Main() {
+        try { if (!SetProcessDpiAwarenessContext(new IntPtr(-4))) SetProcessDPIAware(); }
+        catch (EntryPointNotFoundException) { SetProcessDPIAware(); }
+        Form f = new Form();
+        f.Text = "Unmaskable Secret Canary";
+        f.StartPosition = FormStartPosition.Manual;
+        f.Location = new Point(120, 120);
+        f.Size = new Size(360, 220);
+        f.BackColor = Color.FromArgb(255, 0, 255);
+        f.TopMost = true;
+        EmptyBoundsPasswordBox box = new EmptyBoundsPasswordBox();
+        box.AccessibleName = "Secret Password";
+        box.Location = new Point(20, 20);
+        box.Size = new Size(200, 30);
+        box.Text = "PaintedSecret";
+        f.Controls.Add(box);
+        f.Shown += delegate {
+            Console.WriteLine("{\\"event\\":\\"ready\\",\\"left\\":" + f.Left + ",\\"top\\":" + f.Top + ",\\"width\\":" + f.Width + ",\\"height\\":" + f.Height + "}");
+            Console.Out.Flush();
+        };
+        Application.Run(f);
+    }
+}
+`,
+    );
+    try {
+      const appBounds: Bounds = {
+        x: Math.max(0, Number(app.ready["left"]) - screenInfo.left),
+        y: Math.max(0, Number(app.ready["top"]) - screenInfo.top),
+        width: Number(app.ready["width"]),
+        height: Number(app.ready["height"]),
+      };
+      // Give the window a brief moment to paint and register with UIA.
+      await Bun.sleep(250);
+      const shot = await run({ type: "screenshot" }, ["unmaskable_secret_app"]);
+      expect(shot.ok).toBe(true);
+      // Because the password field reported Rectangle.Empty bounds, the entire
+      // affected window must be blacked out (zero magenta pixels rendered).
+      expect(countMagentaIn(shot.screenshotPng!, appBounds)).toBe(0);
+    } finally {
+      app.stop();
+    }
+  }, 120_000);
 });

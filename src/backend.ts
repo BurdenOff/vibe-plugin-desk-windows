@@ -113,6 +113,7 @@ import {
   scrollNotches,
 } from "./keys.js";
 import { RdpSessionManager, type RdpSessionManagerOptions } from "./rdp.js";
+import type { CredentialStager } from "./rdp-runner.js";
 import {
   asGetValue,
   asMatches,
@@ -442,8 +443,27 @@ export class WindowsDeskBackend implements DeskBackend {
 
   constructor(private readonly options: WindowsDeskOptions = {}) {
     this.env = deskEnv(options.env ?? process.env);
+    const helperCredentials: CredentialStager = {
+      stage: async (target, username, password, opts) => {
+        const helper = await this.ensureHelper();
+        await helper.request(
+          "cred_write",
+          { target, username, password },
+          opts?.signal,
+        );
+      },
+      delete: async (target, opts) => {
+        const helper = await this.ensureHelper();
+        await helper.request("cred_delete", { target }, opts?.signal);
+        return true;
+      },
+    };
+    const hasExplicitStager =
+      options.rdp?.credentialStager !== undefined ||
+      options.rdp?.runner?.credentials !== undefined;
     this.rdp = new RdpSessionManager({
       env: this.env,
+      ...(hasExplicitStager ? {} : { credentialStager: helperCredentials }),
       ...options.rdp,
     });
   }
@@ -1023,14 +1043,27 @@ export class WindowsDeskBackend implements DeskBackend {
     switch (action.type) {
       case "screenshot": {
         const reply = await call("screenshot");
-        if (scope && reply["provenance"] !== "window-composition") {
-          // DR10 / BOFF-18783: a scoped Windows screenshot is kept only when
-          // the helper confirms per-window composition (no desktop framebuffer
-          // read). Refuse closed when that provenance is absent.
-          return fail(
-            "DESK_OFFLINE",
-            "scoped screenshot lacks verified per-window pixel provenance",
-          );
+        if (scope) {
+          if (reply["provenance"] !== "window-composition") {
+            // DR10 / BOFF-18783: a scoped Windows screenshot is kept only when
+            // the helper confirms per-window composition (no desktop framebuffer
+            // read). Refuse closed when that provenance is absent.
+            return fail(
+              "DESK_OFFLINE",
+              "scoped screenshot lacks verified per-window pixel provenance",
+            );
+          }
+          if (
+            typeof reply["unmasked"] === "string" ||
+            reply["secretMaskFailed"] === true
+          ) {
+            // M3 / BOFF-19434: fail closed if secret redaction could not be
+            // verified for a scoped screenshot.
+            return fail(
+              "DESK_OFFLINE",
+              "scoped screenshot refused: secret fields could not be verified or masked",
+            );
+          }
         }
         const png = typeof reply["png"] === "string" ? reply["png"] : "";
         if (!png) return fail("DESK_OFFLINE", "the screenshot was empty");

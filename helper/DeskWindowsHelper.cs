@@ -311,6 +311,42 @@ namespace VibeDeskWindows
         [DllImport("advapi32.dll")]
         public static extern IntPtr GetSidSubAuthorityCount(IntPtr sid);
 
+        // Native Windows Credential Manager API (H2 / BOFF-19434): stage and
+        // delete temporary TERMSRV/* credentials without passing secrets on
+        // process command lines (cmdkey /pass:...) or environment variables.
+        public const uint CRED_TYPE_GENERIC = 1;
+        public const uint CRED_PERSIST_SESSION = 1;
+        public const int ERROR_NOT_FOUND = 1168;
+
+        [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+        public struct CREDENTIAL
+        {
+            public uint Flags;
+            public uint Type;
+            public string TargetName;
+            public string Comment;
+            public System.Runtime.InteropServices.ComTypes.FILETIME LastWritten;
+            public uint CredentialBlobSize;
+            public IntPtr CredentialBlob;
+            public uint Persist;
+            public uint AttributeCount;
+            public IntPtr Attributes;
+            public string TargetAlias;
+            public string UserName;
+        }
+
+        [DllImport("advapi32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        public static extern bool CredWriteW([In] ref CREDENTIAL userCredential, [In] uint flags);
+
+        [DllImport("advapi32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        public static extern bool CredDeleteW(string target, uint type, uint flags);
+
+        [DllImport("advapi32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        public static extern bool CredReadW(string target, uint type, uint flags, out IntPtr credentialPtr);
+
+        [DllImport("advapi32.dll")]
+        public static extern void CredFree(IntPtr buffer);
+
         [DllImport("user32.dll", SetLastError = true)]
         public static extern IntPtr OpenInputDesktop(uint flags, bool inherit, uint access);
 
@@ -689,7 +725,8 @@ namespace VibeDeskWindows
                 object scopeValue;
                 appScope = request.TryGetValue("appScope", out scopeValue) ? ParseScope(scopeValue) : null;
                 scopeNames = appScope == null ? null : new Dictionary<uint, string[]>();
-                if (op != "active_app" && op != "indicator" && op != "viewing" && op != "sessions" && op != "watch_input")
+                if (op != "active_app" && op != "indicator" && op != "viewing" && op != "sessions" && op != "watch_input"
+                    && op != "cred_write" && op != "cred_delete")
                 {
                     RequireUserDesktop();
                 }
@@ -699,6 +736,8 @@ namespace VibeDeskWindows
                     case "indicator": reply = OpIndicator(request); break;
                     case "viewing": reply = OpViewing(request); break;
                     case "watch_input": reply = OpWatchInput(request); break;
+                    case "cred_write": reply = OpCredWrite(request); break;
+                    case "cred_delete": reply = OpCredDelete(request); break;
                     case "screenshot": reply = OpScreenshot(); break;
                     case "snapshot": reply = OpSnapshot(); break;
                     case "click": reply = OpClick(request); break;
@@ -1329,7 +1368,9 @@ namespace VibeDeskWindows
                     }
 
                     bool secChangedBefore;
-                    List<Rectangle> secretsBefore = SecretRectanglesForWindow(layer.Handle, out secChangedBefore);
+                    bool unmaskableSecretBefore;
+                    List<Rectangle> secretsBefore = SecretRectanglesForWindow(
+                        layer.Handle, winBefore, out secChangedBefore, out unmaskableSecretBefore);
                     if (secChangedBefore)
                     {
                         return CaptureOutcome.Retry;
@@ -1378,8 +1419,11 @@ namespace VibeDeskWindows
                             return CaptureOutcome.Retry;
                         }
                         bool secChangedAfter;
-                        List<Rectangle> secretsAfter = SecretRectanglesForWindow(layer.Handle, out secChangedAfter);
-                        if (secChangedAfter || ChildrenKey(secretsAfter) != secretsKeyBefore)
+                        bool unmaskableSecretAfter;
+                        List<Rectangle> secretsAfter = SecretRectanglesForWindow(
+                            layer.Handle, winBefore, out secChangedAfter, out unmaskableSecretAfter);
+                        if (secChangedAfter || unmaskableSecretAfter != unmaskableSecretBefore
+                            || ChildrenKey(secretsAfter) != secretsKeyBefore)
                         {
                             return CaptureOutcome.Retry;
                         }
@@ -1393,13 +1437,26 @@ namespace VibeDeskWindows
                             return CaptureOutcome.Retry;
                         }
 
-                        BlackOutLocalRects(bmp, winBefore, foreignBefore);
-                        BlackOutLocalRects(bmp, winBefore, secretsBefore);
+                        if (unmaskableSecretBefore)
+                        {
+                            // Fail closed (M3 / BOFF-19434): UIA identified a visible password or
+                            // secret-named field with empty or unusable bounds, so black out the
+                            // entire affected window rather than dropping the field from the mask.
+                            using (Graphics wg = Graphics.FromImage(bmp))
+                            {
+                                wg.Clear(Color.Black);
+                            }
+                        }
+                        else
+                        {
+                            BlackOutLocalRects(bmp, winBefore, foreignBefore);
+                            BlackOutLocalRects(bmp, winBefore, secretsBefore);
+                        }
 
                         capturedBounds = winBefore;
                         capturedFrame = frameBefore;
                         bitmap = bmp;
-                        maskedSecrets = secretsBefore.Count;
+                        maskedSecrets = unmaskableSecretBefore ? Math.Max(1, secretsBefore.Count) : secretsBefore.Count;
                         kept = true;
                         return CaptureOutcome.Captured;
                     }
@@ -1879,11 +1936,15 @@ namespace VibeDeskWindows
         /// PrintWindow capture so redaction bounds are validated per window and
         /// applied directly to its bitmap before composition. Reports
         /// `windowChanged = true` if the window disappeared before its controls
-        /// could be inspected.
+        /// could be inspected, and `unmaskableSecret = true` if a recognized
+        /// visible secret field reports empty or unusable bounds so the caller
+        /// fails closed by blacking out the entire affected window (M3).
         /// </summary>
-        private static List<Rectangle> SecretRectanglesForWindow(IntPtr handle, out bool windowChanged)
+        private static List<Rectangle> SecretRectanglesForWindow(
+            IntPtr handle, Rectangle winBounds, out bool windowChanged, out bool unmaskableSecret)
         {
             windowChanged = false;
+            unmaskableSecret = false;
             List<Rectangle> rects = new List<Rectangle>();
             CacheRequest cache = new CacheRequest();
             cache.Add(AutomationElement.NameProperty);
@@ -1923,9 +1984,15 @@ namespace VibeDeskWindows
                     continue;
                 }
                 Rectangle box = CachedBounds(element);
-                if (box.Width > 0 && box.Height > 0)
+                Rectangle clipped = Rectangle.Intersect(box, winBounds);
+                if (box.Width > 0 && box.Height > 0 && clipped.Width > 0 && clipped.Height > 0)
                 {
                     rects.Add(box);
+                }
+                else
+                {
+                    unmaskableSecret = true;
+                    rects.Add(winBounds);
                 }
             }
             return rects;
@@ -1977,9 +2044,14 @@ namespace VibeDeskWindows
                         continue;
                     }
                     Rectangle box = CachedBounds(element);
-                    if (box.Width > 0 && box.Height > 0)
+                    Rectangle clipped = Rectangle.Intersect(box, window.Bounds);
+                    if (box.Width > 0 && box.Height > 0 && clipped.Width > 0 && clipped.Height > 0)
                     {
                         rects.Add(box);
+                    }
+                    else if (window.Bounds.Width > 0 && window.Bounds.Height > 0)
+                    {
+                        rects.Add(window.Bounds);
                     }
                 }
             }
@@ -3401,6 +3473,117 @@ namespace VibeDeskWindows
             StewardControls.WatchInput((bool)on);
             Dictionary<string, object> reply = new Dictionary<string, object>();
             reply["watching"] = (bool)on;
+            return reply;
+        }
+
+        private static readonly Regex SafeCredTarget = new Regex("^TERMSRV/[A-Za-z0-9.:-]{1,253}$", RegexOptions.Compiled);
+
+        private static string ValidateCredTarget(Dictionary<string, object> request)
+        {
+            string target = GetString(request, "target");
+            if (string.IsNullOrEmpty(target) || target.Contains("..") || !SafeCredTarget.IsMatch(target))
+            {
+                throw new OpException("INVALID_INPUT", "credential target must be a valid TERMSRV/<host> name");
+            }
+            return target;
+        }
+
+        /// <summary>
+        /// Stage a temporary RDP credential directly via Win32 CredWriteW
+        /// (advapi32.dll) over stdin JSON (H2 / BOFF-19434). Never passes
+        /// secrets on any process command line or environment, and refuses to
+        /// overwrite an already-existing entry (M4).
+        /// </summary>
+        private static Dictionary<string, object> OpCredWrite(Dictionary<string, object> request)
+        {
+            string target = ValidateCredTarget(request);
+            string username = GetString(request, "username");
+            string password = GetString(request, "password");
+            if (string.IsNullOrEmpty(username) || username.Length > 512)
+            {
+                throw new OpException("INVALID_INPUT", "credential username is required");
+            }
+            if (string.IsNullOrEmpty(password) || password.Length > 1024
+                || password.IndexOf('\0') >= 0 || password.IndexOf('\r') >= 0 || password.IndexOf('\n') >= 0)
+            {
+                throw new OpException("INVALID_INPUT", "credential password is invalid");
+            }
+
+            IntPtr existingPtr = IntPtr.Zero;
+            if (Native.CredReadW(target, Native.CRED_TYPE_GENERIC, 0, out existingPtr))
+            {
+                if (existingPtr != IntPtr.Zero)
+                {
+                    Native.CredFree(existingPtr);
+                }
+                throw new OpException("CREDENTIAL_EXISTS", "a Windows Credential Manager entry already exists for this target");
+            }
+
+            byte[] blobBytes = Encoding.Unicode.GetBytes(password);
+            IntPtr blobPtr = IntPtr.Zero;
+            try
+            {
+                blobPtr = Marshal.AllocCoTaskMem(blobBytes.Length);
+                Marshal.Copy(blobBytes, 0, blobPtr, blobBytes.Length);
+
+                Native.CREDENTIAL cred = new Native.CREDENTIAL();
+                cred.Flags = 0;
+                cred.Type = Native.CRED_TYPE_GENERIC;
+                cred.TargetName = target;
+                cred.Comment = "Temporary VibeControls RDP session credential";
+                cred.CredentialBlobSize = (uint)blobBytes.Length;
+                cred.CredentialBlob = blobPtr;
+                cred.Persist = Native.CRED_PERSIST_SESSION;
+                cred.AttributeCount = 0;
+                cred.Attributes = IntPtr.Zero;
+                cred.TargetAlias = null;
+                cred.UserName = username;
+
+                if (!Native.CredWriteW(ref cred, 0))
+                {
+                    int err = Marshal.GetLastWin32Error();
+                    throw new OpException("CREDENTIAL_FAILED", "CredWriteW failed (win32 error " + err + ")");
+                }
+            }
+            finally
+            {
+                Array.Clear(blobBytes, 0, blobBytes.Length);
+                if (blobPtr != IntPtr.Zero)
+                {
+                    Marshal.Copy(blobBytes, 0, blobPtr, blobBytes.Length);
+                    Marshal.FreeCoTaskMem(blobPtr);
+                }
+            }
+
+            Dictionary<string, object> reply = new Dictionary<string, object>();
+            reply["staged"] = true;
+            return reply;
+        }
+
+        /// <summary>
+        /// Delete a temporary RDP credential directly via Win32 CredDeleteW
+        /// (advapi32.dll). Treats ERROR_NOT_FOUND as an idempotent success.
+        /// </summary>
+        private static Dictionary<string, object> OpCredDelete(Dictionary<string, object> request)
+        {
+            string target = ValidateCredTarget(request);
+            bool deleted = Native.CredDeleteW(target, Native.CRED_TYPE_GENERIC, 0);
+            bool notFound = false;
+            if (!deleted)
+            {
+                int err = Marshal.GetLastWin32Error();
+                if (err == Native.ERROR_NOT_FOUND)
+                {
+                    notFound = true;
+                }
+                else
+                {
+                    throw new OpException("CREDENTIAL_FAILED", "CredDeleteW failed (win32 error " + err + ")");
+                }
+            }
+            Dictionary<string, object> reply = new Dictionary<string, object>();
+            reply["deleted"] = deleted;
+            reply["notFound"] = notFound;
             return reply;
         }
 

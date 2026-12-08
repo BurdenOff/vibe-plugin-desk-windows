@@ -206,6 +206,50 @@ describe("app scope on the Windows desk (BOFF-18648)", () => {
     expect(unscoped.screenshotPng).toBeDefined();
   });
 
+  test("a scoped screenshot refuses closed when secret redaction fails or UIA is unavailable (M3 / BOFF-19434)", async () => {
+    const failedMask = new WindowsDeskBackend({
+      start: fakeStarter("ready", [], { FAKE_SECRET_MASK_FAILED: "1" }),
+      shell: posixShell,
+      env: { PATH: process.env.PATH ?? "", SystemRoot: "C:\\Windows" },
+    });
+    desks.push(failedMask);
+    const res1 = await scoped(
+      failedMask,
+      { type: "screenshot" },
+      { apps: ["notepad"] },
+    );
+    expect(res1).toEqual({
+      ok: false,
+      error: {
+        code: "DESK_OFFLINE",
+        message:
+          "scoped screenshot refused: secret fields could not be verified or masked",
+      },
+    });
+    expect(res1.screenshotPng).toBeUndefined();
+
+    const noUia = new WindowsDeskBackend({
+      start: fakeStarter("no-uia"),
+      shell: posixShell,
+      env: { PATH: process.env.PATH ?? "", SystemRoot: "C:\\Windows" },
+    });
+    desks.push(noUia);
+    const res2 = await scoped(
+      noUia,
+      { type: "screenshot" },
+      { apps: ["notepad"] },
+    );
+    expect(res2).toEqual({
+      ok: false,
+      error: {
+        code: "DESK_OFFLINE",
+        message:
+          "scoped screenshot refused: secret fields could not be verified or masked",
+      },
+    });
+    expect(res2.screenshotPng).toBeUndefined();
+  });
+
   test("without a scope (a cloud or unscoped desk) nothing changes", async () => {
     const backend = desk();
     const result = await backend.act(
