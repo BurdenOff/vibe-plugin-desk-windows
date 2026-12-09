@@ -871,6 +871,10 @@ describe.skipIf(!RUN)("desk contract v3 on a real Windows desktop", () => {
     expect(match.bounds.w).toBeGreaterThan(0);
     expect(match.selector?.platform).toBe("uia");
     expect(match.selector?.app?.toLowerCase()).toBe("powershell.exe");
+    expect(match.window?.app?.toLowerCase()).toBe("powershell.exe");
+    expect(match.window?.processName?.toLowerCase()).toBe("powershell");
+    expect(match.window?.title).toBeTruthy();
+    expect(match.window?.className).toBeTruthy();
     const again = await act({ type: "find", target: match.selector! });
     expect(again.matches?.map((m) => m.automationId)).toEqual(["pressButton"]);
     const none = await act({
@@ -1102,6 +1106,107 @@ describe.skipIf(!RUN)("desk contract v3 on a real Windows desktop", () => {
     });
     expect(v2.error?.code).toBe("TARGET_NOT_FOUND");
     expect(v2.error?.detail).toBeUndefined();
+  }, 60_000);
+
+  test("expectedWindow verifies live foreground and target windows atomically on type (BOFF-19528)", async () => {
+    const nameBox = byId("Edit", "nameBox");
+    expect(
+      (await act({ type: "set_value", target: nameBox, value: "" })).ok,
+    ).toBe(true);
+    const found = await act({ type: "find", target: nameBox });
+    expect(found.ok).toBe(true);
+    const win = found.matches?.[0]?.window;
+    expect(win?.app?.toLowerCase()).toBe("powershell.exe");
+    expect(win?.processName?.toLowerCase()).toBe("powershell");
+
+    // Mismatched app must refuse with UNEXPECTED_WINDOW without typing.
+    const refused = await act({
+      type: "type",
+      target: nameBox,
+      text: "should-not-type",
+      expectedWindow: { app: "notepad.exe", processName: "notepad" },
+    });
+    expect(refused.ok).toBe(false);
+    expect(refused.error?.code).toBe("UNEXPECTED_WINDOW");
+    expect(
+      await act({ type: "get", target: nameBox, what: "value" }),
+    ).toMatchObject({
+      ok: true,
+      value: "",
+    });
+
+    // Matching expectedWindow succeeds and types into the target field.
+    const allowed = await act({
+      type: "type",
+      target: nameBox,
+      text: "bound-ok",
+      expectedWindow: {
+        app: win!.app!,
+        processName: win!.processName!,
+        ...(win?.title ? { windowTitle: win.title } : {}),
+      },
+    });
+    expect(allowed.ok).toBe(true);
+    expect(
+      await act({ type: "get", target: nameBox, what: "value" }),
+    ).toMatchObject({
+      ok: true,
+      value: "bound-ok",
+    });
+  }, 60_000);
+
+  test("native record hooks, click-swallowing pickPoint, and showRecording work on real Windows (BOFF-19528)", async () => {
+    const caps = desk.capabilities();
+    expect(caps.nativeRecordInput).toBe(true);
+    expect(caps.nativePickPoint).toBe(true);
+    expect(caps.recordingIndicator).toBe(true);
+    expect(caps.enforcesExpectedWindow).toBe(true);
+
+    // Recording indicator shows and clears cleanly without throwing.
+    desk.showRecording({
+      recordingId: "rec-win-test",
+      label: "FluidGrids recording — Stop",
+      since: new Date().toISOString(),
+      holderKind: "workflow",
+    });
+    await Bun.sleep(500);
+    expect(desk.recordingIndicator?.recordingId).toBe("rec-win-test");
+
+    // onRecordInput installs low-level hooks and ignores our own injected SendInput.
+    const recorded: unknown[] = [];
+    const unsub = desk.onRecordInput((ev) => void recorded.push(ev));
+    try {
+      await Bun.sleep(500);
+      const clicked = await act({
+        type: "invoke",
+        target: byId("Button", "pressButton"),
+      });
+      expect(clicked.ok).toBe(true);
+      await Bun.sleep(300);
+      // Injected clicks/keys must never appear as local user input.
+      expect(
+        recorded.some(
+          (e) =>
+            typeof e === "object" &&
+            e !== null &&
+            "kind" in e &&
+            (e.kind === "pointer" || e.kind === "key" || e.kind === "text"),
+        ),
+      ).toBe(false);
+    } finally {
+      unsub();
+      desk.showRecording(null);
+    }
+    await Bun.sleep(300);
+    expect(desk.recordingIndicator).toBeNull();
+
+    // pickPoint installs temporary hooks and resolves null cleanly on timeout and abort.
+    expect(await desk.pickPoint({ timeoutMs: 200 })).toBeNull();
+    const ac = new AbortController();
+    const pending = desk.pickPoint({ timeoutMs: 5_000, signal: ac.signal });
+    await Bun.sleep(150);
+    ac.abort();
+    expect(await pending).toBeNull();
   }, 60_000);
 });
 

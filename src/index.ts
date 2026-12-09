@@ -351,6 +351,7 @@ export {
   type WindowsAppInfo,
   WindowsDeskBackend,
   type WindowsIndicatorState,
+  type WindowsRecordingState,
   type WindowsUserInput,
   type WindowsViewerKind,
   type WindowsViewingState,

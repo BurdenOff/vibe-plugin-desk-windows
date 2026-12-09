@@ -34,7 +34,10 @@ import { fileURLToPath } from "node:url";
 
 import {
   type DeskErrorCode,
+  type DeskProviderRecordInput,
   isDeskErrorCode,
+  parseDeskProviderRecordInput,
+  resolveDeskFieldSecret,
 } from "@vibecontrols/plugin-sdk/desk";
 
 /**
@@ -85,8 +88,8 @@ export type HelperReply = Record<string, unknown>;
 export type HelperEvent =
   | {
       event: "kill";
-      /** The kill hotkey, or "Stop Steward" in the tray menu. */
-      source: "hotkey" | "tray";
+      /** The kill hotkey, "Stop Steward" in the tray menu, or the recording banner Stop button. */
+      source: "hotkey" | "tray" | "indicator";
     }
   | {
       /** Something the person should know, for example a taken kill hotkey. */
@@ -100,6 +103,16 @@ export type HelperEvent =
        */
       event: "input";
       kind: "pointer" | "keyboard";
+    }
+  | {
+      /**
+       * Detailed local user input while `record_start` is active (BOFF-19528).
+       * Validated with `parseDeskProviderRecordInput`; malformed frames are
+       * dropped fail-closed and non-plain text is redacted at the IPC boundary.
+       */
+      event: "record_input";
+      input: DeskProviderRecordInput;
+      generation?: number;
     };
 
 /** The event in a protocol line, or null when the line is not one. */
@@ -107,9 +120,15 @@ export function parseHelperEvent(
   line: Record<string, unknown>,
 ): HelperEvent | null {
   if (line["event"] === "kill") {
+    const source =
+      line["source"] === "tray"
+        ? "tray"
+        : line["source"] === "indicator"
+          ? "indicator"
+          : "hotkey";
     return {
       event: "kill",
-      source: line["source"] === "tray" ? "tray" : "hotkey",
+      source,
     };
   }
   if (line["event"] === "notice" && typeof line["message"] === "string") {
@@ -120,6 +139,32 @@ export function parseHelperEvent(
     (line["kind"] === "pointer" || line["kind"] === "keyboard")
   ) {
     return { event: "input", kind: line["kind"] };
+  }
+  if (line["event"] === "record_input") {
+    const rawGen = line["generation"];
+    let generation: number | undefined;
+    if (rawGen !== undefined) {
+      if (
+        typeof rawGen !== "number" ||
+        !Number.isInteger(rawGen) ||
+        rawGen <= 0
+      ) {
+        return null;
+      }
+      generation = rawGen;
+    }
+    const parsed = parseDeskProviderRecordInput(line["input"]);
+    if (!parsed.ok) return null;
+    let input = parsed.value;
+    if (input.kind === "text" && resolveDeskFieldSecret(input) !== "plain") {
+      // DR10 defense-in-depth: never forward raw secret or unclassified text.
+      input = { ...input, text: "*" };
+    }
+    return {
+      event: "record_input",
+      input,
+      ...(generation !== undefined ? { generation } : {}),
+    };
   }
   return null;
 }
@@ -336,6 +381,14 @@ export class WindowsHelper {
     let start = 0;
     let newline = chunk.indexOf(10);
     while (newline !== -1) {
+      const segLen = newline - start;
+      if (this.bufferedBytes + segLen > HELPER_LIMITS.maxLineBytes) {
+        this.buffered = [];
+        this.bufferedBytes = 0;
+        this.failAll("the Windows desk helper sent an oversized reply");
+        this.kill();
+        return;
+      }
       this.buffered.push(chunk.subarray(start, newline));
       const line = Buffer.concat(this.buffered).toString("utf8");
       this.buffered = [];

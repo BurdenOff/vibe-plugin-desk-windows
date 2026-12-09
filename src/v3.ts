@@ -20,6 +20,7 @@ import {
   type DeskWindow,
   type DeskWindowState,
   DESK_V3_ACTION_TYPES,
+  parseDeskMatchWindow,
   parseDeskSession,
   parseDeskTarget,
 } from "@vibecontrols/plugin-sdk/desk";
@@ -59,6 +60,9 @@ function hasSnapshotOptions(action: DeskAction): boolean {
  */
 export function isV3Request(action: DeskAction): boolean {
   if (V3_ACTIONS.has(action.type) || hasSnapshotOptions(action)) return true;
+  if (action.type === "type" && action.expectedWindow !== undefined) {
+    return true;
+  }
   return targetsOf(action).some(
     (t) => t.by === "selector" || t.by === "text" || t.by === "image",
   );
@@ -118,6 +122,12 @@ function matchFields(value: Record<string, unknown>): DeskMatch | null {
   if (text !== undefined) match.value = text;
   const selector = asSelector(value["selector"]);
   if (selector) match.selector = selector;
+  if (value["window"] !== undefined) {
+    const parsedWindow = parseDeskMatchWindow(value["window"]);
+    if (parsedWindow.ok && Object.keys(parsedWindow.value).length > 0) {
+      match.window = parsedWindow.value;
+    }
+  }
   return match;
 }
 
