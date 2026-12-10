@@ -90,6 +90,8 @@ export type HelperEvent =
       event: "kill";
       /** The kill hotkey, "Stop Steward" in the tray menu, or the recording banner Stop button. */
       source: "hotkey" | "tray" | "indicator";
+      /** Monotonic helper kill epoch bumped on local EmergencyStop (BOFF-19528). */
+      epoch?: number;
     }
   | {
       /** Something the person should know, for example a taken kill hotkey. */
@@ -126,9 +128,17 @@ export function parseHelperEvent(
         : line["source"] === "indicator"
           ? "indicator"
           : "hotkey";
+    const rawEpoch = line["epoch"];
+    const epoch =
+      typeof rawEpoch === "number" &&
+      Number.isInteger(rawEpoch) &&
+      rawEpoch >= 0
+        ? rawEpoch
+        : undefined;
     return {
       event: "kill",
       source,
+      ...(epoch !== undefined ? { epoch } : {}),
     };
   }
   if (line["event"] === "notice" && typeof line["message"] === "string") {

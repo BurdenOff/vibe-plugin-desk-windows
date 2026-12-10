@@ -553,6 +553,8 @@ export class WindowsDeskBackend implements DeskBackend {
   /** Monotonic token for single-flight, token-scoped `pickPoint` cancellation. */
   private nextPickToken = 0;
   private currentPickToken = 0;
+  /** Latest kill epoch observed from the current helper instance (resets to 0 on restart). */
+  private helperKillEpoch = 0;
   /** Cancels the currently active `pickPoint` call, if any (BOFF-19528). */
   private activePickCancel: (() => void) | null = null;
 
@@ -576,12 +578,16 @@ export class WindowsDeskBackend implements DeskBackend {
         }
       },
       delete: async (target, opts) => {
-        // Prefer the already-live helper; if `close()` had to forcibly terminate
-        // a stuck helper before RDP teardown, spin up an isolated one-shot
-        // cleanup helper that only deletes the credential and exits immediately.
+        // Prefer the already-live helper; if it dies or is forcibly terminated
+        // mid-request during `close()`, retry idempotently on an isolated
+        // one-shot cleanup helper that only deletes the credential and exits.
         if (this.helper?.alive) {
-          await this.helper.request("cred_delete", { target }, opts?.signal);
-          return true;
+          try {
+            await this.helper.request("cred_delete", { target }, opts?.signal);
+            return true;
+          } catch (err) {
+            if (!this.closed) throw err;
+          }
         }
         if (this.closed) {
           const start = this.options.start ?? WindowsHelper.start;
@@ -978,6 +984,7 @@ export class WindowsDeskBackend implements DeskBackend {
           timeoutMs: remainingMs,
           deadlineUnixMs,
           pickToken,
+          expectedKillEpoch: this.helperKillEpoch,
         })
         .then(
           (reply) => {
@@ -1047,7 +1054,10 @@ export class WindowsDeskBackend implements DeskBackend {
           await this.ackRecordStop(helper, generation);
           return;
         }
-        await helper.request("record_start", { generation });
+        await helper.request("record_start", {
+          generation,
+          expectedKillEpoch: this.helperKillEpoch,
+        });
       })
       .catch((err: unknown) => {
         if (this.recordActiveGeneration === generation && !this.closed) {
@@ -1188,6 +1198,9 @@ export class WindowsDeskBackend implements DeskBackend {
       return;
     }
     if (event.event === "kill") {
+      if (event.epoch !== undefined && event.epoch > this.helperKillEpoch) {
+        this.helperKillEpoch = event.epoch;
+      }
       // Local interlock: disarm native recording and picking immediately on kill.
       this.activePickCancel?.();
       if (
@@ -1357,6 +1370,7 @@ export class WindowsDeskBackend implements DeskBackend {
           }
           this.helper = helper;
           this.helperStarts += 1;
+          this.helperKillEpoch = 0;
           this.lastUia = helper.info.uia;
           // A helper that restarted (it died, or hung behind an application)
           // shows the indicator again before any action, so the person never

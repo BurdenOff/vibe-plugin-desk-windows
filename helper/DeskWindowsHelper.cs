@@ -3618,18 +3618,29 @@ namespace VibeDeskWindows
                 value = (int)l;
                 return true;
             }
-            if (raw is decimal)
+            return false;
+        }
+
+        private static bool TryGetStrictNonNegativeInt(Dictionary<string, object> map, string key, out int value)
+        {
+            value = 0;
+            object raw;
+            if (map == null || !map.TryGetValue(key, out raw) || raw == null)
             {
-                decimal d = (decimal)raw;
-                if (d <= 0 || d > int.MaxValue || Math.Truncate(d) != d) return false;
-                value = (int)d;
+                return false;
+            }
+            if (raw is int)
+            {
+                int i = (int)raw;
+                if (i < 0) return false;
+                value = i;
                 return true;
             }
-            if (raw is double)
+            if (raw is long)
             {
-                double dbl = (double)raw;
-                if (double.IsNaN(dbl) || double.IsInfinity(dbl) || dbl <= 0 || dbl > int.MaxValue || Math.Truncate(dbl) != dbl) return false;
-                value = (int)dbl;
+                long l = (long)raw;
+                if (l < 0 || l > int.MaxValue) return false;
+                value = (int)l;
                 return true;
             }
             return false;
@@ -3678,6 +3689,15 @@ namespace VibeDeskWindows
                 throw new OpException("DESK_OFFLINE", "record_start requires an exact positive integer generation");
             }
             int epoch = InputHooks.RevocationEpoch;
+            if (request.ContainsKey("expectedKillEpoch"))
+            {
+                int expectedEpoch;
+                if (!TryGetStrictNonNegativeInt(request, "expectedKillEpoch", out expectedEpoch) || expectedEpoch != epoch)
+                {
+                    throw new OpException("DESK_OFFLINE", "record_start was invalidated by a local Stop");
+                }
+                epoch = expectedEpoch;
+            }
             if (!VibeDeskWindows.RecordInput.CanAcceptGeneration(generation))
             {
                 throw new OpException("DESK_OFFLINE", "stale or locally stopped recording generation");
@@ -3721,6 +3741,20 @@ namespace VibeDeskWindows
         private static void OpPickPoint(Dictionary<string, object> request)
         {
             int epoch = InputHooks.RevocationEpoch;
+            if (request.ContainsKey("expectedKillEpoch"))
+            {
+                int expectedEpoch;
+                if (!TryGetStrictNonNegativeInt(request, "expectedKillEpoch", out expectedEpoch) || expectedEpoch != epoch)
+                {
+                    Dictionary<string, object> revokedReply = new Dictionary<string, object>();
+                    revokedReply["id"] = request["id"];
+                    revokedReply["ok"] = true;
+                    revokedReply["point"] = null;
+                    WriteSafe(revokedReply);
+                    return;
+                }
+                epoch = expectedEpoch;
+            }
             int timeoutMs = GetInt(request, "timeoutMs", 60000);
             if (timeoutMs < 1)
             {
@@ -7764,16 +7798,16 @@ namespace VibeDeskWindows
             VibeDeskWindows.RecordInput.Shutdown();
         }
 
-        /// <summary>Local safety interlock: bump revocation epoch, synchronously revoke capture/picking, then unhook on hook STA.</summary>
-        public static void EmergencyStop()
+        /// <summary>Local safety interlock: bump revocation epoch, synchronously revoke capture/picking, then unhook on hook STA. Returns the new epoch.</summary>
+        public static int EmergencyStop()
         {
-            Interlocked.Increment(ref revocationEpoch);
+            int newEpoch = Interlocked.Increment(ref revocationEpoch);
             VibeDeskWindows.RecordInput.RevokeNow();
             PickPoint.RevokeNow();
             HookWindow current = window;
             if (current == null || !current.IsHandleCreated || current.IsDisposed)
             {
-                return;
+                return newEpoch;
             }
             try
             {
@@ -7788,6 +7822,7 @@ namespace VibeDeskWindows
             {
                 // already exiting
             }
+            return newEpoch;
         }
 
         public static void WatchInput(bool on)
@@ -8818,6 +8853,7 @@ namespace VibeDeskWindows
     {
         private const int MaxDrainMs = 5000;
 
+        private static readonly object pickLock = new object();
         private static readonly Native.LowLevelHookProc mouseProc = MouseProc;
         private static readonly Native.LowLevelHookProc keyProc = KeyProc;
         private static IntPtr mouseHook = IntPtr.Zero;
@@ -8843,17 +8879,53 @@ namespace VibeDeskWindows
             get { return active && !settled; }
         }
 
-        /// <summary>Synchronously revoke active pick acceptance from any thread (local kill interlock).</summary>
+        /// <summary>Synchronously revoke active pick acceptance from any thread, atomic with Start activation.</summary>
         public static void RevokeNow()
         {
-            settled = true;
-            active = false;
+            lock (pickLock)
+            {
+                settled = true;
+                active = false;
+            }
+        }
+
+        private static void ScheduleNextDeadline()
+        {
+            long now = Stopwatch.GetTimestamp();
+            long nextTick = long.MaxValue;
+            if (!settled && activeDeadlineTick < nextTick)
+            {
+                nextTick = activeDeadlineTick;
+            }
+            if (owedUpMsg != 0 && owedDrainDeadlineTick < nextTick)
+            {
+                nextTick = owedDrainDeadlineTick;
+            }
+            DisposeTimer();
+            if (nextTick == long.MaxValue)
+            {
+                return;
+            }
+            long remainingTicks = nextTick - now;
+            int waitMs = remainingTicks <= 0
+                ? 1
+                : (int)Math.Max(1, Math.Min(119000, (remainingTicks * 1000L) / Stopwatch.Frequency));
+            timer = new System.Windows.Forms.Timer();
+            timer.Interval = waitMs;
+            timer.Tick += OnTimerTick;
+            timer.Start();
         }
 
         public static string Start(object requestId, int pickToken, int timeoutMs, long deadlineTick, int expectedEpoch)
         {
             // Settle any previous pick as null without discarding an owed mouse-up drain.
             SettleResult(null);
+            if (owedUpMsg != 0 && Stopwatch.GetTimestamp() >= owedDrainDeadlineTick)
+            {
+                owedUpMsg = 0;
+                owedUpPickToken = 0;
+                pickedButton = null;
+            }
             if (Stopwatch.GetTimestamp() >= deadlineTick || InputHooks.RevocationEpoch != expectedEpoch)
             {
                 // Already expired or revoked before reaching the hook STA: reply null with a single owner.
@@ -8894,8 +8966,22 @@ namespace VibeDeskWindows
                     }
                     installedKey = true;
                 }
-                long remainingTicks = deadlineTick - Stopwatch.GetTimestamp();
-                if (remainingTicks <= 0 || InputHooks.RevocationEpoch != expectedEpoch)
+                bool activated = false;
+                lock (pickLock)
+                {
+                    if (Stopwatch.GetTimestamp() < deadlineTick && InputHooks.RevocationEpoch == expectedEpoch)
+                    {
+                        // Atomic activation under pickLock: assign pendingId only once armed.
+                        pendingId = requestId;
+                        currentPickToken = pickToken;
+                        activeDeadlineTick = deadlineTick;
+                        pickedButton = null;
+                        settled = false;
+                        active = true;
+                        activated = true;
+                    }
+                }
+                if (!activated)
                 {
                     if (installedKey) UnhookKey();
                     if (installedMouse && owedUpMsg == 0 && mouseHook != IntPtr.Zero)
@@ -8910,25 +8996,17 @@ namespace VibeDeskWindows
                     ThreadPool.QueueUserWorkItem(delegate { Helper.WriteSafe(expiredReply); });
                     return null;
                 }
-                int remainingMs = (int)Math.Max(1, Math.Min(timeoutMs, (remainingTicks * 1000L) / Stopwatch.Frequency));
-                DisposeTimer();
-                timer = new System.Windows.Forms.Timer();
-                timer.Interval = remainingMs;
-                timer.Tick += OnTimerTick;
-                timer.Start();
-
-                // Assign pendingId ONLY after hooks and timer succeeded so setup failure
-                // has a single reply owner (never emits both point:null and an error reply).
-                pendingId = requestId;
-                currentPickToken = pickToken;
-                activeDeadlineTick = deadlineTick;
-                pickedButton = null;
-                settled = false;
-                active = true;
+                ScheduleNextDeadline();
                 return null;
             }
             catch (Exception ex)
             {
+                lock (pickLock)
+                {
+                    pendingId = null;
+                    settled = true;
+                    active = false;
+                }
                 DisposeTimer();
                 if (installedKey)
                 {
@@ -8953,24 +9031,6 @@ namespace VibeDeskWindows
             }
         }
 
-        private static void ArmDrainTimer()
-        {
-            long remainingTicks = owedDrainDeadlineTick - Stopwatch.GetTimestamp();
-            if (remainingTicks <= 0)
-            {
-                owedUpMsg = 0;
-                owedUpPickToken = 0;
-                MaybeUnhookWhenIdle();
-                return;
-            }
-            int waitMs = (int)Math.Max(1, Math.Min(MaxDrainMs, (remainingTicks * 1000L) / Stopwatch.Frequency));
-            DisposeTimer();
-            timer = new System.Windows.Forms.Timer();
-            timer.Interval = waitMs;
-            timer.Tick += OnTimerTick;
-            timer.Start();
-        }
-
         private static void OnTimerTick(object sender, EventArgs e)
         {
             long now = Stopwatch.GetTimestamp();
@@ -8980,19 +9040,18 @@ namespace VibeDeskWindows
                 SettleResult(null);
                 UnhookKey();
             }
-            if (owedUpMsg != 0)
+            if (owedUpMsg != 0 && now >= owedDrainDeadlineTick)
             {
-                if (now < owedDrainDeadlineTick)
-                {
-                    // Wait for the actual matching WM_*BUTTONUP up to the hard drain deadline
-                    // without misreading a GetAsyncKeyState == 0 failure as a release.
-                    ArmDrainTimer();
-                    return;
-                }
                 owedUpMsg = 0;
                 owedUpPickToken = 0;
+                pickedButton = null;
             }
-            MaybeUnhookWhenIdle();
+            if (settled && owedUpMsg == 0)
+            {
+                MaybeUnhookWhenIdle();
+                return;
+            }
+            ScheduleNextDeadline();
         }
 
         public static void Cancel(int pickToken)
@@ -9005,8 +9064,17 @@ namespace VibeDeskWindows
             UnhookKey();
             if (owedUpMsg != 0)
             {
-                ArmDrainTimer();
-                return;
+                if (Stopwatch.GetTimestamp() >= owedDrainDeadlineTick)
+                {
+                    owedUpMsg = 0;
+                    owedUpPickToken = 0;
+                    pickedButton = null;
+                }
+                else
+                {
+                    ScheduleNextDeadline();
+                    return;
+                }
             }
             MaybeUnhookWhenIdle();
         }
@@ -9079,6 +9147,14 @@ namespace VibeDeskWindows
                 if (!UserInput.MouseInjected(info.flags))
                 {
                     int msg = wParam.ToInt32();
+                    // Expire stale owed drain state before matching any mouse-up edge.
+                    if (owedUpMsg != 0 && Stopwatch.GetTimestamp() >= owedDrainDeadlineTick)
+                    {
+                        owedUpMsg = 0;
+                        owedUpPickToken = 0;
+                        pickedButton = null;
+                        MaybeUnhookWhenIdle();
+                    }
                     if (owedUpMsg != 0 && msg == owedUpMsg)
                     {
                         int ownerToken = owedUpPickToken;
@@ -9142,6 +9218,7 @@ namespace VibeDeskWindows
                         }
                         owedUpPickToken = currentPickToken;
                         owedDrainDeadlineTick = Stopwatch.GetTimestamp() + (long)((MaxDrainMs * (double)Stopwatch.Frequency) / 1000.0);
+                        ScheduleNextDeadline();
                         return new IntPtr(1);
                     }
                 }
@@ -9551,13 +9628,20 @@ namespace VibeDeskWindows
             {
                 // Local safety interlock: disarm native capture and picking immediately,
                 // independent of IPC or desk meta service availability (BOFF-19528).
-                InputHooks.EmergencyStop();
+                int epoch = InputHooks.EmergencyStop();
                 if (inputRecordingGeneration != 0)
                 {
                     inputRecordingGeneration = 0;
                     RenderIndicator();
                 }
-                ThreadPool.QueueUserWorkItem(delegate { Helper.Emit("kill", "source", source); });
+                ThreadPool.QueueUserWorkItem(delegate
+                {
+                    Dictionary<string, object> msg = new Dictionary<string, object>();
+                    msg["event"] = "kill";
+                    msg["source"] = source;
+                    msg["epoch"] = epoch;
+                    Helper.WriteSafe(msg);
+                });
             }
 
             protected override void WndProc(ref Message m)
@@ -9602,7 +9686,7 @@ namespace VibeDeskWindows
             public void SetInputRecording(int generation)
             {
                 inputRecordingGeneration = generation;
-                RenderIndicator();
+                RenderIndicator(false);
             }
 
             public void ClearInputRecordingIfGeneration(int generation)
@@ -9628,6 +9712,11 @@ namespace VibeDeskWindows
             }
 
             private void RenderIndicator()
+            {
+                RenderIndicator(true);
+            }
+
+            private void RenderIndicator(bool emergencyStopOnFailure)
             {
                 DestroyIndicator();
                 if (controlHolder == null && !isViewing && recordingLabel == null && inputRecordingGeneration == 0)
@@ -9679,41 +9768,71 @@ namespace VibeDeskWindows
                     trayText = controlHolder + " is in control - being viewed";
                     stopLabel = "Stop " + controlProduct + " (" + HotkeyLabel + ")";
                 }
-                foreach (Screen screen in Screen.AllScreens)
+                try
                 {
-                    Rectangle b = screen.Bounds;
-                    overlays.Add(Overlay.Bar(new Rectangle(b.Left, b.Top, b.Width, BorderWidth), color));
-                    overlays.Add(Overlay.Bar(new Rectangle(b.Left, b.Bottom - BorderWidth, b.Width, BorderWidth), color));
-                    overlays.Add(Overlay.Bar(new Rectangle(b.Left, b.Top, BorderWidth, b.Height), color));
-                    overlays.Add(Overlay.Bar(new Rectangle(b.Right - BorderWidth, b.Top, BorderWidth, b.Height), color));
-                }
-                Rectangle primary = Screen.PrimaryScreen.Bounds;
-                Overlay banner = Overlay.Label(text, primary, color, textColor);
-                bannerOverlay = banner;
-                overlays.Add(banner);
-                if (isRecording)
-                {
-                    int btnWidth = 60;
-                    Rectangle btnRect = new Rectangle(
-                        Math.Min(primary.Right - btnWidth - BorderWidth, banner.Bounds.Right + 2),
-                        banner.Bounds.Top,
-                        btnWidth,
-                        banner.Bounds.Height);
-                    stopButtonOverlay = Overlay.StopButton(btnRect, delegate { TriggerLocalKill("indicator"); });
-                    overlays.Add(stopButtonOverlay);
-                }
-                foreach (Form overlay in overlays)
-                {
-                    overlay.Show();
-                }
+                    foreach (Screen screen in Screen.AllScreens)
+                    {
+                        Rectangle b = screen.Bounds;
+                        overlays.Add(Overlay.Bar(new Rectangle(b.Left, b.Top, b.Width, BorderWidth), color));
+                        overlays.Add(Overlay.Bar(new Rectangle(b.Left, b.Bottom - BorderWidth, b.Width, BorderWidth), color));
+                        overlays.Add(Overlay.Bar(new Rectangle(b.Left, b.Top, BorderWidth, b.Height), color));
+                        overlays.Add(Overlay.Bar(new Rectangle(b.Right - BorderWidth, b.Top, BorderWidth, b.Height), color));
+                    }
+                    Rectangle primary = Screen.PrimaryScreen.Bounds;
+                    Overlay banner = Overlay.Label(text, primary, color, textColor);
+                    bannerOverlay = banner;
+                    overlays.Add(banner);
+                    if (isRecording)
+                    {
+                        int btnWidth = 60;
+                        Rectangle btnRect = new Rectangle(
+                            Math.Min(primary.Right - btnWidth - BorderWidth, banner.Bounds.Right + 2),
+                            banner.Bounds.Top,
+                            btnWidth,
+                            banner.Bounds.Height);
+                        stopButtonOverlay = Overlay.StopButton(btnRect, delegate { TriggerLocalKill("indicator"); });
+                        overlays.Add(stopButtonOverlay);
+                    }
+                    foreach (Form overlay in overlays)
+                    {
+                        overlay.Show();
+                    }
 
-                tray = new NotifyIcon();
-                tray.Icon = SystemIcons.Shield;
-                tray.Text = Clip63(trayText);
-                trayMenu = new ContextMenu();
-                trayMenu.MenuItems.Add(new MenuItem(stopLabel, delegate { TriggerLocalKill("tray"); }));
-                tray.ContextMenu = trayMenu;
-                tray.Visible = true;
+                    tray = new NotifyIcon();
+                    tray.Icon = SystemIcons.Shield;
+                    tray.Text = Clip63(trayText);
+                    trayMenu = new ContextMenu();
+                    trayMenu.MenuItems.Add(new MenuItem(stopLabel, delegate { TriggerLocalKill("tray"); }));
+                    tray.ContextMenu = trayMenu;
+                    tray.Visible = true;
+
+                    if (inputRecordingGeneration != 0 && !HasVisibleRecordingStopUi)
+                    {
+                        throw new InvalidOperationException("recording banner and Stop button are not visible");
+                    }
+                }
+                catch (Exception ex)
+                {
+                    DestroyIndicator();
+                    if (inputRecordingGeneration != 0)
+                    {
+                        // Fail closed: never leave native capture armed without visible banner + Stop button.
+                        inputRecordingGeneration = 0;
+                        if (emergencyStopOnFailure)
+                        {
+                            int stopEpoch = InputHooks.EmergencyStop();
+                            ThreadPool.QueueUserWorkItem(delegate
+                            {
+                                Helper.Emit("notice", "message", "recording stopped because the recording banner failed to render: " + ex.Message);
+                                Dictionary<string, object> msg = new Dictionary<string, object>();
+                                msg["event"] = "kill";
+                                msg["source"] = "indicator";
+                                msg["epoch"] = stopEpoch;
+                                Helper.WriteSafe(msg);
+                            });
+                        }
+                    }
+                }
             }
 
             private void DestroyIndicator()

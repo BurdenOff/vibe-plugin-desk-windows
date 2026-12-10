@@ -560,6 +560,25 @@ describe("showRecording and showIndicator recording mode (BOFF-19528)", () => {
       event: "kill",
       source: "indicator",
     });
+    expect(
+      parseHelperEvent({ event: "kill", source: "indicator", epoch: 3 }),
+    ).toEqual({
+      event: "kill",
+      source: "indicator",
+      epoch: 3,
+    });
+    expect(
+      parseHelperEvent({ event: "kill", source: "hotkey", epoch: -1 }),
+    ).toEqual({
+      event: "kill",
+      source: "hotkey",
+    });
+    expect(
+      parseHelperEvent({ event: "kill", source: "tray", epoch: 1.5 }),
+    ).toEqual({
+      event: "kill",
+      source: "tray",
+    });
 
     const kills: string[] = [];
     const { host, providers } = fakeHost();
@@ -570,10 +589,22 @@ describe("showRecording and showIndicator recording mode (BOFF-19528)", () => {
           ? { kill: (source: string) => void kills.push(source) }
           : undefined) as T | undefined,
     };
+    const seen: Array<{ op: string; args?: Record<string, unknown> }> = [];
+    const start: HelperStarter = async (options) => {
+      const helper = await fakeStarter()(options);
+      const orig = helper.request.bind(helper);
+      helper.request = (op, args, signal) => {
+        if (op === "record_start" || op === "pick_point") {
+          seen.push({ op, args });
+        }
+        return orig(op, args, signal);
+      };
+      return helper;
+    };
     const { logger } = recordingLogger();
     const plugin = createDeskWindowsPlugin({
       platform: "win32",
-      start: fakeStarter(),
+      start,
       env: { SystemRoot: "C:\\Windows" },
     })(profile(logger));
     await plugin.onServerStart?.({}, host);
@@ -581,9 +612,25 @@ describe("showRecording and showIndicator recording mode (BOFF-19528)", () => {
     const helper = await getHelper(desk);
     await helper.request("emit_record_input", {
       force: true,
-      raw: { event: "kill", source: "indicator" },
+      raw: { event: "kill", source: "indicator", epoch: 2 },
     });
     expect(kills).toEqual(["windows-indicator"]);
+    // Subsequent record_start and pick_point forward the observed kill epoch.
+    const unsub = desk.onRecordInput(() => {});
+    await Bun.sleep(100);
+    expect(seen.find((r) => r.op === "record_start")?.args).toMatchObject({
+      expectedKillEpoch: 2,
+    });
+    unsub();
+    await Bun.sleep(50);
+    const ac = new AbortController();
+    const pickP = desk.pickPoint({ timeoutMs: 2_000, signal: ac.signal });
+    await Bun.sleep(50);
+    expect(seen.find((r) => r.op === "pick_point")?.args).toMatchObject({
+      expectedKillEpoch: 2,
+    });
+    ac.abort();
+    expect(await pickP).toBeNull();
     await plugin.onServerStop?.();
   });
 });
