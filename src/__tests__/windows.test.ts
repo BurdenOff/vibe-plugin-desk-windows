@@ -1177,13 +1177,30 @@ describe.skipIf(!RUN)("desk contract v3 on a real Windows desktop", () => {
     const unsub = desk.onRecordInput((ev) => void recorded.push(ev));
     try {
       await Bun.sleep(500);
-      const clicked = await act({
-        type: "invoke",
+      const nameBox = byId("Edit", "nameBox");
+      const typed = await act({
+        type: "type",
+        target: nameBox,
+        text: "injected-check",
+      });
+      expect(typed.ok).toBe(true);
+      const btn = await act({
+        type: "find",
         target: byId("Button", "pressButton"),
+      });
+      expect(btn.ok).toBe(true);
+      const b = btn.matches![0]!.bounds;
+      const clicked = await act({
+        type: "click",
+        target: {
+          by: "point",
+          x: Math.round(b.x + b.w / 2),
+          y: Math.round(b.y + b.h / 2),
+        },
       });
       expect(clicked.ok).toBe(true);
       await Bun.sleep(300);
-      // Injected clicks/keys must never appear as local user input.
+      // Injected clicks/keys via SendInput must never appear as local user input.
       expect(
         recorded.some(
           (e) =>

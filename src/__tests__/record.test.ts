@@ -196,16 +196,34 @@ describe("onRecordInput (BOFF-19528)", () => {
         at: "2026-12-09T10:00:05.000Z",
       },
     });
-    // Malformed frames must be dropped fail-closed.
+    // Malformed frames and frames without a positive generation must be dropped fail-closed.
+    expect(
+      parseHelperEvent({
+        event: "record_input",
+        input: { kind: "key", keys: ["Enter"] },
+      }),
+    ).toBeNull();
+    expect(
+      parseHelperEvent({
+        event: "record_input",
+        generation: 0,
+        input: { kind: "key", keys: ["Enter"] },
+      }),
+    ).toBeNull();
     await helper.request("emit_record_input", {
-      raw: { event: "record_input", input: { kind: "pointer", x: 999_999 } },
+      raw: {
+        event: "record_input",
+        generation: 1,
+        input: { kind: "pointer", x: 999_999 },
+      },
     });
     await helper.request("emit_record_input", {
-      raw: { event: "record_input", input: { kind: "bogus" } },
+      raw: { event: "record_input", generation: 1, input: { kind: "bogus" } },
     });
     await helper.request("emit_record_input", {
       raw: {
         event: "record_input",
+        generation: 1,
         input: {
           kind: "text",
           text: "x",

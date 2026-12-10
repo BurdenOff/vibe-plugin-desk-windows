@@ -112,7 +112,7 @@ export type HelperEvent =
        */
       event: "record_input";
       input: DeskProviderRecordInput;
-      generation?: number;
+      generation: number;
     };
 
 /** The event in a protocol line, or null when the line is not one. */
@@ -142,16 +142,12 @@ export function parseHelperEvent(
   }
   if (line["event"] === "record_input") {
     const rawGen = line["generation"];
-    let generation: number | undefined;
-    if (rawGen !== undefined) {
-      if (
-        typeof rawGen !== "number" ||
-        !Number.isInteger(rawGen) ||
-        rawGen <= 0
-      ) {
-        return null;
-      }
-      generation = rawGen;
+    if (
+      typeof rawGen !== "number" ||
+      !Number.isInteger(rawGen) ||
+      rawGen <= 0
+    ) {
+      return null;
     }
     const parsed = parseDeskProviderRecordInput(line["input"]);
     if (!parsed.ok) return null;
@@ -163,7 +159,7 @@ export function parseHelperEvent(
     return {
       event: "record_input",
       input,
-      ...(generation !== undefined ? { generation } : {}),
+      generation: rawGen,
     };
   }
   return null;
