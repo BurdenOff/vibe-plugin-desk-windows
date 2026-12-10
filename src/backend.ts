@@ -548,6 +548,8 @@ export class WindowsDeskBackend implements DeskBackend {
   private recordGeneration = 0;
   /** Currently active recording generation, or null when not recording. */
   private recordActiveGeneration: number | null = null;
+  /** In-flight `record_stop` acknowledgement promise so `close()` always enforces bounded disarm. */
+  private pendingRecordStop: Promise<boolean> | null = null;
   /** Monotonic token for single-flight, token-scoped `pickPoint` cancellation. */
   private nextPickToken = 0;
   private currentPickToken = 0;
@@ -574,11 +576,38 @@ export class WindowsDeskBackend implements DeskBackend {
         }
       },
       delete: async (target, opts) => {
-        // Allow credential cleanup to reuse an already-live helper while
-        // `close()` is draining in-flight RDP sessions (before helper teardown).
-        const helper = this.helper?.alive
-          ? this.helper
-          : await this.ensureHelper();
+        // Prefer the already-live helper; if `close()` had to forcibly terminate
+        // a stuck helper before RDP teardown, spin up an isolated one-shot
+        // cleanup helper that only deletes the credential and exits immediately.
+        if (this.helper?.alive) {
+          await this.helper.request("cred_delete", { target }, opts?.signal);
+          return true;
+        }
+        if (this.closed) {
+          const start = this.options.start ?? WindowsHelper.start;
+          const cleanupHelper = await start({
+            command: this.helperCommand,
+            env: this.env,
+            startTimeoutMs: Math.min(
+              this.options.startTimeoutMs ?? 30_000,
+              5_000,
+            ),
+            ...(this.options.abortGraceMs !== undefined
+              ? { abortGraceMs: this.options.abortGraceMs }
+              : {}),
+          });
+          try {
+            await cleanupHelper.request(
+              "cred_delete",
+              { target },
+              opts?.signal,
+            );
+          } finally {
+            cleanupHelper.kill();
+          }
+          return true;
+        }
+        const helper = await this.ensureHelper();
         await helper.request("cred_delete", { target }, opts?.signal);
         return true;
       },
@@ -858,13 +887,14 @@ export class WindowsDeskBackend implements DeskBackend {
       Math.ceil(options.timeoutMs),
       DESK_V3_LIMITS.pickTimeoutMaxMs,
     );
-    const deadline = Date.now() + timeoutMs;
+    const deadlineMono = performance.now() + timeoutMs;
+    const deadlineUnixMs = Date.now() + timeoutMs;
     const pickToken = ++this.nextPickToken;
     this.currentPickToken = pickToken;
     // Cancel any prior in-flight pick before starting a new one.
     this.activePickCancel?.();
 
-    // Enforce the hard deadline and abort signal across helper startup too.
+    // Enforce the hard monotonic deadline and abort signal across helper startup too.
     const helper = await new Promise<WindowsHelper | null>((resolve) => {
       let done = false;
       const finishStart = (value: WindowsHelper | null) => {
@@ -877,7 +907,7 @@ export class WindowsDeskBackend implements DeskBackend {
       const onStartAbort = () => finishStart(null);
       const startTimer = setTimeout(
         () => finishStart(null),
-        Math.max(1, deadline - Date.now()),
+        Math.max(1, Math.ceil(deadlineMono - performance.now())),
       );
       startTimer.unref?.();
       options.signal?.addEventListener("abort", onStartAbort, { once: true });
@@ -886,7 +916,7 @@ export class WindowsDeskBackend implements DeskBackend {
         () => finishStart(null),
       );
     });
-    const remainingMs = deadline - Date.now();
+    const remainingMs = Math.floor(deadlineMono - performance.now());
     if (
       !helper ||
       remainingMs <= 0 ||
@@ -937,17 +967,24 @@ export class WindowsDeskBackend implements DeskBackend {
       this.activePickCancel = cancel;
       const timer = setTimeout(
         () => finish(null, true),
-        Math.max(1, deadline - Date.now()),
+        Math.max(1, Math.ceil(deadlineMono - performance.now())),
       );
       timer.unref?.();
       if (options.signal) {
         options.signal.addEventListener("abort", onAbort, { once: true });
       }
       activeHelper
-        .request("pick_point", { timeoutMs: remainingMs, pickToken })
+        .request("pick_point", {
+          timeoutMs: remainingMs,
+          deadlineUnixMs,
+          pickToken,
+        })
         .then(
           (reply) => {
-            if (Date.now() > deadline || this.currentPickToken !== pickToken) {
+            if (
+              performance.now() >= deadlineMono ||
+              this.currentPickToken !== pickToken
+            ) {
               finish(null, false);
               return;
             }
@@ -1028,31 +1065,49 @@ export class WindowsDeskBackend implements DeskBackend {
       });
   }
 
-  /** Request bounded `record_stop` acknowledgement, terminating the helper on failure so OS hooks cannot linger. */
+  /** Request bounded `record_stop` acknowledgement requiring positive `recording === false`; terminates helper on failure. */
   private ackRecordStop(
     helper: WindowsHelper,
     generation: number | null,
-  ): Promise<void> {
-    if (!helper.alive) return Promise.resolve();
+  ): Promise<boolean> {
+    if (!helper.alive) return Promise.resolve(true);
     const ac = new AbortController();
     const timer = setTimeout(() => {
       ac.abort();
       if (helper.alive) helper.kill();
     }, 500);
     timer.unref?.();
-    return helper
+    const pending = helper
       .request(
         "record_stop",
         generation !== null ? { generation } : {},
         ac.signal,
       )
       .then(
-        () => undefined,
+        (reply) => {
+          const disarmed = reply["recording"] === false;
+          if (
+            !disarmed &&
+            helper.alive &&
+            this.recordActiveGeneration === null
+          ) {
+            helper.kill();
+          }
+          return disarmed;
+        },
         () => {
           if (helper.alive) helper.kill();
+          return false;
         },
       )
-      .finally(() => clearTimeout(timer));
+      .finally(() => {
+        clearTimeout(timer);
+        if (this.pendingRecordStop === pending) {
+          this.pendingRecordStop = null;
+        }
+      });
+    this.pendingRecordStop = pending;
+    return pending;
   }
 
   /** Stop helper recording hooks when no listeners remain. */
@@ -1196,6 +1251,7 @@ export class WindowsDeskBackend implements DeskBackend {
   async close(): Promise<void> {
     const hadRecordGen = this.recordActiveGeneration;
     const hadRecord = this.recordListeners.size > 0 || hadRecordGen !== null;
+    const inFlightStop = this.pendingRecordStop;
     const hadRecording = this.recording !== null;
     this.closed = true;
     this.recordActiveGeneration = null;
@@ -1210,8 +1266,8 @@ export class WindowsDeskBackend implements DeskBackend {
     this.starting = null;
     try {
       const live = this.helper;
-      if (live?.alive && (hadRecord || hadRecording)) {
-        let disarmed = false;
+      if (live?.alive && (hadRecord || inFlightStop !== null || hadRecording)) {
+        let disarmed = !hadRecord && inFlightStop === null;
         const cleanups: Promise<unknown>[] = [];
         if (hadRecord) {
           cleanups.push(
@@ -1220,13 +1276,23 @@ export class WindowsDeskBackend implements DeskBackend {
                 "record_stop",
                 hadRecordGen !== null ? { generation: hadRecordGen } : {},
               )
-              .then(() => {
-                disarmed = true;
+              .then((reply) => {
+                disarmed = reply["recording"] === false;
               })
-              .catch(() => undefined),
+              .catch(() => {
+                disarmed = false;
+              }),
           );
-        } else {
-          disarmed = true;
+        } else if (inFlightStop !== null) {
+          cleanups.push(
+            inFlightStop
+              .then((ok) => {
+                disarmed = ok;
+              })
+              .catch(() => {
+                disarmed = false;
+              }),
+          );
         }
         if (hadRecording) {
           cleanups.push(
@@ -1240,9 +1306,9 @@ export class WindowsDeskBackend implements DeskBackend {
             t.unref?.();
           }),
         ]);
-        // Hard bound on native disarm: if record_stop was not acknowledged within
-        // 250ms, terminate the helper immediately before waiting for RDP cleanup.
-        if (hadRecord && !disarmed && live.alive) {
+        // Hard bound on native disarm: require positive `recording === false`
+        // acknowledgement within 250ms, else terminate helper before RDP cleanup.
+        if ((hadRecord || inFlightStop !== null) && !disarmed && live.alive) {
           live.kill();
         }
       }

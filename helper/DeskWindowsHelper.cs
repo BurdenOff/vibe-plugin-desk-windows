@@ -3596,22 +3596,102 @@ namespace VibeDeskWindows
             return new Dictionary<string, object>();
         }
 
+        private static bool TryGetStrictPositiveInt(Dictionary<string, object> map, string key, out int value)
+        {
+            value = 0;
+            object raw;
+            if (map == null || !map.TryGetValue(key, out raw) || raw == null)
+            {
+                return false;
+            }
+            if (raw is int)
+            {
+                int i = (int)raw;
+                if (i <= 0) return false;
+                value = i;
+                return true;
+            }
+            if (raw is long)
+            {
+                long l = (long)raw;
+                if (l <= 0 || l > int.MaxValue) return false;
+                value = (int)l;
+                return true;
+            }
+            if (raw is decimal)
+            {
+                decimal d = (decimal)raw;
+                if (d <= 0 || d > int.MaxValue || Math.Truncate(d) != d) return false;
+                value = (int)d;
+                return true;
+            }
+            if (raw is double)
+            {
+                double dbl = (double)raw;
+                if (double.IsNaN(dbl) || double.IsInfinity(dbl) || dbl <= 0 || dbl > int.MaxValue || Math.Truncate(dbl) != dbl) return false;
+                value = (int)dbl;
+                return true;
+            }
+            return false;
+        }
+
+        private static bool TryGetLong(Dictionary<string, object> map, string key, out long value)
+        {
+            value = 0;
+            object raw;
+            if (map == null || !map.TryGetValue(key, out raw) || raw == null)
+            {
+                return false;
+            }
+            if (raw is long)
+            {
+                value = (long)raw;
+                return true;
+            }
+            if (raw is int)
+            {
+                value = (int)raw;
+                return true;
+            }
+            if (raw is double)
+            {
+                double d = (double)raw;
+                if (double.IsNaN(d) || double.IsInfinity(d) || d < long.MinValue || d > long.MaxValue) return false;
+                value = (long)d;
+                return true;
+            }
+            if (raw is decimal)
+            {
+                decimal dec = (decimal)raw;
+                if (dec < long.MinValue || dec > long.MaxValue) return false;
+                value = (long)dec;
+                return true;
+            }
+            return false;
+        }
+
         private static Dictionary<string, object> OpRecordStart(Dictionary<string, object> request)
         {
-            int generation = GetInt(request, "generation", 0);
-            if (generation <= 0)
+            int generation;
+            if (!TryGetStrictPositiveInt(request, "generation", out generation))
             {
-                throw new OpException("DESK_OFFLINE", "record_start requires a positive generation");
+                throw new OpException("DESK_OFFLINE", "record_start requires an exact positive integer generation");
             }
-            // Confirm visible local recording banner + Stop control BEFORE arming hooks.
-            StewardControls.SetInputRecording(true);
+            int epoch = InputHooks.RevocationEpoch;
+            if (!VibeDeskWindows.RecordInput.CanAcceptGeneration(generation))
+            {
+                throw new OpException("DESK_OFFLINE", "stale or locally stopped recording generation");
+            }
+            // Confirm visible local recording banner AND Stop button BEFORE arming hooks,
+            // with generation-scoped rollback so a rejected start never clears another generation's UI.
             try
             {
-                InputHooks.RecordInputStart(generation);
+                StewardControls.SetInputRecording(generation);
+                InputHooks.RecordInputStart(generation, epoch);
             }
             catch (Exception)
             {
-                StewardControls.SetInputRecording(false);
+                StewardControls.ClearInputRecordingIfGeneration(generation);
                 throw;
             }
             Dictionary<string, object> reply = new Dictionary<string, object>();
@@ -3622,23 +3702,25 @@ namespace VibeDeskWindows
 
         private static Dictionary<string, object> OpRecordStop(Dictionary<string, object> request)
         {
-            int generation = GetInt(request, "generation", 0);
-            if (generation < 0)
+            int generation;
+            if (!TryGetStrictPositiveInt(request, "generation", out generation))
             {
-                throw new OpException("DESK_OFFLINE", "record_stop generation must be non-negative");
+                throw new OpException("DESK_OFFLINE", "record_stop requires an exact positive integer generation");
             }
-            bool disarmed = InputHooks.RecordInputStop(generation);
+            bool disarmed;
+            bool stillRecording = InputHooks.RecordInputStop(generation, out disarmed);
             if (disarmed)
             {
-                StewardControls.SetInputRecording(false);
+                StewardControls.ClearInputRecordingIfGeneration(generation);
             }
             Dictionary<string, object> reply = new Dictionary<string, object>();
-            reply["recording"] = !disarmed;
+            reply["recording"] = stillRecording;
             return reply;
         }
 
         private static void OpPickPoint(Dictionary<string, object> request)
         {
+            int epoch = InputHooks.RevocationEpoch;
             int timeoutMs = GetInt(request, "timeoutMs", 60000);
             if (timeoutMs < 1)
             {
@@ -3648,9 +3730,29 @@ namespace VibeDeskWindows
             {
                 timeoutMs = 119000;
             }
+            long effectiveMs = timeoutMs;
+            long deadlineUnixMs;
+            if (TryGetLong(request, "deadlineUnixMs", out deadlineUnixMs))
+            {
+                long nowUnixMs = (long)(DateTime.UtcNow - new DateTime(1970, 1, 1, 0, 0, 0, DateTimeKind.Utc)).TotalMilliseconds;
+                long remainingByDeadline = deadlineUnixMs - nowUnixMs;
+                if (remainingByDeadline < effectiveMs)
+                {
+                    effectiveMs = remainingByDeadline;
+                }
+            }
             int pickToken = GetInt(request, "pickToken", 0);
-            long deadlineTick = Stopwatch.GetTimestamp() + (long)((timeoutMs * (double)Stopwatch.Frequency) / 1000.0);
-            InputHooks.StartPick(request["id"], pickToken, timeoutMs, deadlineTick);
+            if (effectiveMs <= 0)
+            {
+                Dictionary<string, object> expiredReply = new Dictionary<string, object>();
+                expiredReply["id"] = request["id"];
+                expiredReply["ok"] = true;
+                expiredReply["point"] = null;
+                WriteSafe(expiredReply);
+                return;
+            }
+            long deadlineTick = Stopwatch.GetTimestamp() + (long)((effectiveMs * (double)Stopwatch.Frequency) / 1000.0);
+            InputHooks.StartPick(request["id"], pickToken, (int)effectiveMs, deadlineTick, epoch);
         }
 
         private static Dictionary<string, object> OpPickCancel(Dictionary<string, object> request)
@@ -4656,10 +4758,9 @@ namespace VibeDeskWindows
                         if (capInfo.hwndCapture != IntPtr.Zero)
                         {
                             IntPtr capRoot = Native.GetAncestor(capInfo.hwndCapture, Native.GA_ROOT);
-                            if (capRoot == IntPtr.Zero) capRoot = capInfo.hwndCapture;
                             uint capPid;
                             Native.GetWindowThreadProcessId(capInfo.hwndCapture, out capPid);
-                            if (capRoot != targetRoot || capPid == 0 || capPid != liveHit.Pid)
+                            if (capRoot == IntPtr.Zero || capRoot != targetRoot || capPid == 0 || capPid != liveHit.Pid)
                             {
                                 throw new OpException("UNEXPECTED_WINDOW",
                                     "another window holds mouse capture; refusing bound click",
@@ -4896,7 +4997,7 @@ namespace VibeDeskWindows
             RequireFrontInScope(0);
             if (target != null)
             {
-                TargetPoint point = Resolve(target, expectedBinding);
+                TargetPoint point = Resolve(target);
                 RequireDrivableAt(point);
                 if (point.Element != null && (notchesX != 0 || notchesY != 0)
                     && TryScrollPattern(point.Element, notchesX, notchesY))
@@ -7600,6 +7701,13 @@ namespace VibeDeskWindows
         private static HookWindow window;
         private static readonly ManualResetEvent started = new ManualResetEvent(false);
         private static readonly ManualResetEvent stopped = new ManualResetEvent(false);
+        private static int revocationEpoch;
+
+        /// <summary>Monotonic epoch bumped on every local EmergencyStop so pending starts cannot arm afterwards.</summary>
+        public static int RevocationEpoch
+        {
+            get { return Volatile.Read(ref revocationEpoch); }
+        }
 
         private sealed class HookWindow : Form
         {
@@ -7638,11 +7746,15 @@ namespace VibeDeskWindows
                     current.BeginInvoke((MethodInvoker)delegate
                     {
                         PickPoint.ForceUnhookAll();
-                        VibeDeskWindows.RecordInput.StopOnHookThread(0);
+                        bool unused;
+                        VibeDeskWindows.RecordInput.StopOnHookThread(0, out unused);
                         UserInput.Watch(false);
                         Application.ExitThread();
                     });
-                    stopped.WaitOne(500);
+                    if (!stopped.WaitOne(500))
+                    {
+                        Helper.Emit("notice", "message", "input hook pump did not exit within 500ms; process termination will release hooks");
+                    }
                 }
                 catch (Exception)
                 {
@@ -7652,9 +7764,10 @@ namespace VibeDeskWindows
             VibeDeskWindows.RecordInput.Shutdown();
         }
 
-        /// <summary>Local safety interlock: synchronously revoke capture/picking, then unhook on hook STA.</summary>
+        /// <summary>Local safety interlock: bump revocation epoch, synchronously revoke capture/picking, then unhook on hook STA.</summary>
         public static void EmergencyStop()
         {
+            Interlocked.Increment(ref revocationEpoch);
             VibeDeskWindows.RecordInput.RevokeNow();
             PickPoint.RevokeNow();
             HookWindow current = window;
@@ -7667,7 +7780,8 @@ namespace VibeDeskWindows
                 current.BeginInvoke((MethodInvoker)delegate
                 {
                     PickPoint.Cancel(0);
-                    VibeDeskWindows.RecordInput.StopOnHookThread(0);
+                    bool unused;
+                    VibeDeskWindows.RecordInput.StopOnHookThread(0, out unused);
                 });
             }
             catch (Exception)
@@ -7691,7 +7805,7 @@ namespace VibeDeskWindows
             }
         }
 
-        public static void RecordInputStart(int generation)
+        public static void RecordInputStart(int generation, int expectedEpoch)
         {
             HookWindow current = window;
             if (current == null || !current.IsHandleCreated || current.IsDisposed)
@@ -7699,26 +7813,33 @@ namespace VibeDeskWindows
                 throw new OpException("DESK_OFFLINE", "the input hook pump is not running");
             }
             string failure = null;
-            current.Invoke((MethodInvoker)delegate { failure = VibeDeskWindows.RecordInput.StartOnHookThread(generation); });
+            current.Invoke((MethodInvoker)delegate { failure = VibeDeskWindows.RecordInput.StartOnHookThread(generation, expectedEpoch); });
             if (failure != null)
             {
                 throw new OpException("DESK_OFFLINE", failure);
             }
         }
 
-        public static bool RecordInputStop(int generation)
+        public static bool RecordInputStop(int generation, out bool disarmed)
         {
+            disarmed = false;
             HookWindow current = window;
             if (current == null || !current.IsHandleCreated || current.IsDisposed)
             {
-                return VibeDeskWindows.RecordInput.RevokeGenerationIfMatching(generation);
+                disarmed = VibeDeskWindows.RecordInput.RevokeGenerationIfMatching(generation);
+                return VibeDeskWindows.RecordInput.IsRecordingActive;
             }
-            bool disarmed = false;
-            current.Invoke((MethodInvoker)delegate { disarmed = VibeDeskWindows.RecordInput.StopOnHookThread(generation); });
-            return disarmed;
+            bool localDisarmed = false;
+            bool stillRecording = false;
+            current.Invoke((MethodInvoker)delegate
+            {
+                stillRecording = VibeDeskWindows.RecordInput.StopOnHookThread(generation, out localDisarmed);
+            });
+            disarmed = localDisarmed;
+            return stillRecording;
         }
 
-        public static void StartPick(object requestId, int pickToken, int timeoutMs, long deadlineTick)
+        public static void StartPick(object requestId, int pickToken, int timeoutMs, long deadlineTick, int expectedEpoch)
         {
             HookWindow current = window;
             if (current == null || !current.IsHandleCreated || current.IsDisposed)
@@ -7726,7 +7847,7 @@ namespace VibeDeskWindows
                 throw new OpException("DESK_OFFLINE", "the input hook pump is not running");
             }
             string failure = null;
-            current.Invoke((MethodInvoker)delegate { failure = PickPoint.Start(requestId, pickToken, timeoutMs, deadlineTick); });
+            current.Invoke((MethodInvoker)delegate { failure = PickPoint.Start(requestId, pickToken, timeoutMs, deadlineTick, expectedEpoch); });
             if (failure != null)
             {
                 throw new OpException("DESK_OFFLINE", failure);
@@ -7809,6 +7930,7 @@ namespace VibeDeskWindows
             public IntPtr EventFocusHwnd;
             public uint EventFocusPid;
             public bool EventEsPassword;
+            public bool EventIsStandardEdit;
             public int FocusGeneration;
             public string At;
         }
@@ -7856,11 +7978,24 @@ namespace VibeDeskWindows
             ClearQueue();
         }
 
+        public static bool IsRecordingActive
+        {
+            get { return active && currentGeneration > 0; }
+        }
+
+        public static bool CanAcceptGeneration(int generation)
+        {
+            lock (stateLock)
+            {
+                return !shutdown && generation > 0 && generation > highestGeneration && generation > killedGeneration;
+            }
+        }
+
         public static bool RevokeGenerationIfMatching(int generation)
         {
             lock (stateLock)
             {
-                if (!active || (generation > 0 && currentGeneration > generation))
+                if (!active || (generation > 0 && currentGeneration != generation))
                 {
                     return false;
                 }
@@ -7876,6 +8011,15 @@ namespace VibeDeskWindows
             RevokeNow();
             shutdown = true;
             queueSignal.Set();
+            Thread w;
+            lock (queueLock)
+            {
+                w = workerThread;
+            }
+            if (w != null && w.IsAlive)
+            {
+                w.Join(300);
+            }
         }
 
         private static void EnsureWorker()
@@ -7967,25 +8111,34 @@ namespace VibeDeskWindows
             ClearQueue();
         }
 
-        public static bool StopOnHookThread(int generation)
+        /// <summary>
+        /// Stops recording when `generation == 0` (internal emergency teardown) or
+        /// when `generation == currentGeneration` (exact match). Returns whether
+        /// recording is STILL active (true only if a different generation remains armed).
+        /// </summary>
+        public static bool StopOnHookThread(int generation, out bool disarmed)
         {
             bool shouldStop;
+            bool stillRecording;
             lock (stateLock)
             {
-                if (generation > 0 && currentGeneration > generation)
+                if (generation > 0 && currentGeneration != generation)
                 {
-                    return false;
+                    disarmed = false;
+                    return active && currentGeneration > 0;
                 }
                 shouldStop = active || currentGeneration != 0 || mouseHook != IntPtr.Zero || keyHook != IntPtr.Zero
                     || fgHook != IntPtr.Zero || focusHook != IntPtr.Zero;
                 active = false;
                 currentGeneration = 0;
+                stillRecording = false;
             }
             UnhookAllOnHookThread();
-            return shouldStop;
+            disarmed = shouldStop;
+            return stillRecording;
         }
 
-        public static string StartOnHookThread(int generation)
+        public static string StartOnHookThread(int generation, int expectedEpoch)
         {
             if (generation <= 0)
             {
@@ -7996,6 +8149,10 @@ namespace VibeDeskWindows
                 if (shutdown)
                 {
                     return "the Windows desk helper is shutting down";
+                }
+                if (InputHooks.RevocationEpoch != expectedEpoch)
+                {
+                    return "recording stopped by local kill before hooks armed";
                 }
                 if (generation <= highestGeneration || generation <= killedGeneration)
                 {
@@ -8008,13 +8165,14 @@ namespace VibeDeskWindows
             EnsureWorker();
             ClearQueue();
             IntPtr module = Native.GetModuleHandleW(null);
+            bool unusedDisarmed;
             if (mouseHook == IntPtr.Zero)
             {
                 mouseHook = Native.SetWindowsHookExW(Native.WH_MOUSE_LL, mouseProc, module, 0);
                 if (mouseHook == IntPtr.Zero)
                 {
                     int err = Marshal.GetLastWin32Error();
-                    StopOnHookThread(0);
+                    StopOnHookThread(0, out unusedDisarmed);
                     return "cannot install recorder mouse hook (error " + err + ")";
                 }
             }
@@ -8024,7 +8182,7 @@ namespace VibeDeskWindows
                 if (keyHook == IntPtr.Zero)
                 {
                     int err = Marshal.GetLastWin32Error();
-                    StopOnHookThread(0);
+                    StopOnHookThread(0, out unusedDisarmed);
                     return "cannot install recorder keyboard hook (error " + err + ")";
                 }
             }
@@ -8041,7 +8199,7 @@ namespace VibeDeskWindows
                 if (fgHook == IntPtr.Zero)
                 {
                     int err = Marshal.GetLastWin32Error();
-                    StopOnHookThread(0);
+                    StopOnHookThread(0, out unusedDisarmed);
                     return "cannot install foreground window hook (error " + err + ")";
                 }
             }
@@ -8058,15 +8216,16 @@ namespace VibeDeskWindows
                 if (focusHook == IntPtr.Zero)
                 {
                     int err = Marshal.GetLastWin32Error();
-                    StopOnHookThread(0);
+                    StopOnHookThread(0, out unusedDisarmed);
                     return "cannot install focus change hook (error " + err + ")";
                 }
             }
             lock (stateLock)
             {
-                if (shutdown || currentGeneration != generation || generation <= killedGeneration)
+                if (shutdown || InputHooks.RevocationEpoch != expectedEpoch
+                    || currentGeneration != generation || generation <= killedGeneration)
                 {
-                    StopOnHookThread(0);
+                    StopOnHookThread(0, out unusedDisarmed);
                     return "recording stopped before hooks could arm";
                 }
                 active = true;
@@ -8262,6 +8421,10 @@ namespace VibeDeskWindows
                     {
                         item.EventEsPassword = true;
                     }
+                    string focusClass = Helper.ClassOfWindow(gti.hwndFocus);
+                    item.EventIsStandardEdit = string.Equals(focusClass, "Edit", StringComparison.OrdinalIgnoreCase)
+                        || focusClass.StartsWith("RichEdit", StringComparison.OrdinalIgnoreCase)
+                        || focusClass.IndexOf(".EDIT.", StringComparison.OrdinalIgnoreCase) >= 0;
                 }
             }
         }
@@ -8375,6 +8538,7 @@ namespace VibeDeskWindows
                 }
                 if (item.EventFrontRoot == IntPtr.Zero || item.EventFrontPid == 0
                     || item.EventFocusHwnd == IntPtr.Zero || item.EventFocusPid == 0
+                    || !item.EventIsStandardEdit
                     || Helper.IsOwnPid(item.EventFrontPid) || Helper.IsElevatedPid(item.EventFrontPid)
                     || Helper.IsElevatedPid(item.EventFocusPid))
                 {
@@ -8652,7 +8816,7 @@ namespace VibeDeskWindows
     /// </summary>
     internal static class PickPoint
     {
-        private const int DrainPollMs = 250;
+        private const int MaxDrainMs = 5000;
 
         private static readonly Native.LowLevelHookProc mouseProc = MouseProc;
         private static readonly Native.LowLevelHookProc keyProc = KeyProc;
@@ -8665,9 +8829,11 @@ namespace VibeDeskWindows
         private static volatile bool active;
         private static volatile bool settled = true;
         // Owed mouse-up drain state is intentionally independent of the active pick
-        // token so timeout, cancellation, or a replacement pick cannot drop a swallowed release.
+        // token so timeout, cancellation, or a replacement pick cannot drop or misattribute
+        // a swallowed release.
         private static int owedUpMsg;
-        private static int owedUpVk;
+        private static int owedUpPickToken;
+        private static long owedDrainDeadlineTick;
         private static int pickedX;
         private static int pickedY;
         private static string pickedButton;
@@ -8684,13 +8850,13 @@ namespace VibeDeskWindows
             active = false;
         }
 
-        public static string Start(object requestId, int pickToken, int timeoutMs, long deadlineTick)
+        public static string Start(object requestId, int pickToken, int timeoutMs, long deadlineTick, int expectedEpoch)
         {
             // Settle any previous pick as null without discarding an owed mouse-up drain.
             SettleResult(null);
-            if (Stopwatch.GetTimestamp() >= deadlineTick)
+            if (Stopwatch.GetTimestamp() >= deadlineTick || InputHooks.RevocationEpoch != expectedEpoch)
             {
-                // Already expired before reaching the hook STA: reply null cleanly with a single owner.
+                // Already expired or revoked before reaching the hook STA: reply null with a single owner.
                 Dictionary<string, object> expiredReply = new Dictionary<string, object>();
                 expiredReply["id"] = requestId;
                 expiredReply["ok"] = true;
@@ -8729,6 +8895,21 @@ namespace VibeDeskWindows
                     installedKey = true;
                 }
                 long remainingTicks = deadlineTick - Stopwatch.GetTimestamp();
+                if (remainingTicks <= 0 || InputHooks.RevocationEpoch != expectedEpoch)
+                {
+                    if (installedKey) UnhookKey();
+                    if (installedMouse && owedUpMsg == 0 && mouseHook != IntPtr.Zero)
+                    {
+                        Native.UnhookWindowsHookEx(mouseHook);
+                        mouseHook = IntPtr.Zero;
+                    }
+                    Dictionary<string, object> expiredReply = new Dictionary<string, object>();
+                    expiredReply["id"] = requestId;
+                    expiredReply["ok"] = true;
+                    expiredReply["point"] = null;
+                    ThreadPool.QueueUserWorkItem(delegate { Helper.WriteSafe(expiredReply); });
+                    return null;
+                }
                 int remainingMs = (int)Math.Max(1, Math.Min(timeoutMs, (remainingTicks * 1000L) / Stopwatch.Frequency));
                 DisposeTimer();
                 timer = new System.Windows.Forms.Timer();
@@ -8774,16 +8955,26 @@ namespace VibeDeskWindows
 
         private static void ArmDrainTimer()
         {
+            long remainingTicks = owedDrainDeadlineTick - Stopwatch.GetTimestamp();
+            if (remainingTicks <= 0)
+            {
+                owedUpMsg = 0;
+                owedUpPickToken = 0;
+                MaybeUnhookWhenIdle();
+                return;
+            }
+            int waitMs = (int)Math.Max(1, Math.Min(MaxDrainMs, (remainingTicks * 1000L) / Stopwatch.Frequency));
             DisposeTimer();
             timer = new System.Windows.Forms.Timer();
-            timer.Interval = DrainPollMs;
+            timer.Interval = waitMs;
             timer.Tick += OnTimerTick;
             timer.Start();
         }
 
         private static void OnTimerTick(object sender, EventArgs e)
         {
-            if (!settled)
+            long now = Stopwatch.GetTimestamp();
+            if (!settled && now >= activeDeadlineTick)
             {
                 // Timeout never fabricates a successful click without swallowing the matching up.
                 SettleResult(null);
@@ -8791,15 +8982,15 @@ namespace VibeDeskWindows
             }
             if (owedUpMsg != 0)
             {
-                // Keep mouse hook alive while the swallowed button is still physically held down;
-                // once released (or no longer pressed), clear drain state and unhook cleanly.
-                if (owedUpVk != 0 && (Native.GetAsyncKeyState(owedUpVk) & 0x8000) != 0)
+                if (now < owedDrainDeadlineTick)
                 {
+                    // Wait for the actual matching WM_*BUTTONUP up to the hard drain deadline
+                    // without misreading a GetAsyncKeyState == 0 failure as a release.
                     ArmDrainTimer();
                     return;
                 }
                 owedUpMsg = 0;
-                owedUpVk = 0;
+                owedUpPickToken = 0;
             }
             MaybeUnhookWhenIdle();
         }
@@ -8852,7 +9043,7 @@ namespace VibeDeskWindows
             SettleResult(null);
             active = false;
             owedUpMsg = 0;
-            owedUpVk = 0;
+            owedUpPickToken = 0;
             pickedButton = null;
             currentPickToken = 0;
             DisposeTimer();
@@ -8890,19 +9081,21 @@ namespace VibeDeskWindows
                     int msg = wParam.ToInt32();
                     if (owedUpMsg != 0 && msg == owedUpMsg)
                     {
-                        Dictionary<string, object> point = null;
-                        bool inTime = Stopwatch.GetTimestamp() <= activeDeadlineTick;
-                        if (!settled && pickedButton != null && inTime)
-                        {
-                            point = new Dictionary<string, object>();
-                            point["x"] = pickedX;
-                            point["y"] = pickedY;
-                            point["button"] = pickedButton;
-                        }
+                        int ownerToken = owedUpPickToken;
                         owedUpMsg = 0;
-                        owedUpVk = 0;
-                        if (!settled)
+                        owedUpPickToken = 0;
+                        // Only settle the active pick if this swallowed release belongs to it;
+                        // an older drained release must never settle a replacement pick.
+                        if (!settled && ownerToken != 0 && ownerToken == currentPickToken)
                         {
+                            Dictionary<string, object> point = null;
+                            if (pickedButton != null && Stopwatch.GetTimestamp() < activeDeadlineTick)
+                            {
+                                point = new Dictionary<string, object>();
+                                point["x"] = pickedX;
+                                point["y"] = pickedY;
+                                point["button"] = pickedButton;
+                            }
                             SettleResult(point);
                         }
                         MaybeUnhookWhenIdle();
@@ -8923,7 +9116,7 @@ namespace VibeDeskWindows
                                 return Native.CallNextHookEx(IntPtr.Zero, code, wParam, lParam);
                             }
                         }
-                        if (Stopwatch.GetTimestamp() > activeDeadlineTick)
+                        if (Stopwatch.GetTimestamp() >= activeDeadlineTick)
                         {
                             SettleResult(null);
                             MaybeUnhookWhenIdle();
@@ -8936,20 +9129,19 @@ namespace VibeDeskWindows
                         {
                             pickedButton = "left";
                             owedUpMsg = Native.WM_LBUTTONUP;
-                            owedUpVk = 0x01; // VK_LBUTTON
                         }
                         else if (msg == Native.WM_RBUTTONDOWN)
                         {
                             pickedButton = "right";
                             owedUpMsg = Native.WM_RBUTTONUP;
-                            owedUpVk = 0x02; // VK_RBUTTON
                         }
                         else
                         {
                             pickedButton = "middle";
                             owedUpMsg = Native.WM_MBUTTONUP;
-                            owedUpVk = 0x04; // VK_MBUTTON
                         }
+                        owedUpPickToken = currentPickToken;
+                        owedDrainDeadlineTick = Stopwatch.GetTimestamp() + (long)((MaxDrainMs * (double)Stopwatch.Frequency) / 1000.0);
                         return new IntPtr(1);
                     }
                 }
@@ -9173,44 +9365,57 @@ namespace VibeDeskWindows
         }
 
         /// <summary>
-        /// Synchronously confirm the recording banner and Stop button are visible
-        /// before hooks are armed, or hide the input-recording indicator on stop.
-        /// Fails closed if the controls window is unavailable when arming.
+        /// Synchronously confirm BOTH the recording banner AND Stop button are
+        /// visible for `generation` before hooks are armed. Fails closed if the
+        /// controls window or either overlay cannot be confirmed visible.
         /// </summary>
-        public static void SetInputRecording(bool on)
+        public static void SetInputRecording(int generation)
         {
             ControlWindow current = window;
             if (current == null || !current.IsHandleCreated || current.IsDisposed)
             {
-                if (on)
-                {
-                    throw new OpException("DESK_OFFLINE",
-                        "cannot start native recording: the recording banner and Stop button are unavailable");
-                }
-                return;
+                throw new OpException("DESK_OFFLINE",
+                    "cannot start native recording: the recording banner and Stop button are unavailable");
             }
             bool visible = false;
             try
             {
                 current.Invoke((MethodInvoker)delegate
                 {
-                    current.SetInputRecording(on);
+                    current.SetInputRecording(generation);
                     visible = current.HasVisibleRecordingStopUi;
                 });
             }
             catch (Exception ex)
             {
-                if (on)
-                {
-                    throw new OpException("DESK_OFFLINE",
-                        "cannot start native recording: failed to display recording banner (" + ex.Message + ")");
-                }
-                return;
+                throw new OpException("DESK_OFFLINE",
+                    "cannot start native recording: failed to display recording banner (" + ex.Message + ")");
             }
-            if (on && !visible)
+            if (!visible)
             {
                 throw new OpException("DESK_OFFLINE",
                     "cannot start native recording: recording banner and Stop button could not be confirmed visible");
+            }
+        }
+
+        /// <summary>Generation-scoped rollback/stop: clears the input-recording UI only if `generation` owns it.</summary>
+        public static void ClearInputRecordingIfGeneration(int generation)
+        {
+            ControlWindow current = window;
+            if (current == null || !current.IsHandleCreated || current.IsDisposed)
+            {
+                return;
+            }
+            try
+            {
+                current.Invoke((MethodInvoker)delegate
+                {
+                    current.ClearInputRecordingIfGeneration(generation);
+                });
+            }
+            catch (Exception)
+            {
+                // controls thread exiting
             }
         }
 
@@ -9281,14 +9486,16 @@ namespace VibeDeskWindows
             private bool isViewing;
             private string viewingViewers = "";
             private string recordingLabel;
-            private bool inputRecordingActive;
+            private int inputRecordingGeneration;
+            private Overlay bannerOverlay;
             private Overlay stopButtonOverlay;
 
             public bool HasVisibleRecordingStopUi
             {
                 get
                 {
-                    return stopButtonOverlay != null && !stopButtonOverlay.IsDisposed && stopButtonOverlay.Visible;
+                    return bannerOverlay != null && !bannerOverlay.IsDisposed && bannerOverlay.Visible
+                        && stopButtonOverlay != null && !stopButtonOverlay.IsDisposed && stopButtonOverlay.Visible;
                 }
             }
 
@@ -9345,9 +9552,9 @@ namespace VibeDeskWindows
                 // Local safety interlock: disarm native capture and picking immediately,
                 // independent of IPC or desk meta service availability (BOFF-19528).
                 InputHooks.EmergencyStop();
-                if (inputRecordingActive)
+                if (inputRecordingGeneration != 0)
                 {
-                    inputRecordingActive = false;
+                    inputRecordingGeneration = 0;
                     RenderIndicator();
                 }
                 ThreadPool.QueueUserWorkItem(delegate { Helper.Emit("kill", "source", source); });
@@ -9392,10 +9599,19 @@ namespace VibeDeskWindows
                 RenderIndicator();
             }
 
-            public void SetInputRecording(bool on)
+            public void SetInputRecording(int generation)
             {
-                inputRecordingActive = on;
+                inputRecordingGeneration = generation;
                 RenderIndicator();
+            }
+
+            public void ClearInputRecordingIfGeneration(int generation)
+            {
+                if (generation == 0 || inputRecordingGeneration == generation)
+                {
+                    inputRecordingGeneration = 0;
+                    RenderIndicator();
+                }
             }
 
             public void HideAll()
@@ -9406,7 +9622,7 @@ namespace VibeDeskWindows
                 isViewing = false;
                 viewingViewers = "";
                 recordingLabel = null;
-                inputRecordingActive = false;
+                inputRecordingGeneration = 0;
                 HideHighlight();
                 DestroyIndicator();
             }
@@ -9414,11 +9630,11 @@ namespace VibeDeskWindows
             private void RenderIndicator()
             {
                 DestroyIndicator();
-                if (controlHolder == null && !isViewing && recordingLabel == null && !inputRecordingActive)
+                if (controlHolder == null && !isViewing && recordingLabel == null && inputRecordingGeneration == 0)
                 {
                     return;
                 }
-                bool isRecording = recordingLabel != null || inputRecordingActive || (controlHolder != null && controlMode == "recording");
+                bool isRecording = recordingLabel != null || inputRecordingGeneration != 0 || (controlHolder != null && controlMode == "recording");
                 Color color = isRecording ? Overlay.RecordingColor : (isViewing ? Overlay.ViewingColor : Overlay.Orange);
                 Color textColor = (isRecording || isViewing) ? Color.White : Color.Black;
                 string viewed = viewingViewers.Length > 0
@@ -9473,6 +9689,7 @@ namespace VibeDeskWindows
                 }
                 Rectangle primary = Screen.PrimaryScreen.Bounds;
                 Overlay banner = Overlay.Label(text, primary, color, textColor);
+                bannerOverlay = banner;
                 overlays.Add(banner);
                 if (isRecording)
                 {
@@ -9501,6 +9718,7 @@ namespace VibeDeskWindows
 
             private void DestroyIndicator()
             {
+                bannerOverlay = null;
                 stopButtonOverlay = null;
                 foreach (Form overlay in overlays)
                 {
