@@ -605,18 +605,24 @@ export class WindowsDeskBackend implements DeskBackend {
         }
         const deleteArgs = { target, sessionTag };
         const deleteTimeoutMs = 3_000;
+        const applyDeleteReply = (reply: HelperReply): boolean => {
+          const confirmed =
+            reply["skippedForeign"] !== true &&
+            (reply["deleted"] === true || reply["notFound"] === true);
+          if (confirmed) this.stagedCredTags.delete(target);
+          return confirmed;
+        };
         // Prefer the already-live helper with a hard request bound; if it dies,
         // hangs, or is forcibly terminated mid-request during `close()`, retry
         // safely with session-tag ownership check on an isolated one-shot helper.
         if (this.helper?.alive) {
           try {
-            await this.helper.request(
+            const reply = await this.helper.request(
               "cred_delete",
               deleteArgs,
               boundedSignal(opts?.signal, deleteTimeoutMs),
             );
-            this.stagedCredTags.delete(target);
-            return true;
+            return applyDeleteReply(reply);
           } catch (err) {
             if (!this.closed) throw err;
             if (this.helper?.alive) this.helper.kill();
@@ -636,25 +642,23 @@ export class WindowsDeskBackend implements DeskBackend {
               : {}),
           });
           try {
-            await cleanupHelper.request(
+            const reply = await cleanupHelper.request(
               "cred_delete",
               deleteArgs,
               boundedSignal(opts?.signal, deleteTimeoutMs),
             );
-            this.stagedCredTags.delete(target);
+            return applyDeleteReply(reply);
           } finally {
             cleanupHelper.kill();
           }
-          return true;
         }
         const helper = await this.ensureHelper();
-        await helper.request(
+        const reply = await helper.request(
           "cred_delete",
           deleteArgs,
           boundedSignal(opts?.signal, deleteTimeoutMs),
         );
-        this.stagedCredTags.delete(target);
-        return true;
+        return applyDeleteReply(reply);
       },
     };
     const hasExplicitStager =

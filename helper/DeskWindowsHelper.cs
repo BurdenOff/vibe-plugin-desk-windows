@@ -4227,10 +4227,11 @@ namespace VibeDeskWindows
         }
 
         /// <summary>
-        /// Delete a temporary RDP credential directly via Win32 CredDeleteW
-        /// (advapi32.dll). When `sessionTag` is provided, verifies ownership via
-        /// CredReadW comment before deleting so retries never delete a foreign
-        /// replacement entry. Treats ERROR_NOT_FOUND as an idempotent success.
+        /// Delete a temporary RDP credential via Win32 CredDeleteW (advapi32.dll).
+        /// Performs a best-effort ownership check via CredReadW Comment before
+        /// deleting (note: Win32 CredDeleteW does not offer an atomic compare-and-delete)
+        /// so retries and recovery sweeps avoid removing foreign user entries.
+        /// Treats ERROR_NOT_FOUND as an idempotent success.
         /// </summary>
         private static Dictionary<string, object> OpCredDelete(Dictionary<string, object> request)
         {
@@ -8373,22 +8374,6 @@ namespace VibeDeskWindows
             }
             finally
             {
-                // M4: Unconditionally mark controls exited and bump revocation epoch BEFORE
-                // teardown so an in-flight record_start can never arm after the Stop UI pump exits.
-                controlsExited = true;
-                bool hadActive = VibeDeskWindows.RecordInput.IsRecordingActive || PickPoint.IsActive;
-                int stopEpoch = InputHooks.EmergencyStop();
-                if (hadActive)
-                {
-                    ThreadPool.QueueUserWorkItem(delegate
-                    {
-                        Dictionary<string, object> msg = new Dictionary<string, object>();
-                        msg["event"] = "kill";
-                        msg["source"] = "indicator";
-                        msg["epoch"] = stopEpoch;
-                        Helper.WriteSafe(msg);
-                    });
-                }
                 if (window != null)
                 {
                     try { window.Dispose(); } catch (Exception) { }
@@ -9416,9 +9401,9 @@ namespace VibeDeskWindows
                 owedUpPickToken = 0;
                 pickedButton = null;
             }
-            if (Stopwatch.GetTimestamp() >= deadlineTick || InputHooks.RevocationEpoch != expectedEpoch)
+            if (!StewardControls.IsRunning || Stopwatch.GetTimestamp() >= deadlineTick || InputHooks.RevocationEpoch != expectedEpoch)
             {
-                // Already expired or revoked before reaching the hook STA: reply null with a single owner.
+                // Controls stopped, already expired, or revoked before reaching the hook STA: reply null with a single owner.
                 Dictionary<string, object> expiredReply = new Dictionary<string, object>();
                 expiredReply["id"] = requestId;
                 expiredReply["ok"] = true;
@@ -9459,7 +9444,7 @@ namespace VibeDeskWindows
                 bool activated = false;
                 lock (pickLock)
                 {
-                    if (Stopwatch.GetTimestamp() < deadlineTick && InputHooks.RevocationEpoch == expectedEpoch)
+                    if (StewardControls.IsRunning && Stopwatch.GetTimestamp() < deadlineTick && InputHooks.RevocationEpoch == expectedEpoch)
                     {
                         // Atomic activation under pickLock: assign pendingId only once armed.
                         pendingId = requestId;

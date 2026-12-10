@@ -650,6 +650,21 @@ export class RdpSessionManager {
             this.activeCredentialTargets.add(cmdkeyTarget);
             credentialTargetReserved = true;
 
+            // M7: Persist the session-tagged crash-recovery marker BEFORE staging
+            // so a crash immediately after CredWriteW still leaves the target and
+            // sessionId tag on disk for startup recovery. Ownership is verified via
+            // sessionId before deletion, so a pre-existing foreign credential is
+            // never deleted even if staging reports CREDENTIAL_EXISTS.
+            const markerPayload = JSON.stringify({
+              sessionId,
+              target: cmdkeyTarget,
+              hasCredential: true,
+              createdAt: this.now().toISOString(),
+            });
+            await this.fs.writeFileExclusive(markerPath, markerPayload);
+            markerCreated = true;
+            await this.lockAcl(markerPath, userSid, false, linked.signal);
+
             credentialOwned = true;
             try {
               await this.stageCredential(
@@ -671,19 +686,6 @@ export class RdpSessionManager {
               }
               throw err;
             }
-
-            // Write crash-recovery marker ONLY AFTER staging succeeded so a
-            // failed or pre-existing credential never leaves an unauthorized
-            // delete marker on disk (M4).
-            const markerPayload = JSON.stringify({
-              sessionId,
-              target: cmdkeyTarget,
-              hasCredential: true,
-              createdAt: this.now().toISOString(),
-            });
-            await this.fs.writeFileExclusive(markerPath, markerPayload);
-            markerCreated = true;
-            await this.lockAcl(markerPath, userSid, false, linked.signal);
           });
         }
 

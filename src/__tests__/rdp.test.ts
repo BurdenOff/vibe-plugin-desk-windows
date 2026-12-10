@@ -1696,11 +1696,12 @@ describe("RdpSessionManager lifecycle and AP3 security invariants", () => {
       password: CANARY_SECRET,
     });
 
-    // Wait until sessionDir and .rdp are on disk and credential staging is in-flight.
-    // cleanup.json is written ONLY AFTER staging succeeds, so it does not exist yet.
+    // Wait until sessionDir, .rdp, and the session-tagged cleanup.json marker
+    // are on disk while credential staging is in-flight (M7: persisted before
+    // CredWriteW so a crash right after write can still recover by sessionId).
     await stageStarted;
     const sessionDir = join(tempRoot, "rdp-1111111122222222");
-    expect(existsSync(join(sessionDir, "cleanup.json"))).toBe(false);
+    expect(existsSync(join(sessionDir, "cleanup.json"))).toBe(true);
     expect(existsSync(join(sessionDir, "rdp-1111111122222222.rdp"))).toBe(true);
     expect(manager.activeSessionCount).toBe(0);
 
