@@ -61,6 +61,7 @@ if (mode === "ready" || mode === "no-uia") {
     left: -1920,
     top: 0,
     uia: mode === "ready",
+    monoNowMs: Math.max(1, Math.floor(performance.now())),
     ...(mode === "no-uia"
       ? { uiaError: "UI Automation is not registered" }
       : {}),
@@ -88,9 +89,10 @@ interface FakeNode {
 }
 
 const WINDOW = {
-  app: "notepad.exe",
-  processName: "notepad",
-  title: "Untitled - Notepad",
+  app: process.env.FAKE_FRONT_APP ?? "notepad.exe",
+  processName: process.env.FAKE_FRONT_PROCESS ?? "notepad",
+  title: process.env.FAKE_FRONT_TITLE ?? "Untitled - Notepad",
+  className: process.env.FAKE_FRONT_CLASS ?? "Notepad",
   pid: 4242,
   bounds: { x: 10, y: 10, w: 800, h: 600 },
   state: "normal",
@@ -170,6 +172,29 @@ const nodes: FakeNode[] = [
 
 let liveRefs = new Map<string, FakeNode>();
 let launchLooks = 0;
+let recordingInput = false;
+let recordGeneration = 0;
+let pendingPick: {
+  id: number;
+  token: number;
+  timer: ReturnType<typeof setTimeout>;
+} | null = null;
+
+function settlePick(point: unknown, token?: number): void {
+  if (!pendingPick) return;
+  if (
+    token !== undefined &&
+    token !== 0 &&
+    pendingPick.token !== 0 &&
+    pendingPick.token !== token
+  ) {
+    return;
+  }
+  const current = pendingPick;
+  pendingPick = null;
+  clearTimeout(current.timer);
+  write({ id: current.id, ok: true, point });
+}
 
 const roleKey = (role: string) => role.replace(/[\s_-]/g, "").toLowerCase();
 
@@ -183,6 +208,12 @@ const matchOf = (n: FakeNode, ref?: string) => ({
   enabled: n.enabled,
   visible: true,
   bounds: { x: 20, y: 40, w: 100, h: 24 },
+  window: {
+    app: WINDOW.app,
+    title: WINDOW.title,
+    processName: WINDOW.processName,
+    className: WINDOW.className,
+  },
   ...(n.parent === "w1"
     ? {
         selector: {
@@ -460,10 +491,55 @@ function handleV3(req: Fields & { op: string }): Fields {
       };
     }
     case "click":
-    case "type":
     case "scroll":
       if (isFields(req["target"])) resolveOne(req["target"]);
       return { via: "uia", echo: req };
+    case "type": {
+      if (isFields(req["target"])) resolveOne(req["target"]);
+      const expected = req["expectedWindow"];
+      if (isFields(expected)) {
+        if (
+          process.env.FAKE_CONSENT === "1" ||
+          WINDOW.app.toLowerCase() === "consent.exe" ||
+          WINDOW.processName.toLowerCase() === "consent"
+        ) {
+          throw new Refusal(
+            "UNEXPECTED_WINDOW",
+            "consent.exe (UAC) is in front; refusing to type",
+            { reason: "secure_desktop" },
+          );
+        }
+        const expApp = String(expected["app"] ?? "").toLowerCase();
+        const expProc = String(expected["processName"] ?? "").toLowerCase();
+        const expTitle =
+          typeof expected["windowTitle"] === "string"
+            ? expected["windowTitle"]
+            : undefined;
+        const appOk =
+          WINDOW.app.toLowerCase() === expApp ||
+          (!expApp.includes(".") &&
+            WINDOW.processName.toLowerCase() === expApp);
+        const procOk =
+          WINDOW.processName.toLowerCase() === expProc ||
+          WINDOW.processName.toLowerCase() === expProc.replace(/\.exe$/, "");
+        const titleOk = expTitle === undefined || WINDOW.title === expTitle;
+        if (!appOk || !procOk || !titleOk) {
+          throw new Refusal(
+            "UNEXPECTED_WINDOW",
+            `foreground window (${WINDOW.app}) does not match expectedWindow (${String(expected["app"])})`,
+            {
+              reason: "window_mismatch",
+              expectedApp: expected["app"],
+              expectedProcessName: expected["processName"],
+              actualApp: WINDOW.app,
+              actualProcessName: WINDOW.processName,
+              actualWindowTitle: WINDOW.title,
+            },
+          );
+        }
+      }
+      return { via: "uia", echo: req };
+    }
     case "malformed-tree":
       return { snapshot: { format: "other" } };
     default:
@@ -645,6 +721,79 @@ process.stdin.on("data", (chunk: Buffer) => {
       }
       case "indicator":
         process.stderr.write(`indicator ${JSON.stringify(req["state"])}\n`);
+        write({ id: req.id, ok: true });
+        break;
+      case "recording":
+        process.stderr.write(`recording ${JSON.stringify(req["state"])}\n`);
+        write({ id: req.id, ok: true });
+        break;
+      case "record_start":
+        recordingInput = true;
+        recordGeneration =
+          typeof req["generation"] === "number" ? req["generation"] : 1;
+        process.stderr.write(`record_start ${recordGeneration}\n`);
+        write({
+          id: req.id,
+          ok: true,
+          recording: true,
+          generation: recordGeneration,
+        });
+        break;
+      case "record_stop": {
+        const stopGen =
+          typeof req["generation"] === "number" ? req["generation"] : 0;
+        if (stopGen === 0 || stopGen >= recordGeneration) {
+          recordingInput = false;
+          recordGeneration = 0;
+        }
+        process.stderr.write(`record_stop ${stopGen}\n`);
+        write({ id: req.id, ok: true, recording: false });
+        break;
+      }
+      case "emit_record_input":
+        if (recordingInput || req["force"] === true) {
+          if (req["raw"] !== undefined) {
+            write(req["raw"]);
+          } else {
+            // Simulate LLMHF_INJECTED / LLKHF_INJECTED filtering in helper:
+            if (req["injected"] !== true) {
+              const gen =
+                typeof req["generation"] === "number"
+                  ? req["generation"]
+                  : recordGeneration > 0
+                    ? recordGeneration
+                    : undefined;
+              write({
+                event: "record_input",
+                ...(gen !== undefined ? { generation: gen } : {}),
+                input: req["input"],
+              });
+            }
+          }
+        }
+        write({ id: req.id, ok: true });
+        break;
+      case "pick_point": {
+        settlePick(null);
+        const timeoutMs =
+          typeof req["timeoutMs"] === "number" && req["timeoutMs"] > 0
+            ? req["timeoutMs"]
+            : 60_000;
+        const token =
+          typeof req["pickToken"] === "number" ? req["pickToken"] : 0;
+        const timer = setTimeout(() => settlePick(null, token), timeoutMs);
+        pendingPick = { id: req.id, token, timer };
+        break;
+      }
+      case "pick_cancel": {
+        const token =
+          typeof req["pickToken"] === "number" ? req["pickToken"] : undefined;
+        settlePick(null, token);
+        write({ id: req.id, ok: true, cancelled: true });
+        break;
+      }
+      case "complete_pick":
+        settlePick(req["point"] ?? null);
         write({ id: req.id, ok: true });
         break;
       case "events":

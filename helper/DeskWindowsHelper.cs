@@ -434,6 +434,42 @@ namespace VibeDeskWindows
         [DllImport("kernel32.dll", CharSet = CharSet.Unicode)]
         public static extern IntPtr GetModuleHandleW(string name);
 
+        // Native recording, click-swallowing pick_point, and password classification (BOFF-19528).
+        public const int WM_KEYDOWN = 0x0100;
+        public const int WM_SYSKEYDOWN = 0x0104;
+        public const int WM_LBUTTONDOWN = 0x0201;
+        public const int WM_LBUTTONUP = 0x0202;
+        public const int WM_RBUTTONDOWN = 0x0204;
+        public const int WM_RBUTTONUP = 0x0205;
+        public const int WM_MBUTTONDOWN = 0x0207;
+        public const int WM_MBUTTONUP = 0x0208;
+        public const uint EVENT_SYSTEM_FOREGROUND = 0x0003;
+        public const uint EVENT_OBJECT_FOCUS = 0x8005;
+        public const long ES_PASSWORD = 0x0020L;
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        public static extern bool GetProcessTimes(
+            IntPtr hProcess,
+            out System.Runtime.InteropServices.ComTypes.FILETIME creationTime,
+            out System.Runtime.InteropServices.ComTypes.FILETIME exitTime,
+            out System.Runtime.InteropServices.ComTypes.FILETIME kernelTime,
+            out System.Runtime.InteropServices.ComTypes.FILETIME userTime);
+
+        [DllImport("user32.dll")]
+        public static extern short GetKeyState(int nVirtKey);
+
+        [DllImport("user32.dll")]
+        public static extern IntPtr GetKeyboardLayout(uint idThread);
+
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+        public static extern int ToUnicodeEx(
+            uint wVirtKey, uint wScanCode, byte[] lpKeyState,
+            [Out, MarshalAs(UnmanagedType.LPWStr)] StringBuilder pwszBuff,
+            int cchBuff, uint wFlags, IntPtr dwhkl);
+
+        [DllImport("user32.dll")]
+        public static extern uint GetDoubleClickTime();
+
         // Desk contract v3 (BOFF-18560).
         public const uint WM_CLOSE = 0x0010;
         public const int SW_MAXIMIZE = 3;
@@ -442,6 +478,7 @@ namespace VibeDeskWindows
         public const int WTSConnectState = 8;
         public const int WTSSessionInfoEx = 25;
         public const int WTS_SESSIONSTATE_LOCK = 0;
+        public const int WTS_SESSIONSTATE_UNLOCK = 1;
         public const int WTSActive = 0;
 
         [DllImport("user32.dll", CharSet = CharSet.Unicode)]
@@ -475,6 +512,9 @@ namespace VibeDeskWindows
 
         [DllImport("kernel32.dll", SetLastError = true)]
         public static extern bool SetHandleInformation(IntPtr handle, uint mask, uint flags);
+
+        [DllImport("kernel32.dll")]
+        public static extern ulong GetTickCount64();
 
         public const long WS_EX_LAYERED = 0x00080000L;
 
@@ -595,7 +635,9 @@ namespace VibeDeskWindows
             "edit", "combo box", "spinner", "document"
         };
 
+        private const int MaxStdinLineBytes = 16 * 1024 * 1024;
         private static JavaScriptSerializer json;
+        private static JavaScriptSerializer stdinJson;
         private static StreamWriter output;
         private static Dictionary<string, RefEntry> refs = new Dictionary<string, RefEntry>();
         private static string uiaError;
@@ -620,11 +662,14 @@ namespace VibeDeskWindows
             json = new JavaScriptSerializer();
             json.MaxJsonLength = int.MaxValue;
             json.RecursionLimit = 32;
+            stdinJson = new JavaScriptSerializer();
+            stdinJson.MaxJsonLength = MaxStdinLineBytes;
+            stdinJson.RecursionLimit = 32;
             UTF8Encoding utf8 = new UTF8Encoding(false);
             output = new StreamWriter(Console.OpenStandardOutput(), utf8);
             output.NewLine = "\n";
             output.AutoFlush = true;
-            StreamReader input = new StreamReader(Console.OpenStandardInput(), utf8);
+            BoundedLineReader input = new BoundedLineReader(Console.OpenStandardInput(), MaxStdinLineBytes);
 
             Rectangle screen = SystemInformation.VirtualScreen;
             if (screen.Width <= 0 || screen.Height <= 0)
@@ -651,6 +696,7 @@ namespace VibeDeskWindows
             ready["left"] = screen.Left;
             ready["top"] = screen.Top;
             ready["uia"] = uiaError == null;
+            ready["monoNowMs"] = (long)Native.GetTickCount64();
             if (uiaError != null)
             {
                 ready["uiaError"] = uiaError;
@@ -659,10 +705,17 @@ namespace VibeDeskWindows
             ownPid = Native.GetCurrentProcessId();
             ownIntegrity = IntegrityOf(ownPid);
             StewardControls.Start();
+            InputHooks.Start();
 
             string line;
-            while ((line = input.ReadLine()) != null)
+            bool oversized;
+            while ((line = input.ReadLine(out oversized)) != null)
             {
+                if (oversized)
+                {
+                    Emit("notice", "message", "the Windows desk helper received an oversized request frame and stopped");
+                    break;
+                }
                 if (line.Trim().Length == 0)
                 {
                     continue;
@@ -670,7 +723,7 @@ namespace VibeDeskWindows
                 Dictionary<string, object> request;
                 try
                 {
-                    request = json.Deserialize<Dictionary<string, object>>(line);
+                    request = stdinJson.Deserialize<Dictionary<string, object>>(line);
                 }
                 catch (Exception)
                 {
@@ -680,10 +733,84 @@ namespace VibeDeskWindows
                 {
                     continue;
                 }
-                Write(Handle(request));
+                Dictionary<string, object> reply = Handle(request);
+                if (reply != null)
+                {
+                    Write(reply);
+                }
             }
+            InputHooks.Stop();
             StewardControls.Stop();
             return 0;
+        }
+
+        private sealed class BoundedLineReader
+        {
+            private readonly Stream stream;
+            private readonly int maxBytes;
+            private readonly byte[] readBuf = new byte[4096];
+            private int bufPos;
+            private int bufLen;
+
+            public BoundedLineReader(Stream stream, int maxBytes)
+            {
+                this.stream = stream;
+                this.maxBytes = maxBytes;
+            }
+
+            public string ReadLine(out bool oversized)
+            {
+                oversized = false;
+                MemoryStream line = new MemoryStream();
+                bool sawAny = false;
+                for (;;)
+                {
+                    if (bufPos >= bufLen)
+                    {
+                        bufPos = 0;
+                        bufLen = stream.Read(readBuf, 0, readBuf.Length);
+                        if (bufLen <= 0)
+                        {
+                            if (!sawAny)
+                            {
+                                return null;
+                            }
+                            return Encoding.UTF8.GetString(line.GetBuffer(), 0, (int)line.Length);
+                        }
+                    }
+                    sawAny = true;
+                    int nl = Array.IndexOf(readBuf, (byte)'\n', bufPos, bufLen - bufPos);
+                    if (nl >= 0)
+                    {
+                        int segLen = nl - bufPos;
+                        if (segLen > 0 && readBuf[nl - 1] == (byte)'\r')
+                        {
+                            segLen--;
+                        }
+                        if (line.Length + segLen > maxBytes)
+                        {
+                            oversized = true;
+                            bufPos = nl + 1;
+                            return "";
+                        }
+                        if (segLen > 0)
+                        {
+                            line.Write(readBuf, bufPos, segLen);
+                        }
+                        bufPos = nl + 1;
+                        return Encoding.UTF8.GetString(line.GetBuffer(), 0, (int)line.Length);
+                    }
+                    int rem = bufLen - bufPos;
+                    if (line.Length + rem > maxBytes)
+                    {
+                        oversized = true;
+                        bufPos = bufLen;
+                        return "";
+                    }
+                    line.Write(readBuf, bufPos, rem);
+                    bufPos = bufLen;
+                }
+            }
         }
 
         private static readonly object writeLock = new object();
@@ -697,12 +824,9 @@ namespace VibeDeskWindows
             }
         }
 
-        /// <summary>Send an event line (no id). Called from the UI thread too.</summary>
-        internal static void Emit(string name, string key, string value)
+        /// <summary>Write an asynchronous reply or event safely from any thread.</summary>
+        internal static void WriteSafe(Dictionary<string, object> message)
         {
-            Dictionary<string, object> message = new Dictionary<string, object>();
-            message["event"] = name;
-            message[key] = value;
             try
             {
                 Write(message);
@@ -711,6 +835,129 @@ namespace VibeDeskWindows
             {
                 // stdout is gone: the agent stopped, and the helper is about to exit.
             }
+        }
+
+        /// <summary>Send an event line (no id). Called from the UI thread too.</summary>
+        internal static void Emit(string name, string key, string value)
+        {
+            Dictionary<string, object> message = new Dictionary<string, object>();
+            message["event"] = name;
+            message[key] = value;
+            WriteSafe(message);
+        }
+
+        /// <summary>Send a structured record_input event line linearized with revocation epoch at write time (BOFF-19528).</summary>
+        internal static void EmitRecordInput(int generation, int epoch, Dictionary<string, object> input)
+        {
+            Dictionary<string, object> message = new Dictionary<string, object>();
+            message["event"] = "record_input";
+            message["generation"] = generation;
+            message["input"] = input;
+            string line;
+            try
+            {
+                line = json.Serialize(message);
+            }
+            catch (Exception)
+            {
+                return;
+            }
+            try
+            {
+                lock (writeLock)
+                {
+                    if (InputHooks.RevocationEpoch != epoch || !VibeDeskWindows.RecordInput.IsActiveFor(generation, epoch))
+                    {
+                        return;
+                    }
+                    output.WriteLine(line);
+                }
+            }
+            catch (Exception)
+            {
+                // stdout is gone
+            }
+        }
+
+        internal static bool IsOwnPid(uint pid)
+        {
+            return pid != 0 && pid == ownPid;
+        }
+
+        internal static bool HasUia()
+        {
+            return uiaError == null;
+        }
+
+        internal static bool IsUserDesktopActive()
+        {
+            string unusedReason;
+            return CheckBoundDesktopSafety(out unusedReason);
+        }
+
+        internal static bool IsElevatedPid(uint pid)
+        {
+            if (pid == 0 || pid == ownPid)
+            {
+                return false;
+            }
+            return IntegrityOf(pid) > ownIntegrity;
+        }
+
+        internal static string ProcessNameOfPid(uint pid)
+        {
+            if (pid == 0)
+            {
+                return "";
+            }
+            try
+            {
+                return Process.GetProcessById((int)pid).ProcessName;
+            }
+            catch (Exception)
+            {
+                return "";
+            }
+        }
+
+        internal static string ExeNameOfPid(uint pid, string processName)
+        {
+            return ExeName(pid, processName);
+        }
+
+        internal static string TitleOfWindow(IntPtr hWnd)
+        {
+            return WindowTitle(hWnd);
+        }
+
+        internal static string ClassOfWindow(IntPtr hWnd)
+        {
+            return WindowClass(hWnd);
+        }
+
+        internal static string SanitizeDisplay(string value, int max)
+        {
+            if (string.IsNullOrEmpty(value))
+            {
+                return "";
+            }
+            StringBuilder clean = new StringBuilder(Math.Min(value.Length, max));
+            for (int i = 0; i < value.Length && clean.Length < max; i++)
+            {
+                char ch = value[i];
+                int c = ch;
+                bool unsafeChar = c < 0x20
+                    || (c >= 0x7F && c <= 0x9F)
+                    || (c >= 0x200B && c <= 0x200F)
+                    || (c >= 0x2028 && c <= 0x202E)
+                    || (c >= 0x2060 && c <= 0x2069)
+                    || c == 0xFEFF;
+                if (!unsafeChar)
+                {
+                    clean.Append(ch);
+                }
+            }
+            return clean.ToString().Trim();
         }
 
         private static Dictionary<string, object> Handle(Dictionary<string, object> request)
@@ -725,8 +972,13 @@ namespace VibeDeskWindows
                 object scopeValue;
                 appScope = request.TryGetValue("appScope", out scopeValue) ? ParseScope(scopeValue) : null;
                 scopeNames = appScope == null ? null : new Dictionary<uint, string[]>();
-                if (op != "active_app" && op != "indicator" && op != "viewing" && op != "sessions" && op != "watch_input"
-                    && op != "cred_write" && op != "cred_delete")
+                bool boundType = op == "type" && request.ContainsKey("expectedWindow");
+                if (op != "active_app" && op != "indicator" && op != "viewing" && op != "recording"
+                    && op != "sessions" && op != "watch_input"
+                    && op != "record_start" && op != "record_stop"
+                    && op != "pick_point" && op != "pick_cancel"
+                    && op != "cred_write" && op != "cred_delete"
+                    && !boundType)
                 {
                     RequireUserDesktop();
                 }
@@ -735,7 +987,12 @@ namespace VibeDeskWindows
                     case "active_app": reply = OpActiveApp(); break;
                     case "indicator": reply = OpIndicator(request); break;
                     case "viewing": reply = OpViewing(request); break;
+                    case "recording": reply = OpRecording(request); break;
                     case "watch_input": reply = OpWatchInput(request); break;
+                    case "record_start": reply = OpRecordStart(request); break;
+                    case "record_stop": reply = OpRecordStop(request); break;
+                    case "pick_point": OpPickPoint(request); return null;
+                    case "pick_cancel": reply = OpPickCancel(request); break;
                     case "cred_write": reply = OpCredWrite(request); break;
                     case "cred_delete": reply = OpCredDelete(request); break;
                     case "screenshot": reply = OpScreenshot(); break;
@@ -2281,6 +2538,11 @@ namespace VibeDeskWindows
 
         private static TargetPoint Resolve(Dictionary<string, object> target)
         {
+            return Resolve(target, null);
+        }
+
+        private static TargetPoint Resolve(Dictionary<string, object> target, ExpectedWindowBinding? expectedBinding)
+        {
             if (target == null)
             {
                 throw new OpException("TARGET_NOT_FOUND", "no target was given");
@@ -2307,6 +2569,10 @@ namespace VibeDeskWindows
                 RequireAppNameInScope(GetString(target, "app"));
                 WindowInfo window = FindWindow(GetString(target, "app"), GetString(target, "title"));
                 RequireWindowInScope(window.Handle);
+                if (expectedBinding.HasValue)
+                {
+                    RequireExpectedWindow(expectedBinding.Value, window.Handle, false, 0, "target");
+                }
                 if (!BringToFront(window.Handle))
                 {
                     throw new OpException("DESK_OFFLINE", "Windows did not let the window come to the front");
@@ -2342,25 +2608,30 @@ namespace VibeDeskWindows
                         }
                     }
                 }
-                return PointOf(entry, "ref " + reference);
+                return PointOf(entry, "ref " + reference, expectedBinding);
             }
             if (by == "selector" || by == "text")
             {
                 RefEntry entry = ResolveOne(target);
                 RequireNotBlocked(entry.Window);
-                return PointOf(entry, "the target");
+                return PointOf(entry, "the target", expectedBinding);
             }
             throw new OpException("TARGET_NOT_FOUND", "unknown target kind");
         }
 
         /// <summary>The point to act on for an element, after bringing its window to the front.</summary>
-        private static TargetPoint PointOf(RefEntry entry, string what)
+        private static TargetPoint PointOf(RefEntry entry, string what, ExpectedWindowBinding? expectedBinding)
         {
             Rectangle screen = SystemInformation.VirtualScreen;
             TargetPoint point = new TargetPoint();
             if (!Native.IsWindow(entry.Window))
             {
                 throw new OpException("TARGET_NOT_FOUND", "the window of " + what + " closed; take a new snapshot");
+            }
+            if (expectedBinding.HasValue)
+            {
+                // Verify the actual owning window BEFORE restoring or bringing it to the front.
+                RequireExpectedWindow(expectedBinding.Value, entry.Window, false, 0, "target");
             }
             if (Native.IsIconic(entry.Window) || Native.GetForegroundWindow() != entry.Window)
             {
@@ -2550,8 +2821,9 @@ namespace VibeDeskWindows
         /// The flag is reversed on Windows 7 and Server 2008 R2, which this
         /// desk does not support (Windows PowerShell 5.1 and per-monitor DPI).
         /// </summary>
-        private static bool SessionLocked()
+        private static bool TryQuerySessionLocked(out bool locked)
         {
+            locked = false;
             IntPtr buffer;
             int bytes;
             if (!Native.WTSQuerySessionInformationW(IntPtr.Zero, -1, Native.WTSSessionInfoEx, out buffer, out bytes))
@@ -2566,7 +2838,20 @@ namespace VibeDeskWindows
                 {
                     return false;
                 }
-                return Marshal.ReadInt32(buffer, 16) == Native.WTS_SESSIONSTATE_LOCK;
+                int flags = Marshal.ReadInt32(buffer, 16);
+                // M2: Accept only explicit LOCK (0) or UNLOCK (1); treat WTS_SESSIONSTATE_UNKNOWN
+                // and any other value as unverifiable so bound input fails closed.
+                if (flags == Native.WTS_SESSIONSTATE_LOCK)
+                {
+                    locked = true;
+                    return true;
+                }
+                if (flags == Native.WTS_SESSIONSTATE_UNLOCK)
+                {
+                    locked = false;
+                    return true;
+                }
+                return false;
             }
             finally
             {
@@ -2574,7 +2859,13 @@ namespace VibeDeskWindows
             }
         }
 
-        /// <summary>False while the input desktop is not the user's desktop (the secure desktop: UAC or the lock screen).</summary>
+        private static bool SessionLocked()
+        {
+            bool locked;
+            return TryQuerySessionLocked(out locked) && locked;
+        }
+
+        /// <summary>False while the input desktop is not positively confirmed as the user's "Default" desktop (fails closed).</summary>
         private static bool OnUserDesktop()
         {
             IntPtr desktop = Native.OpenInputDesktop(0, false, Native.DESKTOP_READOBJECTS);
@@ -2586,8 +2877,8 @@ namespace VibeDeskWindows
             {
                 StringBuilder name = new StringBuilder(64);
                 int needed;
-                return !(Native.GetUserObjectInformationW(desktop, Native.UOI_NAME, name, name.Capacity * 2, out needed)
-                    && !string.Equals(name.ToString(), "Default", StringComparison.OrdinalIgnoreCase));
+                return Native.GetUserObjectInformationW(desktop, Native.UOI_NAME, name, name.Capacity * 2, out needed)
+                    && string.Equals(name.ToString(), "Default", StringComparison.OrdinalIgnoreCase);
             }
             finally
             {
@@ -2595,46 +2886,157 @@ namespace VibeDeskWindows
             }
         }
 
-        /// <summary>True when the UAC prompt (consent.exe) runs in this session.</summary>
-        private static bool ConsentRunning()
+        /// <summary>Tri-state check for UAC consent.exe in this session; fails closed when process enumeration fails or an active consent process cannot be inspected.</summary>
+        private static bool TryQueryConsentRunning(out bool running)
         {
-            int session = Process.GetCurrentProcess().SessionId;
+            running = false;
+            int session;
             Process[] found;
             try
             {
+                session = Process.GetCurrentProcess().SessionId;
                 found = Process.GetProcessesByName("consent");
             }
             catch (Exception)
             {
                 return false;
             }
-            bool running = false;
             foreach (Process process in found)
             {
                 try
                 {
-                    running = running || process.SessionId == session;
+                    if (process.SessionId == session)
+                    {
+                        running = true;
+                    }
                 }
                 catch (Exception)
                 {
-                    // gone meanwhile
+                    // Elevated consent.exe can throw AccessDenied on SessionId; treat as running unless confirmed exited.
+                    bool exited = false;
+                    try { exited = process.HasExited; } catch (Exception) { exited = false; }
+                    if (!exited)
+                    {
+                        running = true;
+                    }
                 }
-                process.Dispose();
+                finally
+                {
+                    process.Dispose();
+                }
             }
-            return running;
+            return true;
+        }
+
+        /// <summary>True when the UAC prompt (consent.exe) runs in this session.</summary>
+        private static bool ConsentRunning()
+        {
+            bool running;
+            return !TryQueryConsentRunning(out running) || running;
+        }
+
+        /// <summary>Tri-state check for a visible UAC consent window on the user desktop; fails closed if EnumWindows fails or any visible window owner is unverifiable.</summary>
+        private static bool TryQueryConsentWindowShown(out bool shown)
+        {
+            bool found = false;
+            bool unresolved = false;
+            bool ok = Native.EnumWindows(delegate (IntPtr hWnd, IntPtr unused)
+            {
+                if (!Native.IsWindowVisible(hWnd) || Native.IsIconic(hWnd))
+                {
+                    return true;
+                }
+                uint pid;
+                Native.GetWindowThreadProcessId(hWnd, out pid);
+                if (pid == 0)
+                {
+                    if (Native.IsWindow(hWnd) && Native.IsWindowVisible(hWnd))
+                    {
+                        unresolved = true;
+                    }
+                    return true;
+                }
+                if (pid == ownPid)
+                {
+                    return true;
+                }
+                string proc = ProcessNameOfPid(pid);
+                string exe = VerifiedExeName(pid);
+                if (proc.Length == 0 && exe == null)
+                {
+                    if (Native.IsWindow(hWnd) && Native.IsWindowVisible(hWnd))
+                    {
+                        unresolved = true;
+                    }
+                    return true;
+                }
+                if (string.Equals(proc, "consent", StringComparison.OrdinalIgnoreCase)
+                    || string.Equals(exe, "consent.exe", StringComparison.OrdinalIgnoreCase))
+                {
+                    found = true;
+                    return false;
+                }
+                return true;
+            }, IntPtr.Zero);
+            if ((!ok && !found) || (unresolved && !found))
+            {
+                shown = false;
+                return false;
+            }
+            shown = found;
+            return true;
         }
 
         /// <summary>True when a UAC prompt window is on the user's desktop.</summary>
         private static bool ConsentWindowShown()
         {
-            foreach (WindowInfo window in TopLevelWindows())
+            bool shown;
+            return !TryQueryConsentWindowShown(out shown) || shown;
+        }
+
+        /// <summary>Fail-closed tri-state safety check for bound input and DR10 classification (M2).</summary>
+        private static bool CheckBoundDesktopSafety(out string failReason)
+        {
+            if (!OnUserDesktop())
             {
-                if (string.Equals(window.App, "consent", StringComparison.OrdinalIgnoreCase) && !window.Minimized)
-                {
-                    return true;
-                }
+                failReason = "secure_desktop";
+                return false;
             }
-            return false;
+            bool consentRun;
+            if (!TryQueryConsentRunning(out consentRun))
+            {
+                failReason = "consent_probe_failed";
+                return false;
+            }
+            if (consentRun)
+            {
+                failReason = "secure_desktop";
+                return false;
+            }
+            bool consentWin;
+            if (!TryQueryConsentWindowShown(out consentWin))
+            {
+                failReason = "consent_probe_failed";
+                return false;
+            }
+            if (consentWin)
+            {
+                failReason = "secure_desktop";
+                return false;
+            }
+            bool locked;
+            if (!TryQuerySessionLocked(out locked))
+            {
+                failReason = "lock_probe_failed";
+                return false;
+            }
+            if (locked)
+            {
+                failReason = "locked";
+                return false;
+            }
+            failReason = null;
+            return true;
         }
 
         private static Dictionary<string, object> Detail(string key, object value)
@@ -3398,16 +3800,236 @@ namespace VibeDeskWindows
             else
             {
                 string steward = (GetString(state, "stewardName") ?? "").Trim();
-                if (GetString(state, "holderKind") == "workflow")
+                string mode = (GetString(state, "mode") ?? "control").Trim();
+                if (mode != "control" && mode != "viewing" && mode != "recording")
                 {
-                    StewardControls.Show(Clip(steward.Length > 0 ? steward : "FluidGrids", 80), "FluidGrids");
+                    mode = "control";
+                }
+                if (mode == "recording")
+                {
+                    StewardControls.Show(Clip(steward.Length > 0 ? steward : "FluidGrids recording", 80), "FluidGrids", "recording");
+                }
+                else if (GetString(state, "holderKind") == "workflow")
+                {
+                    StewardControls.Show(Clip(steward.Length > 0 ? steward : "FluidGrids", 80), "FluidGrids", mode);
                 }
                 else
                 {
-                    StewardControls.Show("Steward " + Clip(steward.Length > 0 ? steward : "A Steward", 60), "Steward");
+                    StewardControls.Show("Steward " + Clip(steward.Length > 0 ? steward : "A Steward", 60), "Steward", mode);
                 }
             }
             return new Dictionary<string, object>();
+        }
+
+        private static Dictionary<string, object> OpRecording(Dictionary<string, object> request)
+        {
+            Dictionary<string, object> state = GetMap(request, "state");
+            if (state == null)
+            {
+                StewardControls.SetRecording(null);
+            }
+            else
+            {
+                string label = SanitizeDisplay(GetString(state, "label") ?? "", 80);
+                StewardControls.SetRecording(label.Length > 0 ? label : "FluidGrids recording");
+            }
+            return new Dictionary<string, object>();
+        }
+
+        private static bool TryGetStrictPositiveInt(Dictionary<string, object> map, string key, out int value)
+        {
+            value = 0;
+            object raw;
+            if (map == null || !map.TryGetValue(key, out raw) || raw == null)
+            {
+                return false;
+            }
+            if (raw is int)
+            {
+                int i = (int)raw;
+                if (i <= 0) return false;
+                value = i;
+                return true;
+            }
+            if (raw is long)
+            {
+                long l = (long)raw;
+                if (l <= 0 || l > int.MaxValue) return false;
+                value = (int)l;
+                return true;
+            }
+            return false;
+        }
+
+        private static bool TryGetStrictNonNegativeInt(Dictionary<string, object> map, string key, out int value)
+        {
+            value = 0;
+            object raw;
+            if (map == null || !map.TryGetValue(key, out raw) || raw == null)
+            {
+                return false;
+            }
+            if (raw is int)
+            {
+                int i = (int)raw;
+                if (i < 0) return false;
+                value = i;
+                return true;
+            }
+            if (raw is long)
+            {
+                long l = (long)raw;
+                if (l < 0 || l > int.MaxValue) return false;
+                value = (int)l;
+                return true;
+            }
+            return false;
+        }
+
+        private static bool TryGetStrictPositiveLong(Dictionary<string, object> map, string key, out long value)
+        {
+            value = 0;
+            object raw;
+            if (map == null || !map.TryGetValue(key, out raw) || raw == null)
+            {
+                return false;
+            }
+            if (raw is long)
+            {
+                long l = (long)raw;
+                if (l <= 0) return false;
+                value = l;
+                return true;
+            }
+            if (raw is int)
+            {
+                int i = (int)raw;
+                if (i <= 0) return false;
+                value = i;
+                return true;
+            }
+            return false;
+        }
+
+        private static Dictionary<string, object> OpRecordStart(Dictionary<string, object> request)
+        {
+            int generation;
+            if (!TryGetStrictPositiveInt(request, "generation", out generation))
+            {
+                throw new OpException("DESK_OFFLINE", "record_start requires an exact positive integer generation");
+            }
+            int expectedEpoch;
+            if (!TryGetStrictNonNegativeInt(request, "expectedKillEpoch", out expectedEpoch))
+            {
+                throw new OpException("DESK_OFFLINE", "record_start requires an exact non-negative integer expectedKillEpoch");
+            }
+            int epoch = InputHooks.RevocationEpoch;
+            if (expectedEpoch != epoch)
+            {
+                throw new OpException("DESK_OFFLINE", "record_start was invalidated by a local Stop");
+            }
+            if (!VibeDeskWindows.RecordInput.CanAcceptGeneration(generation))
+            {
+                throw new OpException("DESK_OFFLINE", "stale or locally stopped recording generation");
+            }
+            // Confirm visible local recording banner AND Stop button BEFORE arming hooks,
+            // with generation-scoped rollback so a rejected start never clears another generation's UI.
+            try
+            {
+                StewardControls.SetInputRecording(generation);
+                InputHooks.RecordInputStart(generation, epoch);
+            }
+            catch (Exception)
+            {
+                StewardControls.ClearInputRecordingIfGeneration(generation);
+                throw;
+            }
+            Dictionary<string, object> reply = new Dictionary<string, object>();
+            reply["recording"] = true;
+            reply["generation"] = generation;
+            return reply;
+        }
+
+        private static Dictionary<string, object> OpRecordStop(Dictionary<string, object> request)
+        {
+            int generation;
+            if (!TryGetStrictPositiveInt(request, "generation", out generation))
+            {
+                throw new OpException("DESK_OFFLINE", "record_stop requires an exact positive integer generation");
+            }
+            bool disarmed;
+            bool stillRecording = InputHooks.RecordInputStop(generation, out disarmed);
+            if (disarmed)
+            {
+                StewardControls.ClearInputRecordingIfGeneration(generation);
+            }
+            Dictionary<string, object> reply = new Dictionary<string, object>();
+            reply["recording"] = stillRecording;
+            return reply;
+        }
+
+        private static void OpPickPoint(Dictionary<string, object> request)
+        {
+            int expectedEpoch;
+            if (!TryGetStrictNonNegativeInt(request, "expectedKillEpoch", out expectedEpoch))
+            {
+                throw new OpException("INVALID_INPUT", "pick_point requires an exact non-negative integer expectedKillEpoch");
+            }
+            int timeoutMs;
+            if (!TryGetStrictPositiveInt(request, "timeoutMs", out timeoutMs) || timeoutMs > 120000)
+            {
+                throw new OpException("INVALID_INPUT", "pick_point requires an exact integer timeoutMs in [1, 120000]");
+            }
+            int pickToken;
+            if (!TryGetStrictPositiveInt(request, "pickToken", out pickToken))
+            {
+                throw new OpException("INVALID_INPUT", "pick_point requires an exact positive integer pickToken");
+            }
+            int epoch = InputHooks.RevocationEpoch;
+            if (expectedEpoch != epoch)
+            {
+                Dictionary<string, object> revokedReply = new Dictionary<string, object>();
+                revokedReply["id"] = request["id"];
+                revokedReply["ok"] = true;
+                revokedReply["point"] = null;
+                WriteSafe(revokedReply);
+                return;
+            }
+            long deadlineMonoMs;
+            if (!TryGetStrictPositiveLong(request, "deadlineMonoMs", out deadlineMonoMs))
+            {
+                throw new OpException("INVALID_INPUT", "pick_point requires an exact positive integer deadlineMonoMs");
+            }
+            long effectiveMs = timeoutMs;
+            long remainingByMono = deadlineMonoMs - (long)Native.GetTickCount64();
+            if (remainingByMono < effectiveMs)
+            {
+                effectiveMs = remainingByMono;
+            }
+            if (effectiveMs <= 0)
+            {
+                Dictionary<string, object> expiredReply = new Dictionary<string, object>();
+                expiredReply["id"] = request["id"];
+                expiredReply["ok"] = true;
+                expiredReply["point"] = null;
+                WriteSafe(expiredReply);
+                return;
+            }
+            long deadlineTick = Stopwatch.GetTimestamp() + (long)((effectiveMs * (double)Stopwatch.Frequency) / 1000.0);
+            InputHooks.StartPick(request["id"], pickToken, (int)effectiveMs, deadlineTick, epoch);
+        }
+
+        private static Dictionary<string, object> OpPickCancel(Dictionary<string, object> request)
+        {
+            int pickToken;
+            if (!TryGetStrictPositiveInt(request, "pickToken", out pickToken))
+            {
+                throw new OpException("INVALID_INPUT", "pick_cancel requires an exact positive integer pickToken");
+            }
+            InputHooks.CancelPick(pickToken);
+            Dictionary<string, object> reply = new Dictionary<string, object>();
+            reply["cancelled"] = true;
+            return reply;
         }
 
         private static Dictionary<string, object> OpViewing(Dictionary<string, object> request)
@@ -3474,7 +4096,7 @@ namespace VibeDeskWindows
             {
                 throw new OpException("DESK_OFFLINE", "watch_input needs on: true or false");
             }
-            StewardControls.WatchInput((bool)on);
+            InputHooks.WatchInput((bool)on);
             Dictionary<string, object> reply = new Dictionary<string, object>();
             reply["watching"] = (bool)on;
             return reply;
@@ -3542,11 +4164,14 @@ namespace VibeDeskWindows
                 blobPtr = Marshal.AllocCoTaskMem(blobBytes.Length);
                 Marshal.Copy(blobBytes, 0, blobPtr, blobBytes.Length);
 
+                string sessionTag = ValidateOptionalSessionTag(request);
                 Native.CREDENTIAL cred = new Native.CREDENTIAL();
                 cred.Flags = 0;
                 cred.Type = Native.CRED_TYPE_GENERIC;
                 cred.TargetName = target;
-                cred.Comment = "Temporary VibeControls RDP session credential";
+                cred.Comment = sessionTag != null
+                    ? "Temporary VibeControls RDP session credential [" + sessionTag + "]"
+                    : "Temporary VibeControls RDP session credential";
                 cred.CredentialBlobSize = (uint)blobBytes.Length;
                 cred.CredentialBlob = blobPtr;
                 cred.Persist = Native.CRED_PERSIST_SESSION;
@@ -3577,13 +4202,80 @@ namespace VibeDeskWindows
             return reply;
         }
 
+        private static string ValidateOptionalSessionTag(Dictionary<string, object> request)
+        {
+            if (request == null || !request.ContainsKey("sessionTag") || request["sessionTag"] == null)
+            {
+                return null;
+            }
+            string tag = request["sessionTag"] as string;
+            if (string.IsNullOrEmpty(tag) || tag.Length > 64)
+            {
+                throw new OpException("INVALID_INPUT", "credential sessionTag is invalid");
+            }
+            for (int i = 0; i < tag.Length; i++)
+            {
+                char ch = tag[i];
+                bool ok = (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z')
+                    || (ch >= '0' && ch <= '9') || ch == '_' || ch == '-';
+                if (!ok)
+                {
+                    throw new OpException("INVALID_INPUT", "credential sessionTag contains invalid characters");
+                }
+            }
+            return tag;
+        }
+
         /// <summary>
-        /// Delete a temporary RDP credential directly via Win32 CredDeleteW
-        /// (advapi32.dll). Treats ERROR_NOT_FOUND as an idempotent success.
+        /// Delete a temporary RDP credential via Win32 CredDeleteW (advapi32.dll).
+        /// Performs a best-effort ownership check via CredReadW Comment before
+        /// deleting (note: Win32 CredDeleteW does not offer an atomic compare-and-delete)
+        /// so retries and recovery sweeps avoid removing foreign user entries.
+        /// Treats ERROR_NOT_FOUND as an idempotent success.
         /// </summary>
         private static Dictionary<string, object> OpCredDelete(Dictionary<string, object> request)
         {
             string target = ValidateCredTarget(request);
+            string sessionTag = ValidateOptionalSessionTag(request);
+            // M7: Best-effort ownership check via CredReadW before CredDeleteW so retries
+            // and recovery sweeps avoid deleting foreign user entries (CredDeleteW is non-atomic).
+            IntPtr existingPtr = IntPtr.Zero;
+            if (!Native.CredReadW(target, Native.CRED_TYPE_GENERIC, 0, out existingPtr))
+            {
+                int readErr = Marshal.GetLastWin32Error();
+                if (readErr == Native.ERROR_NOT_FOUND)
+                {
+                    Dictionary<string, object> goneReply = new Dictionary<string, object>();
+                    goneReply["deleted"] = false;
+                    goneReply["notFound"] = true;
+                    return goneReply;
+                }
+                throw new OpException("CREDENTIAL_FAILED", "CredReadW failed (win32 error " + readErr + ")");
+            }
+            string comment = null;
+            try
+            {
+                Native.CREDENTIAL existing = (Native.CREDENTIAL)Marshal.PtrToStructure(existingPtr, typeof(Native.CREDENTIAL));
+                comment = existing.Comment;
+            }
+            finally
+            {
+                if (existingPtr != IntPtr.Zero)
+                {
+                    Native.CredFree(existingPtr);
+                }
+            }
+            bool owned = !string.IsNullOrEmpty(comment)
+                && comment.StartsWith("Temporary VibeControls RDP session credential", StringComparison.Ordinal)
+                && (sessionTag == null || comment.IndexOf("[" + sessionTag + "]", StringComparison.Ordinal) >= 0);
+            if (!owned)
+            {
+                Dictionary<string, object> skipReply = new Dictionary<string, object>();
+                skipReply["deleted"] = false;
+                skipReply["notFound"] = false;
+                skipReply["skippedForeign"] = true;
+                return skipReply;
+            }
             bool deleted = Native.CredDeleteW(target, Native.CRED_TYPE_GENERIC, 0);
             bool notFound = false;
             if (!deleted)
@@ -3633,6 +4325,11 @@ namespace VibeDeskWindows
 
         private static void Send(List<Native.INPUT> inputs)
         {
+            Send(inputs, false);
+        }
+
+        private static void Send(List<Native.INPUT> inputs, bool unexpectedWindowOnBlock)
+        {
             if (inputs.Count == 0)
             {
                 return;
@@ -3641,6 +4338,12 @@ namespace VibeDeskWindows
             uint sent = Native.SendInput((uint)batch.Length, batch, Marshal.SizeOf(typeof(Native.INPUT)));
             if (sent != batch.Length)
             {
+                if (unexpectedWindowOnBlock)
+                {
+                    throw new OpException("UNEXPECTED_WINDOW",
+                        "Windows blocked bound keystroke delivery (UIPI or secure desktop transition)",
+                        Detail("reason", "input_blocked"));
+                }
                 throw new OpException("DESK_OFFLINE",
                     "Windows blocked the input: the target runs as administrator, or the secure desktop is showing");
             }
@@ -3886,21 +4589,589 @@ namespace VibeDeskWindows
             return Via("input");
         }
 
+        private const int MaxBindingTitle = 1024;
+
+        private struct ExpectedWindowBinding
+        {
+            public string App;
+            public string ProcessName;
+            public string WindowTitle;
+        }
+
+        private struct VerifiedBoundWindow
+        {
+            public IntPtr Root;
+            public uint Pid;
+            public long CreationTime;
+        }
+
+        private static bool HasUnsafeDisplayChars(string value)
+        {
+            if (value == null)
+            {
+                return false;
+            }
+            for (int i = 0; i < value.Length; i++)
+            {
+                int c = value[i];
+                if (c < 0x20
+                    || (c >= 0x7F && c <= 0x9F)
+                    || (c >= 0x200B && c <= 0x200F)
+                    || (c >= 0x2028 && c <= 0x202E)
+                    || (c >= 0x2060 && c <= 0x2069)
+                    || c == 0xFEFF)
+                {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        private static ExpectedWindowBinding? ParseExpectedWindow(Dictionary<string, object> request)
+        {
+            if (!request.ContainsKey("expectedWindow"))
+            {
+                return null;
+            }
+            object raw = request["expectedWindow"];
+            Dictionary<string, object> map = raw as Dictionary<string, object>;
+            if (map == null)
+            {
+                throw new OpException("UNEXPECTED_WINDOW",
+                    "expectedWindow must be an object",
+                    Detail("reason", "invalid_binding"));
+            }
+            object rawApp;
+            object rawProc;
+            string app = (map.TryGetValue("app", out rawApp) && rawApp is string) ? ((string)rawApp).Trim() : "";
+            string processName = (map.TryGetValue("processName", out rawProc) && rawProc is string) ? ((string)rawProc).Trim() : "";
+            if (app.Length == 0 || app.Length > MaxBindingTitle || HasUnsafeDisplayChars(app)
+                || processName.Length == 0 || processName.Length > MaxBindingTitle || HasUnsafeDisplayChars(processName))
+            {
+                throw new OpException("UNEXPECTED_WINDOW",
+                    "expectedWindow requires valid non-empty app and processName",
+                    Detail("reason", "invalid_binding"));
+            }
+            string title = null;
+            if (map.ContainsKey("windowTitle"))
+            {
+                string s = map["windowTitle"] as string;
+                if (s == null || s.Length == 0 || s.Length > MaxBindingTitle || HasUnsafeDisplayChars(s))
+                {
+                    throw new OpException("UNEXPECTED_WINDOW",
+                        "expectedWindow.windowTitle is invalid or exceeds maximum length",
+                        Detail("reason", "invalid_binding"));
+                }
+                title = s;
+            }
+            ExpectedWindowBinding binding;
+            binding.App = app;
+            binding.ProcessName = processName;
+            binding.WindowTitle = title;
+            return binding;
+        }
+
+        /// <summary>
+        /// Reads the exact window title up to MaxBindingTitle without TOCTOU
+        /// truncation: allocates space for MaxBindingTitle + 1 chars + NUL so
+        /// any title exceeding MaxBindingTitle saturates the sentinel and fails closed.
+        /// </summary>
+        private static bool TryReadExactWindowTitle(IntPtr hWnd, out string title)
+        {
+            title = "";
+            if (hWnd == IntPtr.Zero || !Native.IsWindow(hWnd))
+            {
+                return false;
+            }
+            StringBuilder buf = new StringBuilder(MaxBindingTitle + 2);
+            int copied = Native.GetWindowTextW(hWnd, buf, buf.Capacity);
+            if (copied >= MaxBindingTitle + 1)
+            {
+                return false;
+            }
+            if (copied == 0)
+            {
+                int len = Native.GetWindowTextLengthW(hWnd);
+                if (len > 0)
+                {
+                    return false;
+                }
+                title = "";
+                return true;
+            }
+            title = buf.ToString(0, copied);
+            return true;
+        }
+
+        /// <summary>Verified executable basename from kernel image path, or null on query failure (never fabricated).</summary>
+        private static string VerifiedExeFullPath(uint pid)
+        {
+            if (pid == 0 || pid == ownPid)
+            {
+                return null;
+            }
+            IntPtr process = Native.OpenProcess(Native.PROCESS_QUERY_LIMITED_INFORMATION, false, pid);
+            if (process == IntPtr.Zero)
+            {
+                return null;
+            }
+            try
+            {
+                StringBuilder path = new StringBuilder(1024);
+                int size = path.Capacity;
+                if (!Native.QueryFullProcessImageNameW(process, 0, path, ref size))
+                {
+                    return null;
+                }
+                string full = path.ToString();
+                return string.IsNullOrEmpty(full) ? null : full;
+            }
+            finally
+            {
+                Native.CloseHandle(process);
+            }
+        }
+
+        private static string VerifiedExeName(uint pid)
+        {
+            string full = VerifiedExeFullPath(pid);
+            if (full == null)
+            {
+                return null;
+            }
+            string file = Path.GetFileName(full);
+            return string.IsNullOrEmpty(file) ? null : file;
+        }
+
+        /// <summary>Process creation timestamp (100ns ticks), or 0 when unavailable (detects PID reuse).</summary>
+        private static long ProcessCreationTime(uint pid)
+        {
+            if (pid == 0 || pid == ownPid)
+            {
+                return 0;
+            }
+            IntPtr process = Native.OpenProcess(Native.PROCESS_QUERY_LIMITED_INFORMATION, false, pid);
+            if (process == IntPtr.Zero)
+            {
+                return 0;
+            }
+            try
+            {
+                System.Runtime.InteropServices.ComTypes.FILETIME creation;
+                System.Runtime.InteropServices.ComTypes.FILETIME exit;
+                System.Runtime.InteropServices.ComTypes.FILETIME kernel;
+                System.Runtime.InteropServices.ComTypes.FILETIME user;
+                if (!Native.GetProcessTimes(process, out creation, out exit, out kernel, out user))
+                {
+                    return 0;
+                }
+                return ((long)creation.dwHighDateTime << 32) | (uint)creation.dwLowDateTime;
+            }
+            finally
+            {
+                Native.CloseHandle(process);
+            }
+        }
+
+        /// <summary>Resolve a UIA element's live owning top-level root HWND via its native handle or raw-view UIA ancestry (M1).</summary>
+        private static IntPtr LiveElementRootHwnd(AutomationElement element)
+        {
+            if (element == null)
+            {
+                return IntPtr.Zero;
+            }
+            try
+            {
+                AutomationElement cursor = element;
+                for (int depth = 0; depth < 64 && cursor != null; depth++)
+                {
+                    int nativeHwnd = cursor.Current.NativeWindowHandle;
+                    if (nativeHwnd != 0)
+                    {
+                        IntPtr h = new IntPtr(nativeHwnd);
+                        if (Native.IsWindow(h))
+                        {
+                            IntPtr root = Native.GetAncestor(h, Native.GA_ROOT);
+                            return root != IntPtr.Zero ? root : h;
+                        }
+                    }
+                    cursor = TreeWalker.RawViewWalker.GetParent(cursor);
+                }
+            }
+            catch (Exception)
+            {
+                return IntPtr.Zero;
+            }
+            return IntPtr.Zero;
+        }
+
+        /// <summary>Verify live UIA FocusedElement matches the targeted element or a descendant within the same verified PID (M1).</summary>
+        private static bool FocusedElementMatchesTarget(AutomationElement targetElement, uint expectedPid)
+        {
+            if (targetElement == null)
+            {
+                return true;
+            }
+            try
+            {
+                AutomationElement focused = AutomationElement.FocusedElement;
+                if (focused == null)
+                {
+                    return false;
+                }
+                int focusedPid = focused.Current.ProcessId;
+                if (focusedPid <= 0 || (uint)focusedPid != expectedPid)
+                {
+                    return false;
+                }
+                if (Automation.Compare(focused, targetElement))
+                {
+                    return true;
+                }
+                AutomationElement cursor = focused;
+                for (int depth = 0; depth < 8 && cursor != null; depth++)
+                {
+                    cursor = TreeWalker.RawViewWalker.GetParent(cursor);
+                    if (cursor != null && Automation.Compare(cursor, targetElement))
+                    {
+                        return true;
+                    }
+                }
+                return false;
+            }
+            catch (Exception)
+            {
+                return false;
+            }
+        }
+
+        private static bool WindowMatchesExpected(
+            ExpectedWindowBinding binding, IntPtr hwnd, bool checkFocusOwner, long expectedCreationTime,
+            out VerifiedBoundWindow verified, out string actualApp, out string actualProc, out string actualTitle, out string failReason)
+        {
+            verified.Root = IntPtr.Zero;
+            verified.Pid = 0;
+            verified.CreationTime = 0;
+            actualApp = "none";
+            actualProc = "none";
+            actualTitle = "";
+            failReason = null;
+            string safetyReason;
+            if (!CheckBoundDesktopSafety(out safetyReason))
+            {
+                failReason = safetyReason;
+                return false;
+            }
+            if (hwnd == IntPtr.Zero || !Native.IsWindow(hwnd))
+            {
+                failReason = "no_window";
+                return false;
+            }
+            IntPtr root = Native.GetAncestor(hwnd, Native.GA_ROOT);
+            if (root == IntPtr.Zero)
+            {
+                root = hwnd;
+            }
+            uint pid;
+            uint threadId = Native.GetWindowThreadProcessId(root, out pid);
+            if (pid == 0 || pid == ownPid || threadId == 0)
+            {
+                failReason = "no_process";
+                return false;
+            }
+            string procName = ProcessNameOfPid(pid);
+            string exeFullPath = VerifiedExeFullPath(pid);
+            string exeName = exeFullPath != null ? Path.GetFileName(exeFullPath) : null;
+            long creationTime = ProcessCreationTime(pid);
+            if (procName.Length == 0 || string.IsNullOrEmpty(exeName) || creationTime == 0)
+            {
+                failReason = "unverifiable_process";
+                return false;
+            }
+            if (expectedCreationTime != 0 && creationTime != expectedCreationTime)
+            {
+                failReason = "process_changed";
+                return false;
+            }
+            // L1: Only disclose sampled window metadata if no appScope is active or this PID is positively in scope.
+            bool inScopeForMeta = appScope == null || PidInScope(pid);
+            string title;
+            bool exactTitleOk = TryReadExactWindowTitle(root, out title);
+            if (binding.WindowTitle != null && !exactTitleOk)
+            {
+                failReason = "title_unverifiable";
+                return false;
+            }
+            if (inScopeForMeta)
+            {
+                actualApp = Clip(exeName, MaxName);
+                actualProc = Clip(procName, MaxName);
+                actualTitle = Clip(title, MaxName);
+            }
+            else
+            {
+                actualApp = "";
+                actualProc = "";
+                actualTitle = "";
+            }
+            if (string.Equals(procName, "consent", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(exeName, "consent.exe", StringComparison.OrdinalIgnoreCase))
+            {
+                failReason = "secure_desktop";
+                return false;
+            }
+            if (!inScopeForMeta)
+            {
+                failReason = "out_of_scope";
+                return false;
+            }
+            bool appOk = string.Equals(exeName, binding.App, StringComparison.OrdinalIgnoreCase)
+                || (binding.App.IndexOf('.') < 0 && string.Equals(procName, binding.App, StringComparison.OrdinalIgnoreCase));
+            bool procOk = string.Equals(procName, binding.ProcessName, StringComparison.OrdinalIgnoreCase)
+                || string.Equals(AppName(procName), AppName(binding.ProcessName), StringComparison.OrdinalIgnoreCase);
+            bool titleOk = binding.WindowTitle == null || string.Equals(title, binding.WindowTitle, StringComparison.Ordinal);
+            if (!appOk || !procOk || !titleOk)
+            {
+                failReason = "window_mismatch";
+                return false;
+            }
+            if (checkFocusOwner)
+            {
+                // Fail closed: query thread 0 (the LIVE foreground thread, not a previously
+                // sampled threadId) and require coherent active window, focus HWND, ancestry
+                // inside `root`, matching owning PID, and unchanged live foreground root.
+                Native.GUITHREADINFO info = new Native.GUITHREADINFO();
+                info.cbSize = Marshal.SizeOf(typeof(Native.GUITHREADINFO));
+                if (!Native.GetGUIThreadInfo(0, ref info))
+                {
+                    failReason = "focus_unverifiable";
+                    return false;
+                }
+                if (info.hwndActive == IntPtr.Zero || info.hwndFocus == IntPtr.Zero)
+                {
+                    failReason = "focus_missing";
+                    return false;
+                }
+                IntPtr activeRoot = Native.GetAncestor(info.hwndActive, Native.GA_ROOT);
+                if (activeRoot == IntPtr.Zero) activeRoot = info.hwndActive;
+                IntPtr focusRoot = Native.GetAncestor(info.hwndFocus, Native.GA_ROOT);
+                if (focusRoot == IntPtr.Zero) focusRoot = info.hwndFocus;
+                if (activeRoot != root || focusRoot != root)
+                {
+                    failReason = "focus_ancestry_mismatch";
+                    return false;
+                }
+                uint focusPid;
+                Native.GetWindowThreadProcessId(info.hwndFocus, out focusPid);
+                if (focusPid == 0 || focusPid != pid)
+                {
+                    failReason = "focus_process_mismatch";
+                    return false;
+                }
+                if (ForegroundRoot() != root)
+                {
+                    failReason = "foreground_changed";
+                    return false;
+                }
+            }
+            verified.Root = root;
+            verified.Pid = pid;
+            verified.CreationTime = creationTime;
+            return true;
+        }
+
+        private static VerifiedBoundWindow RequireExpectedWindow(
+            ExpectedWindowBinding binding, IntPtr hwnd, bool checkFocusOwner, long expectedCreationTime, string label)
+        {
+            VerifiedBoundWindow verified;
+            string actualApp;
+            string actualProc;
+            string actualTitle;
+            string reason;
+            if (WindowMatchesExpected(binding, hwnd, checkFocusOwner, expectedCreationTime,
+                out verified, out actualApp, out actualProc, out actualTitle, out reason))
+            {
+                return verified;
+            }
+            Dictionary<string, object> detail = new Dictionary<string, object>();
+            detail["reason"] = reason ?? "window_mismatch";
+            detail["expectedApp"] = binding.App;
+            detail["expectedProcessName"] = binding.ProcessName;
+            if (binding.WindowTitle != null)
+            {
+                detail["expectedWindowTitle"] = Clip(binding.WindowTitle, MaxName);
+            }
+            if (reason != "out_of_scope" && actualApp.Length > 0)
+            {
+                detail["actualApp"] = actualApp;
+                detail["actualProcessName"] = actualProc;
+                detail["actualWindowTitle"] = actualTitle;
+            }
+            if (reason == "secure_desktop" || reason == "consent_probe_failed")
+            {
+                throw new OpException("UNEXPECTED_WINDOW",
+                    "a UAC prompt or secure desktop is active or could not be ruled out; refusing to type", detail);
+            }
+            if (reason == "locked" || reason == "lock_probe_failed")
+            {
+                throw new OpException("DESK_UNAVAILABLE",
+                    "the screen is locked or lock state could not be verified; refusing to type", detail);
+            }
+            if (reason == "out_of_scope")
+            {
+                throw new OpException("UNEXPECTED_WINDOW",
+                    label + " window is outside the approved app scope; refusing to type", detail);
+            }
+            throw new OpException("UNEXPECTED_WINDOW",
+                label + " window (" + Clip(actualApp, 80) + ") does not match expectedWindow (" + Clip(binding.App, 80) + ")",
+                detail);
+        }
+
+        private static VerifiedBoundWindow WaitForExpectedForeground(
+            ExpectedWindowBinding binding, int waitMs, IntPtr expectedRoot, long expectedCreationTime)
+        {
+            Stopwatch clock = Stopwatch.StartNew();
+            for (;;)
+            {
+                IntPtr front = ForegroundRoot();
+                VerifiedBoundWindow verified;
+                string actualApp;
+                string actualProc;
+                string actualTitle;
+                string reason;
+                bool matched = WindowMatchesExpected(binding, front, true, expectedCreationTime,
+                    out verified, out actualApp, out actualProc, out actualTitle, out reason);
+                if (matched && (expectedRoot == IntPtr.Zero || verified.Root == expectedRoot))
+                {
+                    return verified;
+                }
+                if (reason == "secure_desktop" || reason == "locked" || clock.ElapsedMilliseconds >= waitMs)
+                {
+                    VerifiedBoundWindow checkedWin = RequireExpectedWindow(binding, front, true, expectedCreationTime, "foreground");
+                    if (expectedRoot != IntPtr.Zero && checkedWin.Root != expectedRoot)
+                    {
+                        Dictionary<string, object> detail = new Dictionary<string, object>();
+                        detail["reason"] = "target_window_not_foreground";
+                        detail["expectedApp"] = binding.App;
+                        detail["expectedProcessName"] = binding.ProcessName;
+                        throw new OpException("UNEXPECTED_WINDOW",
+                            "the target window did not come to the foreground before typing", detail);
+                    }
+                    return checkedWin;
+                }
+                Thread.Sleep(25);
+            }
+        }
+
         private static Dictionary<string, object> OpType(Dictionary<string, object> request)
         {
             string text = GetString(request, "text") ?? "";
+            if (request.ContainsKey("target") && !(request["target"] is Dictionary<string, object>))
+            {
+                throw new OpException("INVALID_INPUT", "type target must be an object");
+            }
             Dictionary<string, object> target = GetMap(request, "target");
+            ExpectedWindowBinding? expectedBinding = ParseExpectedWindow(request);
+            if (expectedBinding.HasValue)
+            {
+                // Verify desktop/UAC/lock state BEFORE any target resolution or activation side effects (M2).
+                string preSafetyReason;
+                if (!CheckBoundDesktopSafety(out preSafetyReason))
+                {
+                    if (preSafetyReason == "locked" || preSafetyReason == "lock_probe_failed")
+                    {
+                        throw new OpException("DESK_UNAVAILABLE",
+                            "the screen is locked or lock state could not be verified; refusing to type",
+                            Detail("reason", preSafetyReason));
+                    }
+                    throw new OpException("UNEXPECTED_WINDOW",
+                        "a UAC prompt or secure desktop is active or could not be ruled out; refusing to type",
+                        Detail("reason", preSafetyReason));
+                }
+                // Never allow Resolve(window) to call BringToFront on an app that fails expectedWindow.
+                if (target != null && GetString(target, "by") == "window")
+                {
+                    string targetApp = (GetString(target, "app") ?? "").Trim();
+                    string bareTarget = AppName(targetApp);
+                    string bareExpectedApp = AppName(expectedBinding.Value.App);
+                    string bareExpectedProc = AppName(expectedBinding.Value.ProcessName);
+                    if (bareTarget.Length == 0
+                        || (!string.Equals(bareTarget, bareExpectedApp, StringComparison.OrdinalIgnoreCase)
+                            && !string.Equals(bareTarget, bareExpectedProc, StringComparison.OrdinalIgnoreCase)))
+                    {
+                        throw new OpException("UNEXPECTED_WINDOW",
+                            "window target (" + Clip(targetApp, 80) + ") does not match expectedWindow (" + Clip(expectedBinding.Value.App, 80) + ")",
+                            Detail("reason", "target_app_mismatch"));
+                    }
+                }
+            }
             uint targetPid = 0;
+            IntPtr targetRoot = IntPtr.Zero;
+            long targetCreationTime = 0;
+            AutomationElement targetedElement = null;
             if (target != null)
             {
-                TargetPoint point = Resolve(target);
+                TargetPoint point = Resolve(target, expectedBinding);
                 RequireDrivableAt(point);
-                if (appScope != null)
+                targetedElement = point.Element;
+                Native.POINT at;
+                at.X = point.X;
+                at.Y = point.Y;
+                IntPtr resolvedHwnd = point.Window != IntPtr.Zero ? point.Window : Native.WindowFromPoint(at);
+                if (resolvedHwnd != IntPtr.Zero)
                 {
-                    Native.POINT at;
-                    at.X = point.X;
-                    at.Y = point.Y;
-                    targetPid = point.Window != IntPtr.Zero ? RootPid(point.Window) : RootPid(Native.WindowFromPoint(at));
+                    IntPtr root = Native.GetAncestor(resolvedHwnd, Native.GA_ROOT);
+                    targetRoot = root != IntPtr.Zero ? root : resolvedHwnd;
+                }
+                if (expectedBinding.HasValue)
+                {
+                    VerifiedBoundWindow verifiedTarget = RequireExpectedWindow(expectedBinding.Value, targetRoot, false, 0, "target");
+                    targetRoot = verifiedTarget.Root;
+                    targetPid = verifiedTarget.Pid;
+                    targetCreationTime = verifiedTarget.CreationTime;
+                    if (point.Element != null)
+                    {
+                        try
+                        {
+                            int elemPid = point.Element.Current.ProcessId;
+                            if (elemPid <= 0 || (uint)elemPid != verifiedTarget.Pid)
+                            {
+                                throw new OpException("UNEXPECTED_WINDOW",
+                                    "target element process does not match expectedWindow",
+                                    Detail("reason", "element_process_mismatch"));
+                            }
+                            // M1: Derive the UIA element's LIVE owning top-level HWND before SetFocus.
+                            IntPtr liveElementRoot = LiveElementRootHwnd(point.Element);
+                            if (liveElementRoot == IntPtr.Zero)
+                            {
+                                throw new OpException("UNEXPECTED_WINDOW",
+                                    "target element live owning window could not be verified",
+                                    Detail("reason", "element_window_unverifiable"));
+                            }
+                            VerifiedBoundWindow liveElemWin = RequireExpectedWindow(
+                                expectedBinding.Value, liveElementRoot, false, targetCreationTime, "target");
+                            if (liveElemWin.Root != targetRoot || liveElemWin.Pid != verifiedTarget.Pid)
+                            {
+                                throw new OpException("UNEXPECTED_WINDOW",
+                                    "target element live owning window does not match verified expectedWindow",
+                                    Detail("reason", "element_window_mismatch"));
+                            }
+                        }
+                        catch (OpException)
+                        {
+                            throw;
+                        }
+                        catch (Exception)
+                        {
+                            throw new OpException("UNEXPECTED_WINDOW",
+                                "target element identity could not be verified against expectedWindow",
+                                Detail("reason", "element_unverifiable"));
+                        }
+                    }
+                }
+                else if (appScope != null)
+                {
+                    targetPid = targetRoot != IntPtr.Zero ? RootPid(targetRoot) : 0;
                 }
                 bool focused = false;
                 if (point.Element != null)
@@ -3921,18 +5192,72 @@ namespace VibeDeskWindows
                     RequireScopeAt(point.X, point.Y);
                     MovePointer(point.X, point.Y);
                     RequirePointerInScope(point.X, point.Y);
+                    if (expectedBinding.HasValue)
+                    {
+                        // Verify live cursor position, recipient window/child PID, and absence of foreign capture.
+                        Native.POINT cursor;
+                        if (!Native.GetCursorPos(out cursor) || cursor.X != point.X || cursor.Y != point.Y)
+                        {
+                            throw new OpException("UNEXPECTED_WINDOW",
+                                "pointer did not reach verified target before bound click",
+                                Detail("reason", "cursor_mismatch"));
+                        }
+                        IntPtr hit = Native.WindowFromPoint(cursor);
+                        uint hitPid;
+                        Native.GetWindowThreadProcessId(hit, out hitPid);
+                        VerifiedBoundWindow liveHit = RequireExpectedWindow(expectedBinding.Value, hit, false, targetCreationTime, "target");
+                        if (liveHit.Root != targetRoot || hitPid != liveHit.Pid)
+                        {
+                            throw new OpException("UNEXPECTED_WINDOW",
+                                "window under pointer does not match expectedWindow before bound click",
+                                Detail("reason", "pointer_window_mismatch"));
+                        }
+                        Native.GUITHREADINFO capInfo = new Native.GUITHREADINFO();
+                        capInfo.cbSize = Marshal.SizeOf(typeof(Native.GUITHREADINFO));
+                        if (!Native.GetGUIThreadInfo(0, ref capInfo))
+                        {
+                            throw new OpException("UNEXPECTED_WINDOW",
+                                "live mouse capture state could not be verified; refusing bound click",
+                                Detail("reason", "capture_unverifiable"));
+                        }
+                        if (capInfo.hwndCapture != IntPtr.Zero)
+                        {
+                            IntPtr capRoot = Native.GetAncestor(capInfo.hwndCapture, Native.GA_ROOT);
+                            uint capPid;
+                            Native.GetWindowThreadProcessId(capInfo.hwndCapture, out capPid);
+                            if (capRoot == IntPtr.Zero || capRoot != targetRoot || capPid == 0 || capPid != liveHit.Pid)
+                            {
+                                throw new OpException("UNEXPECTED_WINDOW",
+                                    "another window holds mouse capture; refusing bound click",
+                                    Detail("reason", "mouse_capture"));
+                            }
+                        }
+                    }
                     List<Native.INPUT> click = new List<Native.INPUT>();
                     click.Add(Mouse(Native.MOUSEEVENTF_LEFTDOWN, 0));
                     click.Add(Mouse(Native.MOUSEEVENTF_LEFTUP, 0));
-                    Send(click);
+                    Send(click, expectedBinding.HasValue);
                 }
             }
             // With an app scope the keystrokes go only to the approved app in
             // front, and stop when that app changes (BOFF-18648). After a
             // click the focus may take a moment to move.
             uint typingPid = RequireFrontInScope(target != null ? ScopeFocusWaitMs : 0, targetPid);
+            VerifiedBoundWindow boundWin = new VerifiedBoundWindow();
+            if (expectedBinding.HasValue)
+            {
+                boundWin = WaitForExpectedForeground(expectedBinding.Value, target != null ? ScopeFocusWaitMs : 0, targetRoot, targetCreationTime);
+                // M1: Confirm the targeted UIA control itself (not a sibling control) received focus.
+                if (targetedElement != null && !FocusedElementMatchesTarget(targetedElement, boundWin.Pid))
+                {
+                    throw new OpException("UNEXPECTED_WINDOW",
+                        "targeted control did not receive focus before bound typing",
+                        Detail("reason", "focused_element_mismatch"));
+                }
+            }
             RequireNoHeldModifier();
-            int chunk = appScope != null ? ScopedTypeChunk : TypeChunk;
+            // For bound typing, verify foreground + focus + process identity before every single keystroke.
+            int chunk = expectedBinding.HasValue ? 1 : (appScope != null ? ScopedTypeChunk : TypeChunk);
             // The keystrokes go to the window in front, whatever was focused.
             RequireDrivable(Native.GetForegroundWindow());
             List<Native.INPUT> inputs = new List<Native.INPUT>();
@@ -3956,15 +5281,52 @@ namespace VibeDeskWindows
                 if (inputs.Count >= chunk * 2)
                 {
                     RequireSameFront(typingPid);
+                    if (expectedBinding.HasValue)
+                    {
+                        VerifiedBoundWindow live = RequireExpectedWindow(
+                            expectedBinding.Value, ForegroundRoot(), true, boundWin.CreationTime, "foreground");
+                        if (live.Root != boundWin.Root || live.Pid != boundWin.Pid)
+                        {
+                            throw new OpException("UNEXPECTED_WINDOW",
+                                "foreground window changed while typing; stopped",
+                                Detail("expectedApp", expectedBinding.Value.App));
+                        }
+                        if (targetedElement != null && !FocusedElementMatchesTarget(targetedElement, boundWin.Pid))
+                        {
+                            throw new OpException("UNEXPECTED_WINDOW",
+                                "focused control changed while typing; stopped",
+                                Detail("reason", "focused_element_mismatch"));
+                        }
+                    }
                     RequireNoHeldModifier();
-                    Send(inputs);
+                    Send(inputs, expectedBinding.HasValue);
                     inputs.Clear();
-                    Thread.Sleep(5); // let the application drain its queue
+                    if (!expectedBinding.HasValue)
+                    {
+                        Thread.Sleep(5); // let the application drain its queue
+                    }
                 }
             }
             RequireSameFront(typingPid);
+            if (expectedBinding.HasValue)
+            {
+                VerifiedBoundWindow live = RequireExpectedWindow(
+                    expectedBinding.Value, ForegroundRoot(), true, boundWin.CreationTime, "foreground");
+                if (live.Root != boundWin.Root || live.Pid != boundWin.Pid)
+                {
+                    throw new OpException("UNEXPECTED_WINDOW",
+                        "foreground window changed before typing completed; stopped",
+                        Detail("expectedApp", expectedBinding.Value.App));
+                }
+                if (targetedElement != null && !FocusedElementMatchesTarget(targetedElement, boundWin.Pid))
+                {
+                    throw new OpException("UNEXPECTED_WINDOW",
+                        "focused control changed before typing completed; stopped",
+                        Detail("reason", "focused_element_mismatch"));
+                }
+            }
             RequireNoHeldModifier();
-            Send(inputs);
+            Send(inputs, expectedBinding.HasValue);
             return new Dictionary<string, object>();
         }
 
@@ -4978,6 +6340,85 @@ namespace VibeDeskWindows
             return entry;
         }
 
+        /// <summary>Owning top-level window metadata for DeskMatch.window (P2-17c / BOFF-19528).</summary>
+        private static Dictionary<string, object> MatchWindowOf(IntPtr hwnd, AutomationElement element)
+        {
+            IntPtr root = hwnd;
+            if (root == IntPtr.Zero && element != null)
+            {
+                try
+                {
+                    int native = element.Current.NativeWindowHandle;
+                    if (native != 0)
+                    {
+                        root = new IntPtr(native);
+                    }
+                }
+                catch (Exception)
+                {
+                    // Element handle unavailable; fall back to process id below.
+                }
+            }
+            if (root != IntPtr.Zero)
+            {
+                IntPtr ancestor = Native.GetAncestor(root, Native.GA_ROOT);
+                if (ancestor != IntPtr.Zero)
+                {
+                    root = ancestor;
+                }
+            }
+            uint pid = 0;
+            if (root != IntPtr.Zero)
+            {
+                Native.GetWindowThreadProcessId(root, out pid);
+            }
+            if (pid == 0 && element != null)
+            {
+                try
+                {
+                    int elementPid = element.Current.ProcessId;
+                    if (elementPid > 0)
+                    {
+                        pid = (uint)elementPid;
+                    }
+                }
+                catch (Exception)
+                {
+                    // Element gone
+                }
+            }
+            if (pid == 0 || pid == ownPid)
+            {
+                return null;
+            }
+            string processName = SanitizeDisplay(ProcessNameOfPid(pid), MaxBindingTitle);
+            string verifiedExe = VerifiedExeName(pid);
+            string app = verifiedExe != null ? SanitizeDisplay(verifiedExe, MaxBindingTitle) : "";
+            string exactTitle;
+            string title = (root != IntPtr.Zero && TryReadExactWindowTitle(root, out exactTitle) && !HasUnsafeDisplayChars(exactTitle))
+                ? exactTitle
+                : "";
+            string className = root != IntPtr.Zero ? SanitizeDisplay(WindowClass(root), MaxSelectorString) : "";
+            Dictionary<string, object> win = new Dictionary<string, object>();
+            if (app.Length > 0)
+            {
+                win["app"] = app;
+            }
+            if (title.Length > 0)
+            {
+                win["title"] = title;
+            }
+            if (processName.Length > 0)
+            {
+                win["processName"] = processName;
+            }
+            if (className.Length > 0)
+            {
+                win["className"] = className;
+            }
+            return win.Count > 0 ? win : null;
+        }
+
         /// <summary>A DeskMatch for an element. `reference` null: no ref (a candidate).</summary>
         private static Dictionary<string, object> MatchOf(RefEntry entry, string reference, bool withSelector)
         {
@@ -4995,6 +6436,11 @@ namespace VibeDeskWindows
                 {
                     match["selector"] = selector;
                 }
+            }
+            Dictionary<string, object> win = MatchWindowOf(entry.Window, element);
+            if (win != null)
+            {
+                match["window"] = win;
             }
             return match;
         }
@@ -6445,6 +7891,7 @@ namespace VibeDeskWindows
                     continue;
                 }
                 // Depth-first, in tree order, with an explicit stack.
+                Dictionary<string, object> rootWindow = MatchWindowOf(root.Window, cachedRoot);
                 Stack<KeyValuePair<AutomationElement, KeyValuePair<int, string>>> stack =
                     new Stack<KeyValuePair<AutomationElement, KeyValuePair<int, string>>>();
                 stack.Push(new KeyValuePair<AutomationElement, KeyValuePair<int, string>>(cachedRoot, new KeyValuePair<int, string>(0, null)));
@@ -6485,6 +7932,10 @@ namespace VibeDeskWindows
                     try
                     {
                         FillMatch(node, element, CachedControlType(element));
+                        if (rootWindow != null)
+                        {
+                            node["window"] = rootWindow;
+                        }
                         if (wanted != null)
                         {
                             node["attributes"] = AttributesOf(element, wanted);
@@ -6722,6 +8173,1621 @@ namespace VibeDeskWindows
         }
     }
 
+    /// <summary>
+    /// Dedicated STA message-pump thread for low-level input hooks (UserInput,
+    /// RecordInput, PickPoint). Isolated from StewardControls overlay UI so
+    /// WinForms painting or tray creation never stalls Windows low-level hook
+    /// deadlines (BOFF-19528).
+    /// </summary>
+    internal static class InputHooks
+    {
+        private static Thread thread;
+        private static HookWindow window;
+        private static readonly ManualResetEvent started = new ManualResetEvent(false);
+        private static readonly ManualResetEvent stopped = new ManualResetEvent(false);
+        private static int revocationEpoch;
+
+        /// <summary>Monotonic epoch bumped on every local EmergencyStop so pending starts cannot arm afterwards.</summary>
+        public static int RevocationEpoch
+        {
+            get { return Volatile.Read(ref revocationEpoch); }
+        }
+
+        private sealed class HookWindow : Form
+        {
+            public HookWindow()
+            {
+                ShowInTaskbar = false;
+                FormBorderStyle = FormBorderStyle.None;
+                Opacity = 0;
+            }
+
+            protected override void SetVisibleCore(bool value)
+            {
+                base.SetVisibleCore(false);
+            }
+        }
+
+        public static void Start()
+        {
+            thread = new Thread(Loop);
+            thread.IsBackground = true;
+            thread.Name = "desk-input-hooks";
+            thread.SetApartmentState(ApartmentState.STA);
+            thread.Start();
+            started.WaitOne(5000);
+        }
+
+        public static void Stop()
+        {
+            VibeDeskWindows.RecordInput.RevokeNow();
+            PickPoint.RevokeNow();
+            HookWindow current = window;
+            if (current != null && current.IsHandleCreated && !current.IsDisposed)
+            {
+                try
+                {
+                    current.BeginInvoke((MethodInvoker)delegate
+                    {
+                        PickPoint.ForceUnhookAll();
+                        bool unused;
+                        VibeDeskWindows.RecordInput.StopOnHookThread(0, out unused);
+                        UserInput.Watch(false);
+                        Application.ExitThread();
+                    });
+                    if (!stopped.WaitOne(500))
+                    {
+                        Helper.Emit("notice", "message", "input hook pump did not exit within 500ms; process termination will release hooks");
+                    }
+                }
+                catch (Exception)
+                {
+                    // thread already exited
+                }
+            }
+            VibeDeskWindows.RecordInput.Shutdown();
+        }
+
+        /// <summary>Local safety interlock: bump revocation epoch, synchronously revoke capture/picking, then unhook on hook STA. Returns the new epoch.</summary>
+        public static int EmergencyStop()
+        {
+            int newEpoch = Interlocked.Increment(ref revocationEpoch);
+            VibeDeskWindows.RecordInput.RevokeNow();
+            PickPoint.RevokeNow();
+            HookWindow current = window;
+            if (current == null || !current.IsHandleCreated || current.IsDisposed)
+            {
+                return newEpoch;
+            }
+            try
+            {
+                current.BeginInvoke((MethodInvoker)delegate
+                {
+                    PickPoint.Cancel(0);
+                    bool unused;
+                    VibeDeskWindows.RecordInput.StopOnHookThread(0, out unused);
+                });
+            }
+            catch (Exception)
+            {
+                // already exiting
+            }
+            return newEpoch;
+        }
+
+        public static void WatchInput(bool on)
+        {
+            HookWindow current = window;
+            if (current == null || !current.IsHandleCreated || current.IsDisposed)
+            {
+                throw new OpException("DESK_OFFLINE", "the input hook pump is not running");
+            }
+            string failure = null;
+            current.Invoke((MethodInvoker)delegate { failure = UserInput.Watch(on); });
+            if (failure != null)
+            {
+                throw new OpException("DESK_OFFLINE", failure);
+            }
+        }
+
+        public static void RecordInputStart(int generation, int expectedEpoch)
+        {
+            HookWindow current = window;
+            if (current == null || !current.IsHandleCreated || current.IsDisposed)
+            {
+                throw new OpException("DESK_OFFLINE", "the input hook pump is not running");
+            }
+            string failure = null;
+            current.Invoke((MethodInvoker)delegate { failure = VibeDeskWindows.RecordInput.StartOnHookThread(generation, expectedEpoch); });
+            if (failure != null)
+            {
+                throw new OpException("DESK_OFFLINE", failure);
+            }
+        }
+
+        public static bool RecordInputStop(int generation, out bool disarmed)
+        {
+            disarmed = false;
+            HookWindow current = window;
+            if (current == null || !current.IsHandleCreated || current.IsDisposed)
+            {
+                disarmed = VibeDeskWindows.RecordInput.RevokeGenerationIfMatching(generation);
+                return VibeDeskWindows.RecordInput.IsRecordingActive;
+            }
+            bool localDisarmed = false;
+            bool stillRecording = false;
+            current.Invoke((MethodInvoker)delegate
+            {
+                stillRecording = VibeDeskWindows.RecordInput.StopOnHookThread(generation, out localDisarmed);
+            });
+            disarmed = localDisarmed;
+            return stillRecording;
+        }
+
+        public static void StartPick(object requestId, int pickToken, int timeoutMs, long deadlineTick, int expectedEpoch)
+        {
+            HookWindow current = window;
+            if (current == null || !current.IsHandleCreated || current.IsDisposed)
+            {
+                throw new OpException("DESK_OFFLINE", "the input hook pump is not running");
+            }
+            string failure = null;
+            current.Invoke((MethodInvoker)delegate { failure = PickPoint.Start(requestId, pickToken, timeoutMs, deadlineTick, expectedEpoch); });
+            if (failure != null)
+            {
+                throw new OpException("DESK_OFFLINE", failure);
+            }
+        }
+
+        public static void CancelPick(int pickToken)
+        {
+            HookWindow current = window;
+            if (current == null || !current.IsHandleCreated || current.IsDisposed)
+            {
+                PickPoint.RevokeNow();
+                return;
+            }
+            try
+            {
+                current.Invoke((MethodInvoker)delegate { PickPoint.Cancel(pickToken); });
+            }
+            catch (Exception)
+            {
+                PickPoint.RevokeNow();
+            }
+        }
+
+        private static void Loop()
+        {
+            try
+            {
+                window = new HookWindow();
+                IntPtr handle = window.Handle;
+                GC.KeepAlive(handle);
+                started.Set();
+                Application.Run();
+            }
+            catch (Exception ex)
+            {
+                started.Set();
+                Helper.Emit("notice", "message", "the input hook pump could not start: " + ex.Message);
+            }
+            finally
+            {
+                if (window != null)
+                {
+                    try { window.Dispose(); } catch (Exception) { }
+                    window = null;
+                }
+                stopped.Set();
+            }
+        }
+    }
+
+    /// <summary>
+    /// Detailed local user input recorder (BOFF-19528): pointer clicks,
+    /// logical keys/shortcuts, typed text with authoritative event-time
+    /// corroborated UIA/Win32 password classification, and foreground window
+    /// changes. Injected/synthetic input (LLMHF_INJECTED / LLKHF_INJECTED /
+    /// LOWER_IL) is always ignored. Raw text never crosses IPC unless
+    /// affirmatively classified "plain".
+    /// </summary>
+    internal static class RecordInput
+    {
+        private const int MaxQueueSize = 256;
+        private const int UiaClassifyTimeoutMs = 150;
+        private const int MaxUiaProbes = 2;
+        private const int OverflowNoticeEveryMs = 5000;
+
+        private sealed class WorkItem
+        {
+            public int Generation;
+            public int Epoch;
+            public string Kind;
+            public int X;
+            public int Y;
+            public string Button;
+            public string[] Keys;
+            public bool IsStructuralKey;
+            public string Text;
+            public IntPtr WindowHandle;
+            public IntPtr EventFrontRoot;
+            public uint EventFrontPid;
+            public IntPtr EventFocusHwnd;
+            public uint EventFocusPid;
+            public bool EventEsPassword;
+            public bool EventIsStandardEdit;
+            public int FocusGeneration;
+            public string At;
+        }
+
+        private static readonly Native.LowLevelHookProc mouseProc = MouseProc;
+        private static readonly Native.LowLevelHookProc keyProc = KeyProc;
+        private static readonly Native.WinEventDelegate fgProc = OnForegroundEvent;
+        private static readonly Native.WinEventDelegate focusProc = OnFocusEvent;
+
+        private static IntPtr mouseHook = IntPtr.Zero;
+        private static IntPtr keyHook = IntPtr.Zero;
+        private static IntPtr fgHook = IntPtr.Zero;
+        private static IntPtr focusHook = IntPtr.Zero;
+        private static volatile bool active;
+        private static volatile bool shutdown;
+        private static volatile int currentGeneration;
+        private static volatile int currentEpoch;
+        private static int highestGeneration;
+        private static int killedGeneration;
+        private static int focusGeneration;
+        private static int activeUiaProbes;
+        private static int lastOverflowNoticeTick;
+        private static bool reportedOverflow;
+
+        private static readonly object stateLock = new object();
+        private static readonly object queueLock = new object();
+        private static readonly Queue<WorkItem> queue = new Queue<WorkItem>();
+        private static readonly AutoResetEvent queueSignal = new AutoResetEvent(false);
+        private static Thread workerThread;
+        private static IntPtr lastFgHwnd = IntPtr.Zero;
+        private static string lastFgTitle = "";
+
+        /// <summary>Synchronously revoke active capture from any thread (local kill interlock).</summary>
+        public static void RevokeNow()
+        {
+            lock (stateLock)
+            {
+                int floor = Math.Max(currentGeneration, highestGeneration);
+                if (floor > killedGeneration)
+                {
+                    killedGeneration = floor;
+                }
+                active = false;
+                currentGeneration = 0;
+            }
+            ClearQueue();
+        }
+
+        public static bool IsRecordingActive
+        {
+            get { return active && currentGeneration > 0; }
+        }
+
+        public static bool IsActiveFor(int generation, int epoch)
+        {
+            return active && !shutdown && generation > 0 && currentGeneration == generation && currentEpoch == epoch;
+        }
+
+        public static bool CanAcceptGeneration(int generation)
+        {
+            lock (stateLock)
+            {
+                return !shutdown && generation > 0 && generation > highestGeneration && generation > killedGeneration;
+            }
+        }
+
+        public static bool RevokeGenerationIfMatching(int generation)
+        {
+            lock (stateLock)
+            {
+                if (!active || (generation > 0 && currentGeneration != generation))
+                {
+                    return false;
+                }
+                active = false;
+                currentGeneration = 0;
+            }
+            ClearQueue();
+            return true;
+        }
+
+        public static void Shutdown()
+        {
+            RevokeNow();
+            shutdown = true;
+            queueSignal.Set();
+            Thread w;
+            lock (queueLock)
+            {
+                w = workerThread;
+            }
+            if (w != null && w.IsAlive)
+            {
+                w.Join(300);
+            }
+        }
+
+        private static void EnsureWorker()
+        {
+            lock (queueLock)
+            {
+                if (shutdown || (workerThread != null && workerThread.IsAlive))
+                {
+                    return;
+                }
+                workerThread = new Thread(WorkerLoop);
+                workerThread.IsBackground = true;
+                workerThread.Name = "record-input-worker";
+                workerThread.SetApartmentState(ApartmentState.MTA);
+                workerThread.Start();
+            }
+        }
+
+        private static void Enqueue(WorkItem item)
+        {
+            if (!active || shutdown || item.Generation != currentGeneration)
+            {
+                return;
+            }
+            bool overflow = false;
+            lock (queueLock)
+            {
+                if (queue.Count >= MaxQueueSize)
+                {
+                    queue.Dequeue();
+                    overflow = true;
+                }
+                queue.Enqueue(item);
+            }
+            queueSignal.Set();
+            if (overflow)
+            {
+                int now = Environment.TickCount;
+                if (!reportedOverflow || unchecked(now - lastOverflowNoticeTick) >= OverflowNoticeEveryMs)
+                {
+                    reportedOverflow = true;
+                    lastOverflowNoticeTick = now;
+                    ThreadPool.QueueUserWorkItem(delegate
+                    {
+                        Helper.Emit("notice", "message", "recording input queue overflowed; some local input events were dropped");
+                    });
+                }
+            }
+        }
+
+        private static void ClearQueue()
+        {
+            lock (queueLock)
+            {
+                queue.Clear();
+            }
+            lastFgHwnd = IntPtr.Zero;
+            lastFgTitle = "";
+        }
+
+        private static void UnhookAllOnHookThread()
+        {
+            if (mouseHook != IntPtr.Zero)
+            {
+                if (!Native.UnhookWindowsHookEx(mouseHook))
+                {
+                    Helper.Emit("notice", "message", "failed to unhook recorder mouse hook (error " + Marshal.GetLastWin32Error() + ")");
+                }
+                mouseHook = IntPtr.Zero;
+            }
+            if (keyHook != IntPtr.Zero)
+            {
+                if (!Native.UnhookWindowsHookEx(keyHook))
+                {
+                    Helper.Emit("notice", "message", "failed to unhook recorder keyboard hook (error " + Marshal.GetLastWin32Error() + ")");
+                }
+                keyHook = IntPtr.Zero;
+            }
+            if (fgHook != IntPtr.Zero)
+            {
+                Native.UnhookWinEvent(fgHook);
+                fgHook = IntPtr.Zero;
+            }
+            if (focusHook != IntPtr.Zero)
+            {
+                Native.UnhookWinEvent(focusHook);
+                focusHook = IntPtr.Zero;
+            }
+            ClearQueue();
+        }
+
+        /// <summary>
+        /// Stops recording when `generation == 0` (internal emergency teardown) or
+        /// when `generation == currentGeneration` (exact match). Returns whether
+        /// recording is STILL active (true only if a different generation remains armed).
+        /// </summary>
+        public static bool StopOnHookThread(int generation, out bool disarmed)
+        {
+            bool shouldStop;
+            bool stillRecording;
+            lock (stateLock)
+            {
+                if (generation > 0 && currentGeneration != generation)
+                {
+                    disarmed = false;
+                    return active && currentGeneration > 0;
+                }
+                shouldStop = active || currentGeneration != 0 || mouseHook != IntPtr.Zero || keyHook != IntPtr.Zero
+                    || fgHook != IntPtr.Zero || focusHook != IntPtr.Zero;
+                active = false;
+                currentGeneration = 0;
+                stillRecording = false;
+            }
+            UnhookAllOnHookThread();
+            disarmed = shouldStop;
+            return stillRecording;
+        }
+
+        public static string StartOnHookThread(int generation, int expectedEpoch)
+        {
+            if (generation <= 0)
+            {
+                return "record_start requires a positive generation";
+            }
+            lock (stateLock)
+            {
+                if (shutdown)
+                {
+                    return "the Windows desk helper is shutting down";
+                }
+                if (InputHooks.RevocationEpoch != expectedEpoch)
+                {
+                    return "recording stopped by local kill before hooks armed";
+                }
+                if (generation <= highestGeneration || generation <= killedGeneration)
+                {
+                    return "stale or locally stopped recording generation";
+                }
+                highestGeneration = generation;
+                currentGeneration = generation;
+                currentEpoch = expectedEpoch;
+                active = false;
+            }
+            EnsureWorker();
+            ClearQueue();
+            IntPtr module = Native.GetModuleHandleW(null);
+            bool unusedDisarmed;
+            if (mouseHook == IntPtr.Zero)
+            {
+                mouseHook = Native.SetWindowsHookExW(Native.WH_MOUSE_LL, mouseProc, module, 0);
+                if (mouseHook == IntPtr.Zero)
+                {
+                    int err = Marshal.GetLastWin32Error();
+                    StopOnHookThread(0, out unusedDisarmed);
+                    return "cannot install recorder mouse hook (error " + err + ")";
+                }
+            }
+            if (keyHook == IntPtr.Zero)
+            {
+                keyHook = Native.SetWindowsHookExW(Native.WH_KEYBOARD_LL, keyProc, module, 0);
+                if (keyHook == IntPtr.Zero)
+                {
+                    int err = Marshal.GetLastWin32Error();
+                    StopOnHookThread(0, out unusedDisarmed);
+                    return "cannot install recorder keyboard hook (error " + err + ")";
+                }
+            }
+            if (fgHook == IntPtr.Zero)
+            {
+                fgHook = Native.SetWinEventHook(
+                    Native.EVENT_SYSTEM_FOREGROUND,
+                    Native.EVENT_SYSTEM_FOREGROUND,
+                    IntPtr.Zero,
+                    fgProc,
+                    0,
+                    0,
+                    Native.WINEVENT_OUTOFCONTEXT | Native.WINEVENT_SKIPOWNPROCESS);
+                if (fgHook == IntPtr.Zero)
+                {
+                    int err = Marshal.GetLastWin32Error();
+                    StopOnHookThread(0, out unusedDisarmed);
+                    return "cannot install foreground window hook (error " + err + ")";
+                }
+            }
+            if (focusHook == IntPtr.Zero)
+            {
+                focusHook = Native.SetWinEventHook(
+                    Native.EVENT_OBJECT_FOCUS,
+                    Native.EVENT_OBJECT_FOCUS,
+                    IntPtr.Zero,
+                    focusProc,
+                    0,
+                    0,
+                    Native.WINEVENT_OUTOFCONTEXT | Native.WINEVENT_SKIPOWNPROCESS);
+                if (focusHook == IntPtr.Zero)
+                {
+                    int err = Marshal.GetLastWin32Error();
+                    StopOnHookThread(0, out unusedDisarmed);
+                    return "cannot install focus change hook (error " + err + ")";
+                }
+            }
+            lock (stateLock)
+            {
+                if (shutdown || !StewardControls.IsRunning || InputHooks.RevocationEpoch != expectedEpoch
+                    || currentGeneration != generation || generation <= killedGeneration)
+                {
+                    StopOnHookThread(0, out unusedDisarmed);
+                    return "recording stopped before hooks could arm";
+                }
+                active = true;
+            }
+            return null;
+        }
+
+        private static string NowIso()
+        {
+            return DateTime.UtcNow.ToString("yyyy-MM-ddTHH:mm:ss.fffZ", System.Globalization.CultureInfo.InvariantCulture);
+        }
+
+        private static IntPtr MouseProc(int code, IntPtr wParam, IntPtr lParam)
+        {
+            if (code >= 0 && active && !PickPoint.IsActive)
+            {
+                int msg = wParam.ToInt32();
+                string button = null;
+                if (msg == Native.WM_LBUTTONDOWN)
+                {
+                    button = "left";
+                }
+                else if (msg == Native.WM_RBUTTONDOWN)
+                {
+                    button = "right";
+                }
+                else if (msg == Native.WM_MBUTTONDOWN)
+                {
+                    button = "middle";
+                }
+                if (button != null)
+                {
+                    Native.MSLLHOOKSTRUCT info = (Native.MSLLHOOKSTRUCT)Marshal.PtrToStructure(lParam, typeof(Native.MSLLHOOKSTRUCT));
+                    if (!UserInput.MouseInjected(info.flags))
+                    {
+                        IntPtr hit = Native.WindowFromPoint(info.pt);
+                        uint hitPid = 0;
+                        if (hit != IntPtr.Zero)
+                        {
+                            IntPtr root = Native.GetAncestor(hit, Native.GA_ROOT);
+                            Native.GetWindowThreadProcessId(root == IntPtr.Zero ? hit : root, out hitPid);
+                        }
+                        if (!Helper.IsOwnPid(hitPid))
+                        {
+                            Rectangle screen = SystemInformation.VirtualScreen;
+                            WorkItem item = new WorkItem();
+                            item.Generation = currentGeneration;
+                            item.Epoch = currentEpoch;
+                            item.Kind = "pointer";
+                            item.X = info.pt.X - screen.Left;
+                            item.Y = info.pt.Y - screen.Top;
+                            item.Button = button;
+                            item.At = NowIso();
+                            Enqueue(item);
+                        }
+                    }
+                }
+            }
+            return Native.CallNextHookEx(IntPtr.Zero, code, wParam, lParam);
+        }
+
+        private static bool IsModifierVk(uint vk)
+        {
+            return vk == 0x10 || vk == 0x11 || vk == 0x12
+                || vk == 0x5B || vk == 0x5C
+                || (vk >= 0xA0 && vk <= 0xA5);
+        }
+
+        private static bool IsSafeStructuralKey(string special)
+        {
+            return special == "Enter" || special == "Tab" || special == "Escape"
+                || special == "Backspace" || special == "Delete"
+                || special == "ArrowUp" || special == "ArrowDown"
+                || special == "ArrowLeft" || special == "ArrowRight"
+                || special == "Home" || special == "End"
+                || special == "PageUp" || special == "PageDown";
+        }
+
+        private static string SpecialKeyName(uint vk)
+        {
+            switch (vk)
+            {
+                case 0x08: return "Backspace";
+                case 0x09: return "Tab";
+                case 0x0D: return "Enter";
+                case 0x13: return "Pause";
+                case 0x1B: return "Escape";
+                case 0x21: return "PageUp";
+                case 0x22: return "PageDown";
+                case 0x23: return "End";
+                case 0x24: return "Home";
+                case 0x25: return "ArrowLeft";
+                case 0x26: return "ArrowUp";
+                case 0x27: return "ArrowRight";
+                case 0x28: return "ArrowDown";
+                case 0x2C: return "PrintScreen";
+                case 0x2D: return "Insert";
+                case 0x2E: return "Delete";
+                case 0x5D: return "ContextMenu";
+                default:
+                    if (vk >= 0x70 && vk <= 0x87)
+                    {
+                        return "F" + (vk - 0x6F).ToString(System.Globalization.CultureInfo.InvariantCulture);
+                    }
+                    return null;
+            }
+        }
+
+        private static string LogicalKeyName(uint vk)
+        {
+            string special = SpecialKeyName(vk);
+            if (special != null)
+            {
+                return special;
+            }
+            if (vk == 0x20)
+            {
+                return "Space";
+            }
+            if (vk >= 0x41 && vk <= 0x5A)
+            {
+                return ((char)(vk + 32)).ToString();
+            }
+            if (vk >= 0x30 && vk <= 0x39)
+            {
+                return ((char)vk).ToString();
+            }
+            uint mapped = Native.MapVirtualKeyW(vk, 2) & 0xFFFF;
+            if (mapped >= 0x21 && mapped < 0x7F)
+            {
+                return ((char)mapped).ToString();
+            }
+            return null;
+        }
+
+        private static string TranslatePrintable(uint vk, uint scanCode, bool shift, bool altGr, uint frontThread)
+        {
+            byte[] keyState = new byte[256];
+            if (shift)
+            {
+                keyState[0x10] = 0x80;
+                keyState[0xA0] = 0x80;
+            }
+            if ((Native.GetKeyState(0x14) & 0x0001) != 0)
+            {
+                keyState[0x14] = 0x01;
+            }
+            if (altGr)
+            {
+                keyState[0x11] = 0x80;
+                keyState[0x12] = 0x80;
+                keyState[0xA5] = 0x80;
+            }
+            IntPtr hkl = Native.GetKeyboardLayout(frontThread);
+            StringBuilder buf = new StringBuilder(8);
+            // Bit 2 (0x4): do not mutate keyboard dead-key state (Win10 1607+).
+            int rc = Native.ToUnicodeEx(vk, scanCode, keyState, buf, buf.Capacity, 4, hkl);
+            if (rc <= 0)
+            {
+                return null;
+            }
+            string raw = buf.ToString(0, Math.Min(rc, buf.Length));
+            StringBuilder printable = new StringBuilder(raw.Length);
+            for (int i = 0; i < raw.Length; i++)
+            {
+                char ch = raw[i];
+                if (ch >= 0x20 && ch != 0x7F)
+                {
+                    printable.Append(ch);
+                }
+            }
+            return printable.Length > 0 ? printable.ToString() : null;
+        }
+
+        private static void CaptureEventFocus(WorkItem item, out uint frontThread)
+        {
+            frontThread = 0;
+            item.FocusGeneration = Volatile.Read(ref focusGeneration);
+            IntPtr front = Native.GetForegroundWindow();
+            if (front == IntPtr.Zero)
+            {
+                return;
+            }
+            IntPtr root = Native.GetAncestor(front, Native.GA_ROOT);
+            if (root == IntPtr.Zero)
+            {
+                root = front;
+            }
+            item.EventFrontRoot = root;
+            uint pid;
+            frontThread = Native.GetWindowThreadProcessId(root, out pid);
+            item.EventFrontPid = pid;
+            if (frontThread != 0)
+            {
+                Native.GUITHREADINFO gti = new Native.GUITHREADINFO();
+                gti.cbSize = Marshal.SizeOf(typeof(Native.GUITHREADINFO));
+                if (Native.GetGUIThreadInfo(frontThread, ref gti) && gti.hwndFocus != IntPtr.Zero)
+                {
+                    item.EventFocusHwnd = gti.hwndFocus;
+                    uint focusPid;
+                    Native.GetWindowThreadProcessId(gti.hwndFocus, out focusPid);
+                    item.EventFocusPid = focusPid;
+                    if ((Native.Style(gti.hwndFocus) & Native.ES_PASSWORD) != 0)
+                    {
+                        item.EventEsPassword = true;
+                    }
+                    string focusClass = Helper.ClassOfWindow(gti.hwndFocus);
+                    item.EventIsStandardEdit = string.Equals(focusClass, "Edit", StringComparison.OrdinalIgnoreCase)
+                        || focusClass.StartsWith("RichEdit", StringComparison.OrdinalIgnoreCase)
+                        || focusClass.IndexOf(".EDIT.", StringComparison.OrdinalIgnoreCase) >= 0;
+                }
+            }
+        }
+
+        private static IntPtr KeyProc(int code, IntPtr wParam, IntPtr lParam)
+        {
+            if (code >= 0 && active)
+            {
+                int msg = wParam.ToInt32();
+                if (msg == Native.WM_KEYDOWN || msg == Native.WM_SYSKEYDOWN)
+                {
+                    Native.KBDLLHOOKSTRUCT info = (Native.KBDLLHOOKSTRUCT)Marshal.PtrToStructure(lParam, typeof(Native.KBDLLHOOKSTRUCT));
+                    if (!UserInput.KeyInjected(info.flags)
+                        && !(PickPoint.IsActive && info.vkCode == 0x1B)
+                        && !IsModifierVk(info.vkCode))
+                    {
+                        bool ctrl = (Native.GetAsyncKeyState(0x11) & 0x8000) != 0;
+                        bool alt = (Native.GetAsyncKeyState(0x12) & 0x8000) != 0;
+                        bool shift = (Native.GetAsyncKeyState(0x10) & 0x8000) != 0;
+                        bool meta = (Native.GetAsyncKeyState(0x5B) & 0x8000) != 0
+                            || (Native.GetAsyncKeyState(0x5C) & 0x8000) != 0;
+                        bool lctrl = (Native.GetAsyncKeyState(0xA2) & 0x8000) != 0;
+                        bool ralt = (Native.GetAsyncKeyState(0xA5) & 0x8000) != 0;
+                        bool altGr = lctrl && ralt && !meta;
+                        string special = SpecialKeyName(info.vkCode);
+                        bool shortcut = (ctrl || alt || meta) && !altGr;
+
+                        WorkItem item = new WorkItem();
+                        item.Generation = currentGeneration;
+                        item.Epoch = currentEpoch;
+                        item.At = NowIso();
+                        uint frontThread;
+                        CaptureEventFocus(item, out frontThread);
+
+                        if (special != null || shortcut)
+                        {
+                            string keyName = special ?? LogicalKeyName(info.vkCode);
+                            if (keyName != null)
+                            {
+                                List<string> keys = new List<string>();
+                                if (ctrl) keys.Add("ctrl");
+                                if (alt) keys.Add("alt");
+                                if (shift) keys.Add("shift");
+                                if (meta) keys.Add("meta");
+                                keys.Add(keyName);
+                                item.Kind = "key";
+                                item.Keys = keys.ToArray();
+                                // M3: Exempt only an explicit set of UNMODIFIED structural keys from non-plain suppression
+                                // so modified chords like Shift+Insert or Ctrl+Insert cannot leak across password fields.
+                                item.IsStructuralKey = special != null && !ctrl && !alt && !shift && !meta && IsSafeStructuralKey(special);
+                                Enqueue(item);
+                            }
+                        }
+                        else
+                        {
+                            string text = TranslatePrintable(info.vkCode, info.scanCode, shift, altGr, frontThread);
+                            if (text != null)
+                            {
+                                item.Kind = "text";
+                                item.Text = text;
+                                Enqueue(item);
+                            }
+                        }
+                    }
+                }
+            }
+            return Native.CallNextHookEx(IntPtr.Zero, code, wParam, lParam);
+        }
+
+        private static void OnForegroundEvent(
+            IntPtr hWinEventHook, uint eventType, IntPtr hwnd,
+            int idObject, int idChild, uint dwEventThread, uint dwmsEventTime)
+        {
+            Interlocked.Increment(ref focusGeneration);
+            if (!active || idObject != 0 || idChild != 0 || hwnd == IntPtr.Zero)
+            {
+                return;
+            }
+            WorkItem item = new WorkItem();
+            item.Generation = currentGeneration;
+            item.Epoch = currentEpoch;
+            item.Kind = "window";
+            item.WindowHandle = hwnd;
+            item.At = NowIso();
+            Enqueue(item);
+        }
+
+        private static void OnFocusEvent(
+            IntPtr hWinEventHook, uint eventType, IntPtr hwnd,
+            int idObject, int idChild, uint dwEventThread, uint dwmsEventTime)
+        {
+            Interlocked.Increment(ref focusGeneration);
+        }
+
+        /// <summary>
+        /// Authoritative Windows password-field classification for recorded
+        /// text (BOFF-19528, DR10): ALWAYS returns "secret" when event-time
+        /// ES_PASSWORD or corroborated UIA IsPassword is true; returns "plain"
+        /// ONLY when event-time recipient identity (focus generation, root HWND,
+        /// focus HWND, PID) matches the corroborated UIA Edit/Document/ComboBox
+        /// with IsPassword == false within the bounded UIA timeout; otherwise
+        /// fails closed to "unknown".
+        /// </summary>
+        private static string ClassifyFocusedFieldSecret(WorkItem item)
+        {
+            try
+            {
+                if (item.EventEsPassword)
+                {
+                    return "secret";
+                }
+                if (!Helper.IsUserDesktopActive())
+                {
+                    return "unknown";
+                }
+                if (item.EventFrontRoot == IntPtr.Zero || item.EventFrontPid == 0
+                    || item.EventFocusHwnd == IntPtr.Zero || item.EventFocusPid == 0
+                    || !item.EventIsStandardEdit
+                    || Helper.IsOwnPid(item.EventFrontPid) || Helper.IsElevatedPid(item.EventFrontPid)
+                    || Helper.IsElevatedPid(item.EventFocusPid))
+                {
+                    return "unknown";
+                }
+                // Confirm focus did not shift between keystroke capture and classification.
+                if (Volatile.Read(ref focusGeneration) != item.FocusGeneration)
+                {
+                    return "unknown";
+                }
+                Native.GUITHREADINFO liveGti = new Native.GUITHREADINFO();
+                liveGti.cbSize = Marshal.SizeOf(typeof(Native.GUITHREADINFO));
+                if (!Native.GetGUIThreadInfo(0, ref liveGti) || liveGti.hwndFocus != item.EventFocusHwnd)
+                {
+                    return "unknown";
+                }
+                IntPtr liveActiveRoot = liveGti.hwndActive != IntPtr.Zero
+                    ? Native.GetAncestor(liveGti.hwndActive, Native.GA_ROOT)
+                    : IntPtr.Zero;
+                if (liveActiveRoot == IntPtr.Zero) liveActiveRoot = liveGti.hwndActive;
+                if (liveActiveRoot != item.EventFrontRoot)
+                {
+                    return "unknown";
+                }
+                if (!Helper.HasUia())
+                {
+                    return "unknown";
+                }
+                // Cap concurrent UIA probes so a hung UIA provider cannot pile up ThreadPool work.
+                if (Interlocked.Increment(ref activeUiaProbes) > MaxUiaProbes)
+                {
+                    Interlocked.Decrement(ref activeUiaProbes);
+                    return "unknown";
+                }
+                string uiaResult = "unknown";
+                ManualResetEvent done = new ManualResetEvent(false);
+                try
+                {
+                    ThreadPool.QueueUserWorkItem(delegate
+                    {
+                        try
+                        {
+                            AutomationElement focused = AutomationElement.FocusedElement;
+                            if (focused != null)
+                            {
+                                object isPassword = focused.GetCurrentPropertyValue(AutomationElement.IsPasswordProperty, true);
+                                if (isPassword is bool)
+                                {
+                                    if ((bool)isPassword)
+                                    {
+                                        uiaResult = "secret";
+                                    }
+                                    else
+                                    {
+                                        int uiaPid = focused.Current.ProcessId;
+                                        int uiaHwndInt = focused.Current.NativeWindowHandle;
+                                        // Require positive native HWND + PID corroboration (never default true on windowless host).
+                                        if (uiaPid > 0 && (uint)uiaPid == item.EventFocusPid && uiaHwndInt != 0)
+                                        {
+                                            IntPtr uiaHwnd = new IntPtr(uiaHwndInt);
+                                            IntPtr uiaRoot = Native.GetAncestor(uiaHwnd, Native.GA_ROOT);
+                                            if (uiaRoot == IntPtr.Zero) uiaRoot = uiaHwnd;
+                                            ControlType ct = focused.Current.ControlType;
+                                            if (uiaHwnd == item.EventFocusHwnd && uiaRoot == item.EventFrontRoot
+                                                && (ct == ControlType.Edit || ct == ControlType.Document || ct == ControlType.ComboBox))
+                                            {
+                                                uiaResult = "plain";
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        catch (Exception)
+                        {
+                            uiaResult = "unknown";
+                        }
+                        finally
+                        {
+                            Interlocked.Decrement(ref activeUiaProbes);
+                            try { done.Set(); } catch (ObjectDisposedException) { }
+                        }
+                    });
+                    if (!done.WaitOne(UiaClassifyTimeoutMs))
+                    {
+                        return "unknown";
+                    }
+                }
+                finally
+                {
+                    done.Close();
+                }
+                if (uiaResult == "secret")
+                {
+                    return "secret";
+                }
+                // Re-verify live focus HWND, root, ES_PASSWORD, PID, and focusGeneration after UIA returned before trusting "plain".
+                if (uiaResult == "plain" && Volatile.Read(ref focusGeneration) == item.FocusGeneration)
+                {
+                    if (!Native.IsWindow(item.EventFocusHwnd))
+                    {
+                        return "unknown";
+                    }
+                    if ((Native.Style(item.EventFocusHwnd) & Native.ES_PASSWORD) != 0)
+                    {
+                        return "secret";
+                    }
+                    Native.GUITHREADINFO afterGti = new Native.GUITHREADINFO();
+                    afterGti.cbSize = Marshal.SizeOf(typeof(Native.GUITHREADINFO));
+                    if (Native.GetGUIThreadInfo(0, ref afterGti) && afterGti.hwndFocus == item.EventFocusHwnd)
+                    {
+                        uint afterFocusPid;
+                        Native.GetWindowThreadProcessId(afterGti.hwndFocus, out afterFocusPid);
+                        IntPtr afterRoot = afterGti.hwndActive != IntPtr.Zero
+                            ? Native.GetAncestor(afterGti.hwndActive, Native.GA_ROOT)
+                            : IntPtr.Zero;
+                        if (afterRoot == IntPtr.Zero) afterRoot = afterGti.hwndActive;
+                        if (afterRoot == item.EventFrontRoot && afterFocusPid == item.EventFocusPid)
+                        {
+                            return "plain";
+                        }
+                    }
+                }
+                return "unknown";
+            }
+            catch (Exception)
+            {
+                return "unknown";
+            }
+        }
+
+        private static void WorkerLoop()
+        {
+            while (!shutdown)
+            {
+                WorkItem item = null;
+                lock (queueLock)
+                {
+                    if (queue.Count > 0)
+                    {
+                        item = queue.Dequeue();
+                    }
+                }
+                if (item == null)
+                {
+                    queueSignal.WaitOne(500);
+                    continue;
+                }
+                if (!active || shutdown || item.Generation != currentGeneration || item.Epoch != InputHooks.RevocationEpoch)
+                {
+                    continue;
+                }
+                try
+                {
+                    ProcessItem(item);
+                }
+                catch (Exception)
+                {
+                    // Never kill the worker thread on a transient UIA/Win32 failure.
+                }
+            }
+        }
+
+        private static void ProcessItem(WorkItem item)
+        {
+            if (!IsActiveFor(item.Generation, item.Epoch) || item.Epoch != InputHooks.RevocationEpoch)
+            {
+                return;
+            }
+            Dictionary<string, object> payload = new Dictionary<string, object>();
+            if (item.Kind == "pointer")
+            {
+                if (item.X < -32767 || item.X > 32767 || item.Y < -32767 || item.Y > 32767)
+                {
+                    return;
+                }
+                payload["kind"] = "pointer";
+                payload["x"] = item.X;
+                payload["y"] = item.Y;
+                payload["button"] = item.Button;
+                payload["count"] = 1;
+                payload["at"] = item.At;
+                Helper.EmitRecordInput(item.Generation, item.Epoch, payload);
+                return;
+            }
+            if (item.Kind == "key")
+            {
+                if (item.Keys == null || item.Keys.Length == 0 || item.Keys.Length > 8)
+                {
+                    return;
+                }
+                // Printable and modified shortcut chords are suppressed unless the recipient field is affirmatively plain.
+                if (!item.IsStructuralKey && ClassifyFocusedFieldSecret(item) != "plain")
+                {
+                    return;
+                }
+                payload["kind"] = "key";
+                payload["keys"] = item.Keys;
+                payload["at"] = item.At;
+                Helper.EmitRecordInput(item.Generation, item.Epoch, payload);
+                return;
+            }
+            if (item.Kind == "text")
+            {
+                if (string.IsNullOrEmpty(item.Text))
+                {
+                    return;
+                }
+                string fieldSecret = ClassifyFocusedFieldSecret(item);
+                if (!IsActiveFor(item.Generation, item.Epoch) || item.Epoch != InputHooks.RevocationEpoch)
+                {
+                    return;
+                }
+                payload["kind"] = "text";
+                // DR10: never emit raw text across stdout IPC unless affirmatively classified "plain".
+                payload["text"] = fieldSecret == "plain"
+                    ? (item.Text.Length <= 1000 ? item.Text : item.Text.Substring(0, 1000))
+                    : "*";
+                payload["fieldSecret"] = fieldSecret;
+                payload["at"] = item.At;
+                Helper.EmitRecordInput(item.Generation, item.Epoch, payload);
+                return;
+            }
+            if (item.Kind == "window")
+            {
+                IntPtr root = Native.GetAncestor(item.WindowHandle, Native.GA_ROOT);
+                if (root == IntPtr.Zero)
+                {
+                    root = item.WindowHandle;
+                }
+                if (!Native.IsWindow(root))
+                {
+                    return;
+                }
+                uint pid;
+                Native.GetWindowThreadProcessId(root, out pid);
+                if (pid == 0 || Helper.IsOwnPid(pid))
+                {
+                    return;
+                }
+                string processName = Helper.SanitizeDisplay(Helper.ProcessNameOfPid(pid), 1024);
+                string app = processName.Length > 0 ? Helper.SanitizeDisplay(Helper.ExeNameOfPid(pid, processName), 1024) : "";
+                if (app.Length == 0)
+                {
+                    return;
+                }
+                string title = Helper.SanitizeDisplay(Helper.TitleOfWindow(root), 1024);
+                if (root == lastFgHwnd && title == lastFgTitle)
+                {
+                    return;
+                }
+                lastFgHwnd = root;
+                lastFgTitle = title;
+                payload["kind"] = "window";
+                payload["app"] = app;
+                if (title.Length > 0)
+                {
+                    payload["title"] = title;
+                }
+                if (processName.Length > 0)
+                {
+                    payload["processName"] = processName;
+                }
+                payload["at"] = item.At;
+                Helper.EmitRecordInput(item.Generation, item.Epoch, payload);
+            }
+        }
+    }
+
+    /// <summary>
+    /// Native click-swallowing point picker (BOFF-19528): installs temporary
+    /// WH_MOUSE_LL and WH_KEYBOARD_LL hooks on the dedicated InputHooks thread
+    /// that swallow the next mouse down + matching mouse up so the target
+    /// Windows app never receives the click, and cancels cleanly on Escape,
+    /// timeout, or token-scoped pick_cancel without leaking an orphan up edge.
+    /// </summary>
+    internal static class PickPoint
+    {
+        private const int MaxDrainMs = 5000;
+
+        private static readonly object pickLock = new object();
+        private static readonly Native.LowLevelHookProc mouseProc = MouseProc;
+        private static readonly Native.LowLevelHookProc keyProc = KeyProc;
+        private static IntPtr mouseHook = IntPtr.Zero;
+        private static IntPtr keyHook = IntPtr.Zero;
+        private static System.Windows.Forms.Timer timer;
+        private static object pendingId;
+        private static int currentPickToken;
+        private static int armedEpoch;
+        private static long activeDeadlineTick;
+        private static volatile bool active;
+        private static volatile bool settled = true;
+        // Owed mouse-up drain state is intentionally independent of the active pick
+        // token so timeout, cancellation, or a replacement pick cannot drop or misattribute
+        // a swallowed release.
+        private static int owedUpMsg;
+        private static int owedUpPickToken;
+        private static long owedDrainDeadlineTick;
+        private static int pickedX;
+        private static int pickedY;
+        private static string pickedButton;
+
+        public static bool IsActive
+        {
+            get { return active && !settled; }
+        }
+
+        /// <summary>Synchronously revoke active pick acceptance from any thread, atomic with Start activation.</summary>
+        public static void RevokeNow()
+        {
+            lock (pickLock)
+            {
+                settled = true;
+                active = false;
+            }
+        }
+
+        private static void ScheduleNextDeadline()
+        {
+            long now = Stopwatch.GetTimestamp();
+            long nextTick = long.MaxValue;
+            if (!settled && activeDeadlineTick < nextTick)
+            {
+                nextTick = activeDeadlineTick;
+            }
+            if (owedUpMsg != 0 && owedDrainDeadlineTick < nextTick)
+            {
+                nextTick = owedDrainDeadlineTick;
+            }
+            DisposeTimer();
+            if (nextTick == long.MaxValue)
+            {
+                return;
+            }
+            long remainingTicks = nextTick - now;
+            int waitMs = remainingTicks <= 0
+                ? 1
+                : (int)Math.Max(1, Math.Min(119000, (remainingTicks * 1000L) / Stopwatch.Frequency));
+            timer = new System.Windows.Forms.Timer();
+            timer.Interval = waitMs;
+            timer.Tick += OnTimerTick;
+            timer.Start();
+        }
+
+        public static string Start(object requestId, int pickToken, int timeoutMs, long deadlineTick, int expectedEpoch)
+        {
+            // Settle any previous pick as null without discarding an owed mouse-up drain.
+            SettleResult(null);
+            if (owedUpMsg != 0 && Stopwatch.GetTimestamp() >= owedDrainDeadlineTick)
+            {
+                owedUpMsg = 0;
+                owedUpPickToken = 0;
+                pickedButton = null;
+            }
+            if (!StewardControls.IsRunning || Stopwatch.GetTimestamp() >= deadlineTick || InputHooks.RevocationEpoch != expectedEpoch)
+            {
+                // Controls stopped, already expired, or revoked before reaching the hook STA: reply null with a single owner.
+                Dictionary<string, object> expiredReply = new Dictionary<string, object>();
+                expiredReply["id"] = requestId;
+                expiredReply["ok"] = true;
+                expiredReply["point"] = null;
+                ThreadPool.QueueUserWorkItem(delegate { Helper.WriteSafe(expiredReply); });
+                MaybeUnhookWhenIdle();
+                return null;
+            }
+            bool installedMouse = false;
+            bool installedKey = false;
+            try
+            {
+                IntPtr module = Native.GetModuleHandleW(null);
+                if (mouseHook == IntPtr.Zero)
+                {
+                    mouseHook = Native.SetWindowsHookExW(Native.WH_MOUSE_LL, mouseProc, module, 0);
+                    if (mouseHook == IntPtr.Zero)
+                    {
+                        return "cannot install pick_point mouse hook (error " + Marshal.GetLastWin32Error() + ")";
+                    }
+                    installedMouse = true;
+                }
+                if (keyHook == IntPtr.Zero)
+                {
+                    keyHook = Native.SetWindowsHookExW(Native.WH_KEYBOARD_LL, keyProc, module, 0);
+                    if (keyHook == IntPtr.Zero)
+                    {
+                        int err = Marshal.GetLastWin32Error();
+                        if (installedMouse && owedUpMsg == 0)
+                        {
+                            Native.UnhookWindowsHookEx(mouseHook);
+                            mouseHook = IntPtr.Zero;
+                        }
+                        return "cannot install pick_point keyboard hook (error " + err + ")";
+                    }
+                    installedKey = true;
+                }
+                bool activated = false;
+                lock (pickLock)
+                {
+                    if (StewardControls.IsRunning && Stopwatch.GetTimestamp() < deadlineTick && InputHooks.RevocationEpoch == expectedEpoch)
+                    {
+                        // Atomic activation under pickLock: assign pendingId only once armed.
+                        pendingId = requestId;
+                        currentPickToken = pickToken;
+                        armedEpoch = expectedEpoch;
+                        activeDeadlineTick = deadlineTick;
+                        pickedButton = null;
+                        settled = false;
+                        active = true;
+                        activated = true;
+                    }
+                }
+                if (!activated)
+                {
+                    if (installedKey) UnhookKey();
+                    if (installedMouse && owedUpMsg == 0 && mouseHook != IntPtr.Zero)
+                    {
+                        Native.UnhookWindowsHookEx(mouseHook);
+                        mouseHook = IntPtr.Zero;
+                    }
+                    Dictionary<string, object> expiredReply = new Dictionary<string, object>();
+                    expiredReply["id"] = requestId;
+                    expiredReply["ok"] = true;
+                    expiredReply["point"] = null;
+                    ThreadPool.QueueUserWorkItem(delegate { Helper.WriteSafe(expiredReply); });
+                    return null;
+                }
+                ScheduleNextDeadline();
+                return null;
+            }
+            catch (Exception ex)
+            {
+                lock (pickLock)
+                {
+                    pendingId = null;
+                    settled = true;
+                    active = false;
+                }
+                DisposeTimer();
+                if (installedKey)
+                {
+                    UnhookKey();
+                }
+                if (installedMouse && owedUpMsg == 0 && mouseHook != IntPtr.Zero)
+                {
+                    Native.UnhookWindowsHookEx(mouseHook);
+                    mouseHook = IntPtr.Zero;
+                }
+                return "pick_point setup failed: " + ex.Message;
+            }
+        }
+
+        private static void DisposeTimer()
+        {
+            if (timer != null)
+            {
+                timer.Stop();
+                timer.Dispose();
+                timer = null;
+            }
+        }
+
+        private static void OnTimerTick(object sender, EventArgs e)
+        {
+            long now = Stopwatch.GetTimestamp();
+            if (!settled && now >= activeDeadlineTick)
+            {
+                // Timeout never fabricates a successful click without swallowing the matching up.
+                SettleResult(null);
+                UnhookKey();
+            }
+            if (owedUpMsg != 0 && now >= owedDrainDeadlineTick)
+            {
+                owedUpMsg = 0;
+                owedUpPickToken = 0;
+                pickedButton = null;
+            }
+            if (settled && owedUpMsg == 0)
+            {
+                MaybeUnhookWhenIdle();
+                return;
+            }
+            ScheduleNextDeadline();
+        }
+
+        public static void Cancel(int pickToken)
+        {
+            if (pickToken != 0 && currentPickToken != 0 && pickToken != currentPickToken)
+            {
+                return;
+            }
+            SettleResult(null);
+            UnhookKey();
+            if (owedUpMsg != 0)
+            {
+                if (Stopwatch.GetTimestamp() >= owedDrainDeadlineTick)
+                {
+                    owedUpMsg = 0;
+                    owedUpPickToken = 0;
+                    pickedButton = null;
+                }
+                else
+                {
+                    ScheduleNextDeadline();
+                    return;
+                }
+            }
+            MaybeUnhookWhenIdle();
+        }
+
+        private static void UnhookKey()
+        {
+            if (keyHook != IntPtr.Zero)
+            {
+                Native.UnhookWindowsHookEx(keyHook);
+                keyHook = IntPtr.Zero;
+            }
+        }
+
+        private static void MaybeUnhookWhenIdle()
+        {
+            if (!settled || owedUpMsg != 0)
+            {
+                return;
+            }
+            active = false;
+            pickedButton = null;
+            currentPickToken = 0;
+            DisposeTimer();
+            UnhookKey();
+            if (mouseHook != IntPtr.Zero)
+            {
+                Native.UnhookWindowsHookEx(mouseHook);
+                mouseHook = IntPtr.Zero;
+            }
+        }
+
+        public static void ForceUnhookAll()
+        {
+            SettleResult(null);
+            active = false;
+            owedUpMsg = 0;
+            owedUpPickToken = 0;
+            pickedButton = null;
+            currentPickToken = 0;
+            DisposeTimer();
+            UnhookKey();
+            if (mouseHook != IntPtr.Zero)
+            {
+                Native.UnhookWindowsHookEx(mouseHook);
+                mouseHook = IntPtr.Zero;
+            }
+        }
+
+        private static void SettleResult(Dictionary<string, object> point)
+        {
+            object id;
+            lock (pickLock)
+            {
+                settled = true;
+                id = pendingId;
+                pendingId = null;
+            }
+            if (id == null)
+            {
+                return;
+            }
+            Dictionary<string, object> reply = new Dictionary<string, object>();
+            reply["id"] = id;
+            reply["ok"] = true;
+            reply["point"] = point;
+            ThreadPool.QueueUserWorkItem(delegate { Helper.WriteSafe(reply); });
+        }
+
+        private static IntPtr MouseProc(int code, IntPtr wParam, IntPtr lParam)
+        {
+            if (code >= 0 && (active || owedUpMsg != 0))
+            {
+                Native.MSLLHOOKSTRUCT info = (Native.MSLLHOOKSTRUCT)Marshal.PtrToStructure(lParam, typeof(Native.MSLLHOOKSTRUCT));
+                if (!UserInput.MouseInjected(info.flags))
+                {
+                    int msg = wParam.ToInt32();
+                    // Expire stale owed drain state before matching any mouse-up edge.
+                    if (owedUpMsg != 0 && Stopwatch.GetTimestamp() >= owedDrainDeadlineTick)
+                    {
+                        owedUpMsg = 0;
+                        owedUpPickToken = 0;
+                        pickedButton = null;
+                        MaybeUnhookWhenIdle();
+                    }
+                    if (owedUpMsg != 0 && msg == owedUpMsg)
+                    {
+                        int ownerToken = owedUpPickToken;
+                        owedUpMsg = 0;
+                        owedUpPickToken = 0;
+                        // M5: Linearize pick result settlement with RevokeNow under pickLock (no pipe I/O under lock).
+                        object settledId = null;
+                        Dictionary<string, object> settledPoint = null;
+                        lock (pickLock)
+                        {
+                            if (active && !settled && InputHooks.RevocationEpoch == armedEpoch
+                                && ownerToken != 0 && ownerToken == currentPickToken)
+                            {
+                                settled = true;
+                                settledId = pendingId;
+                                pendingId = null;
+                                if (pickedButton != null && Stopwatch.GetTimestamp() < activeDeadlineTick)
+                                {
+                                    settledPoint = new Dictionary<string, object>();
+                                    settledPoint["x"] = pickedX;
+                                    settledPoint["y"] = pickedY;
+                                    settledPoint["button"] = pickedButton;
+                                }
+                            }
+                        }
+                        if (settledId != null)
+                        {
+                            Dictionary<string, object> reply = new Dictionary<string, object>();
+                            reply["id"] = settledId;
+                            reply["ok"] = true;
+                            reply["point"] = settledPoint;
+                            ThreadPool.QueueUserWorkItem(delegate { Helper.WriteSafe(reply); });
+                        }
+                        MaybeUnhookWhenIdle();
+                        return new IntPtr(1);
+                    }
+                    if (owedUpMsg == 0 && active && !settled
+                        && (msg == Native.WM_LBUTTONDOWN || msg == Native.WM_RBUTTONDOWN || msg == Native.WM_MBUTTONDOWN))
+                    {
+                        // Never swallow clicks on our own recording Stop button.
+                        IntPtr hit = Native.WindowFromPoint(info.pt);
+                        if (hit != IntPtr.Zero)
+                        {
+                            IntPtr hitRoot = Native.GetAncestor(hit, Native.GA_ROOT);
+                            uint hitPid;
+                            Native.GetWindowThreadProcessId(hitRoot == IntPtr.Zero ? hit : hitRoot, out hitPid);
+                            if (Helper.IsOwnPid(hitPid))
+                            {
+                                return Native.CallNextHookEx(IntPtr.Zero, code, wParam, lParam);
+                            }
+                        }
+                        // M5: Linearize mouse-down swallow decision with RevokeNow under pickLock.
+                        bool expired = false;
+                        bool swallow = false;
+                        lock (pickLock)
+                        {
+                            if (!active || settled || InputHooks.RevocationEpoch != armedEpoch)
+                            {
+                                return Native.CallNextHookEx(IntPtr.Zero, code, wParam, lParam);
+                            }
+                            if (Stopwatch.GetTimestamp() >= activeDeadlineTick)
+                            {
+                                expired = true;
+                            }
+                            else
+                            {
+                                Rectangle screen = SystemInformation.VirtualScreen;
+                                pickedX = info.pt.X - screen.Left;
+                                pickedY = info.pt.Y - screen.Top;
+                                if (msg == Native.WM_LBUTTONDOWN)
+                                {
+                                    pickedButton = "left";
+                                    owedUpMsg = Native.WM_LBUTTONUP;
+                                }
+                                else if (msg == Native.WM_RBUTTONDOWN)
+                                {
+                                    pickedButton = "right";
+                                    owedUpMsg = Native.WM_RBUTTONUP;
+                                }
+                                else
+                                {
+                                    pickedButton = "middle";
+                                    owedUpMsg = Native.WM_MBUTTONUP;
+                                }
+                                owedUpPickToken = currentPickToken;
+                                owedDrainDeadlineTick = Stopwatch.GetTimestamp() + (long)((MaxDrainMs * (double)Stopwatch.Frequency) / 1000.0);
+                                swallow = true;
+                            }
+                        }
+                        if (expired)
+                        {
+                            SettleResult(null);
+                            MaybeUnhookWhenIdle();
+                            return Native.CallNextHookEx(IntPtr.Zero, code, wParam, lParam);
+                        }
+                        if (swallow)
+                        {
+                            ScheduleNextDeadline();
+                            return new IntPtr(1);
+                        }
+                    }
+                }
+            }
+            return Native.CallNextHookEx(IntPtr.Zero, code, wParam, lParam);
+        }
+
+        private static IntPtr KeyProc(int code, IntPtr wParam, IntPtr lParam)
+        {
+            if (code >= 0 && active && !settled)
+            {
+                int msg = wParam.ToInt32();
+                if (msg == Native.WM_KEYDOWN || msg == Native.WM_SYSKEYDOWN)
+                {
+                    Native.KBDLLHOOKSTRUCT info = (Native.KBDLLHOOKSTRUCT)Marshal.PtrToStructure(lParam, typeof(Native.KBDLLHOOKSTRUCT));
+                    if (!UserInput.KeyInjected(info.flags) && info.vkCode == 0x1B)
+                    {
+                        // M5 + M6: Check active state and monotonic deadline under pickLock before swallowing Escape.
+                        bool expired = false;
+                        bool shouldCancel = false;
+                        lock (pickLock)
+                        {
+                            if (!active || settled || InputHooks.RevocationEpoch != armedEpoch)
+                            {
+                                return Native.CallNextHookEx(IntPtr.Zero, code, wParam, lParam);
+                            }
+                            if (Stopwatch.GetTimestamp() >= activeDeadlineTick)
+                            {
+                                expired = true;
+                            }
+                            else
+                            {
+                                shouldCancel = true;
+                            }
+                        }
+                        if (expired)
+                        {
+                            SettleResult(null);
+                            UnhookKey();
+                            MaybeUnhookWhenIdle();
+                            return Native.CallNextHookEx(IntPtr.Zero, code, wParam, lParam);
+                        }
+                        if (shouldCancel)
+                        {
+                            Cancel(0);
+                            return new IntPtr(1);
+                        }
+                    }
+                }
+            }
+            return Native.CallNextHookEx(IntPtr.Zero, code, wParam, lParam);
+        }
+    }
+
     internal static class StewardControls
     {
         public const string HotkeyLabel = "Ctrl+Alt+Shift+K";
@@ -6731,10 +9797,22 @@ namespace VibeDeskWindows
 
         private static Thread thread;
         private static ControlWindow window;
+        private static volatile bool controlsExited;
         private static readonly ManualResetEvent started = new ManualResetEvent(false);
+        private static readonly ManualResetEvent stopped = new ManualResetEvent(false);
+
+        public static bool IsRunning
+        {
+            get
+            {
+                ControlWindow current = window;
+                return !controlsExited && current != null && current.IsHandleCreated && !current.IsDisposed;
+            }
+        }
 
         public static void Start()
         {
+            controlsExited = false;
             thread = new Thread(Loop);
             thread.IsBackground = true;
             thread.Name = "steward-controls";
@@ -6749,7 +9827,13 @@ namespace VibeDeskWindows
         {
             try
             {
-                Post(delegate { StopChildWatchOnUiThread(); UserInput.Watch(false); window.HideAll(); Application.ExitThread(); });
+                Post(delegate
+                {
+                    StopChildWatchOnUiThread();
+                    window.HideAll();
+                    Application.ExitThread();
+                });
+                stopped.WaitOne(500);
             }
             catch (OpException)
             {
@@ -6893,10 +9977,10 @@ namespace VibeDeskWindows
             return saw;
         }
 
-        /// <summary>holder: who is in control; product: what the menu item stops.</summary>
-        public static void Show(string holder, string product)
+        /// <summary>holder: who is in control; product: what the menu item stops; mode: control | viewing | recording.</summary>
+        public static void Show(string holder, string product, string mode)
         {
-            Post(delegate { window.ShowIndicator(holder, product); });
+            Post(delegate { window.ShowIndicator(holder, product, mode); });
         }
 
         /// <summary>Show ("person", "person, Steward", or "") or clear (null) the live-view state (BOFF-19327).</summary>
@@ -6905,23 +9989,64 @@ namespace VibeDeskWindows
             Post(delegate { window.SetViewing(viewers); });
         }
 
+        /// <summary>Show or clear (null) the recording indicator independently of control and viewing (BOFF-19528).</summary>
+        public static void SetRecording(string label)
+        {
+            Post(delegate { window.SetRecording(label); });
+        }
+
         /// <summary>
-        /// Install or remove the low-level input hooks (S-16567). Runs on the
-        /// controls thread, which pumps messages as low-level hooks need, and
-        /// waits for it, so a reply means the hooks are in place.
+        /// Synchronously confirm BOTH the recording banner AND Stop button are
+        /// visible for `generation` before hooks are armed. Fails closed if the
+        /// controls window or either overlay cannot be confirmed visible.
         /// </summary>
-        public static void WatchInput(bool on)
+        public static void SetInputRecording(int generation)
         {
             ControlWindow current = window;
-            if (current == null || !current.IsHandleCreated)
+            if (current == null || !current.IsHandleCreated || current.IsDisposed)
             {
-                throw new OpException("DESK_OFFLINE", "the Steward indicator is not running");
+                throw new OpException("DESK_OFFLINE",
+                    "cannot start native recording: the recording banner and Stop button are unavailable");
             }
-            string failure = null;
-            current.Invoke((MethodInvoker)delegate { failure = UserInput.Watch(on); });
-            if (failure != null)
+            bool visible = false;
+            try
             {
-                throw new OpException("DESK_OFFLINE", failure);
+                current.Invoke((MethodInvoker)delegate
+                {
+                    current.SetInputRecording(generation);
+                    visible = current.HasVisibleRecordingStopUi;
+                });
+            }
+            catch (Exception ex)
+            {
+                throw new OpException("DESK_OFFLINE",
+                    "cannot start native recording: failed to display recording banner (" + ex.Message + ")");
+            }
+            if (!visible)
+            {
+                throw new OpException("DESK_OFFLINE",
+                    "cannot start native recording: recording banner and Stop button could not be confirmed visible");
+            }
+        }
+
+        /// <summary>Generation-scoped rollback/stop: clears the input-recording UI only if `generation` owns it.</summary>
+        public static void ClearInputRecordingIfGeneration(int generation)
+        {
+            ControlWindow current = window;
+            if (current == null || !current.IsHandleCreated || current.IsDisposed)
+            {
+                return;
+            }
+            try
+            {
+                current.Invoke((MethodInvoker)delegate
+                {
+                    current.ClearInputRecordingIfGeneration(generation);
+                });
+            }
+            catch (Exception)
+            {
+                // controls thread exiting
             }
         }
 
@@ -6967,6 +10092,31 @@ namespace VibeDeskWindows
                 started.Set();
                 Helper.Emit("notice", "message", "the Steward indicator and kill hotkey could not start: " + ex.Message);
             }
+            finally
+            {
+                // M4: Unconditionally mark controls exited and bump revocation epoch BEFORE
+                // teardown so an in-flight record_start can never arm after the Stop UI pump exits.
+                controlsExited = true;
+                bool hadActive = VibeDeskWindows.RecordInput.IsRecordingActive || PickPoint.IsActive;
+                int stopEpoch = InputHooks.EmergencyStop();
+                if (hadActive)
+                {
+                    ThreadPool.QueueUserWorkItem(delegate
+                    {
+                        Dictionary<string, object> msg = new Dictionary<string, object>();
+                        msg["event"] = "kill";
+                        msg["source"] = "indicator";
+                        msg["epoch"] = stopEpoch;
+                        Helper.WriteSafe(msg);
+                    });
+                }
+                if (window != null)
+                {
+                    try { window.Dispose(); } catch (Exception) { }
+                    window = null;
+                }
+                stopped.Set();
+            }
         }
 
         /// <summary>Invisible window that owns the hotkey and the indicator.</summary>
@@ -6976,10 +10126,26 @@ namespace VibeDeskWindows
             private readonly List<Form> highlight = new List<Form>();
             private System.Windows.Forms.Timer highlightTimer;
             private NotifyIcon tray;
+            private ContextMenu trayMenu;
             private string controlHolder;
             private string controlProduct;
+            private string controlMode = "control";
             private bool isViewing;
             private string viewingViewers = "";
+            private string recordingLabel;
+            private int inputRecordingGeneration;
+            private Overlay bannerOverlay;
+            private Overlay stopButtonOverlay;
+            private bool suppressOverlayCloseHook;
+
+            public bool HasVisibleRecordingStopUi
+            {
+                get
+                {
+                    return bannerOverlay != null && !bannerOverlay.IsDisposed && bannerOverlay.Visible
+                        && stopButtonOverlay != null && !stopButtonOverlay.IsDisposed && stopButtonOverlay.Visible;
+                }
+            }
 
             private const int HighlightWidth = 3;
 
@@ -7029,20 +10195,57 @@ namespace VibeDeskWindows
                 base.SetVisibleCore(false); // never shown
             }
 
+            private void TriggerLocalKill(string source)
+            {
+                // Local safety interlock: disarm native capture and picking immediately,
+                // publish the kill event + epoch BEFORE any UI rebuild (M4), so a render
+                // error can never block epoch publication or leave capture armed.
+                int epoch = InputHooks.EmergencyStop();
+                ThreadPool.QueueUserWorkItem(delegate
+                {
+                    Dictionary<string, object> msg = new Dictionary<string, object>();
+                    msg["event"] = "kill";
+                    msg["source"] = source;
+                    msg["epoch"] = epoch;
+                    Helper.WriteSafe(msg);
+                });
+                if (inputRecordingGeneration != 0)
+                {
+                    inputRecordingGeneration = 0;
+                    try
+                    {
+                        RenderIndicator(false);
+                    }
+                    catch (Exception)
+                    {
+                        try { DestroyIndicator(); } catch (Exception) { }
+                    }
+                }
+            }
+
+            private void OnUnexpectedRecordingOverlayClosed(object sender, FormClosedEventArgs e)
+            {
+                if (!suppressOverlayCloseHook && inputRecordingGeneration != 0)
+                {
+                    TriggerLocalKill("indicator");
+                }
+            }
+
             protected override void WndProc(ref Message m)
             {
                 if (m.Msg == Native.WM_HOTKEY && m.WParam.ToInt32() == HotkeyId)
                 {
-                    Helper.Emit("kill", "source", "hotkey");
+                    TriggerLocalKill("hotkey");
                     return;
                 }
                 base.WndProc(ref m);
             }
 
-            public void ShowIndicator(string holder, string product)
+            public void ShowIndicator(string holder, string product, string mode)
             {
                 controlHolder = holder;
                 controlProduct = product;
+                controlMode = string.IsNullOrEmpty(mode) ? "control" : mode;
                 RenderIndicator();
             }
 
@@ -7050,6 +10253,7 @@ namespace VibeDeskWindows
             {
                 controlHolder = null;
                 controlProduct = null;
+                controlMode = "control";
                 RenderIndicator();
             }
 
@@ -7060,31 +10264,80 @@ namespace VibeDeskWindows
                 RenderIndicator();
             }
 
+            public void SetRecording(string label)
+            {
+                recordingLabel = label;
+                RenderIndicator();
+            }
+
+            public void SetInputRecording(int generation)
+            {
+                inputRecordingGeneration = generation;
+                RenderIndicator(false);
+            }
+
+            public void ClearInputRecordingIfGeneration(int generation)
+            {
+                if (generation == 0 || inputRecordingGeneration == generation)
+                {
+                    inputRecordingGeneration = 0;
+                    RenderIndicator();
+                }
+            }
+
             public void HideAll()
             {
                 controlHolder = null;
                 controlProduct = null;
+                controlMode = "control";
                 isViewing = false;
                 viewingViewers = "";
+                recordingLabel = null;
+                inputRecordingGeneration = 0;
+                HideHighlight();
                 DestroyIndicator();
             }
 
             private void RenderIndicator()
             {
-                DestroyIndicator();
-                if (controlHolder == null && !isViewing)
+                RenderIndicator(true);
+            }
+
+            private void RenderIndicator(bool emergencyStopOnFailure)
+            {
+                if (controlHolder == null && !isViewing && recordingLabel == null && inputRecordingGeneration == 0)
                 {
+                    DestroyIndicator();
                     return;
                 }
-                Color color = isViewing ? Overlay.ViewingColor : Overlay.Orange;
-                Color textColor = isViewing ? Color.White : Color.Black;
+                bool isRecording = recordingLabel != null || inputRecordingGeneration != 0 || (controlHolder != null && controlMode == "recording");
+                Color color = isRecording ? Overlay.RecordingColor : (isViewing ? Overlay.ViewingColor : Overlay.Orange);
+                Color textColor = (isRecording || isViewing) ? Color.White : Color.Black;
                 string viewed = viewingViewers.Length > 0
                     ? "being viewed (" + viewingViewers + ")"
                     : "being viewed";
                 string text;
                 string trayText;
                 string stopLabel;
-                if (controlHolder != null && !isViewing)
+                if (isRecording)
+                {
+                    // Always display fixed recording + Stop branding independent of caller-supplied label.
+                    string recBanner = "FluidGrids recording — Stop";
+                    List<string> parts = new List<string>();
+                    parts.Add(recBanner);
+                    if (controlHolder != null && controlMode != "recording")
+                    {
+                        parts.Add(controlHolder + " is in control");
+                    }
+                    if (isViewing)
+                    {
+                        parts.Add(viewed);
+                    }
+                    text = string.Join(" · ", parts.ToArray());
+                    trayText = "FluidGrids recording";
+                    stopLabel = "Stop recording (" + HotkeyLabel + ")";
+                }
+                else if (controlHolder != null && !isViewing)
                 {
                     text = controlHolder + " is in control. Stop: " + HotkeyLabel;
                     trayText = controlHolder + " is in control";
@@ -7102,44 +10355,142 @@ namespace VibeDeskWindows
                     trayText = controlHolder + " is in control - being viewed";
                     stopLabel = "Stop " + controlProduct + " (" + HotkeyLabel + ")";
                 }
-                foreach (Screen screen in Screen.AllScreens)
+                // M4: Stage replacement overlays + tray BEFORE destroying the existing Stop surface.
+                List<Form> newOverlays = new List<Form>();
+                Overlay newBanner = null;
+                Overlay newStopButton = null;
+                NotifyIcon newTray = null;
+                ContextMenu newTrayMenu = null;
+                try
                 {
-                    Rectangle b = screen.Bounds;
-                    overlays.Add(Overlay.Bar(new Rectangle(b.Left, b.Top, b.Width, BorderWidth), color));
-                    overlays.Add(Overlay.Bar(new Rectangle(b.Left, b.Bottom - BorderWidth, b.Width, BorderWidth), color));
-                    overlays.Add(Overlay.Bar(new Rectangle(b.Left, b.Top, BorderWidth, b.Height), color));
-                    overlays.Add(Overlay.Bar(new Rectangle(b.Right - BorderWidth, b.Top, BorderWidth, b.Height), color));
-                }
-                Rectangle primary = Screen.PrimaryScreen.Bounds;
-                overlays.Add(Overlay.Label(text, primary, color, textColor));
-                foreach (Form overlay in overlays)
-                {
-                    overlay.Show();
-                }
+                    foreach (Screen screen in Screen.AllScreens)
+                    {
+                        Rectangle b = screen.Bounds;
+                        newOverlays.Add(Overlay.Bar(new Rectangle(b.Left, b.Top, b.Width, BorderWidth), color));
+                        newOverlays.Add(Overlay.Bar(new Rectangle(b.Left, b.Bottom - BorderWidth, b.Width, BorderWidth), color));
+                        newOverlays.Add(Overlay.Bar(new Rectangle(b.Left, b.Top, BorderWidth, b.Height), color));
+                        newOverlays.Add(Overlay.Bar(new Rectangle(b.Right - BorderWidth, b.Top, BorderWidth, b.Height), color));
+                    }
+                    Rectangle primary = Screen.PrimaryScreen.Bounds;
+                    newBanner = Overlay.Label(text, primary, color, textColor);
+                    newBanner.FormClosed += OnUnexpectedRecordingOverlayClosed;
+                    newOverlays.Add(newBanner);
+                    if (isRecording)
+                    {
+                        int btnWidth = 60;
+                        Rectangle btnRect = new Rectangle(
+                            Math.Min(primary.Right - btnWidth - BorderWidth, newBanner.Bounds.Right + 2),
+                            newBanner.Bounds.Top,
+                            btnWidth,
+                            newBanner.Bounds.Height);
+                        newStopButton = Overlay.StopButton(btnRect, delegate { TriggerLocalKill("indicator"); });
+                        newStopButton.FormClosed += OnUnexpectedRecordingOverlayClosed;
+                        newOverlays.Add(newStopButton);
+                    }
+                    foreach (Form overlay in newOverlays)
+                    {
+                        overlay.Show();
+                    }
 
-                tray = new NotifyIcon();
-                tray.Icon = SystemIcons.Shield;
-                tray.Text = Clip63(trayText);
-                ContextMenu menu = new ContextMenu();
-                menu.MenuItems.Add(new MenuItem(stopLabel, delegate { Helper.Emit("kill", "source", "tray"); }));
-                tray.ContextMenu = menu;
-                tray.Visible = true;
+                    newTray = new NotifyIcon();
+                    newTray.Icon = SystemIcons.Shield;
+                    newTray.Text = Clip63(trayText);
+                    newTrayMenu = new ContextMenu();
+                    newTrayMenu.MenuItems.Add(new MenuItem(stopLabel, delegate { TriggerLocalKill("tray"); }));
+                    newTray.ContextMenu = newTrayMenu;
+                    newTray.Visible = true;
+
+                    bool newUiVisible = newBanner != null && !newBanner.IsDisposed && newBanner.Visible
+                        && newStopButton != null && !newStopButton.IsDisposed && newStopButton.Visible;
+                    if (inputRecordingGeneration != 0 && !newUiVisible)
+                    {
+                        throw new InvalidOperationException("recording banner and Stop button are not visible");
+                    }
+
+                    // Replacement Stop UI is live: now safely dispose the previous surface.
+                    DestroyIndicator();
+                    overlays.AddRange(newOverlays);
+                    bannerOverlay = newBanner;
+                    stopButtonOverlay = newStopButton;
+                    tray = newTray;
+                    trayMenu = newTrayMenu;
+                    newOverlays = null;
+                    newTray = null;
+                    newTrayMenu = null;
+                }
+                catch (Exception ex)
+                {
+                    // M4: Revoke capture BEFORE removing the last visible Stop surface.
+                    int stopEpoch = -1;
+                    bool hadInputRec = inputRecordingGeneration != 0;
+                    if (hadInputRec)
+                    {
+                        inputRecordingGeneration = 0;
+                        if (emergencyStopOnFailure)
+                        {
+                            stopEpoch = InputHooks.EmergencyStop();
+                        }
+                    }
+                    DisposeSurface(newOverlays, newTray, newTrayMenu);
+                    DestroyIndicator();
+                    if (hadInputRec && emergencyStopOnFailure && stopEpoch >= 0)
+                    {
+                        int publishedEpoch = stopEpoch;
+                        ThreadPool.QueueUserWorkItem(delegate
+                        {
+                            Helper.Emit("notice", "message", "recording stopped because the recording banner failed to render: " + ex.Message);
+                            Dictionary<string, object> msg = new Dictionary<string, object>();
+                            msg["event"] = "kill";
+                            msg["source"] = "indicator";
+                            msg["epoch"] = publishedEpoch;
+                            Helper.WriteSafe(msg);
+                        });
+                    }
+                }
+            }
+
+            private void DisposeSurface(List<Form> forms, NotifyIcon icon, ContextMenu menu)
+            {
+                bool prev = suppressOverlayCloseHook;
+                suppressOverlayCloseHook = true;
+                try
+                {
+                    if (forms != null)
+                    {
+                        foreach (Form overlay in forms)
+                        {
+                            try { overlay.Close(); } catch (Exception) { }
+                            try { overlay.Dispose(); } catch (Exception) { }
+                        }
+                    }
+                    if (icon != null)
+                    {
+                        try { icon.Visible = false; } catch (Exception) { }
+                        try { icon.ContextMenu = null; } catch (Exception) { }
+                        try { icon.Dispose(); } catch (Exception) { }
+                    }
+                    if (menu != null)
+                    {
+                        try { menu.Dispose(); } catch (Exception) { }
+                    }
+                }
+                finally
+                {
+                    suppressOverlayCloseHook = prev;
+                }
             }
 
             private void DestroyIndicator()
             {
-                foreach (Form overlay in overlays)
-                {
-                    overlay.Close();
-                    overlay.Dispose();
-                }
+                bannerOverlay = null;
+                stopButtonOverlay = null;
+                List<Form> oldOverlays = new List<Form>(overlays);
                 overlays.Clear();
-                if (tray != null)
-                {
-                    tray.Visible = false;
-                    tray.Dispose();
-                    tray = null;
-                }
+                NotifyIcon oldTray = tray;
+                tray = null;
+                ContextMenu oldMenu = trayMenu;
+                trayMenu = null;
+                DisposeSurface(oldOverlays, oldTray, oldMenu);
             }
 
             private static string Clip63(string text)
@@ -7161,15 +10512,25 @@ namespace VibeDeskWindows
             public static readonly Color Orange = Color.FromArgb(255, 140, 0);
             /// <summary>The live-view ("being viewed") border and banner color, distinct from orange control and blue highlight (BOFF-19327).</summary>
             public static readonly Color ViewingColor = Color.FromArgb(124, 58, 237);
+            /// <summary>The recording border and banner color, distinct from orange control, purple viewing, and blue highlight (BOFF-19528).</summary>
+            public static readonly Color RecordingColor = Color.FromArgb(220, 38, 38);
             /// <summary>The `highlight` outline: a blue that stands apart from the orange "in control" border.</summary>
             public static readonly Color HighlightColor = Color.FromArgb(0, 120, 215);
 
             /// <summary>The size asked for; Windows otherwise widens a thin bar to its minimum window size.</summary>
             private readonly Rectangle wanted;
+            private readonly bool clickThrough;
+            private readonly MethodInvoker onClick;
 
-            private Overlay(Rectangle bounds)
+            private Overlay(Rectangle bounds) : this(bounds, true, null)
+            {
+            }
+
+            private Overlay(Rectangle bounds, bool clickThroughWindow, MethodInvoker clickHandler)
             {
                 wanted = bounds;
+                clickThrough = clickThroughWindow;
+                onClick = clickHandler;
                 FormBorderStyle = FormBorderStyle.None;
                 ShowInTaskbar = false;
                 StartPosition = FormStartPosition.Manual;
@@ -7180,6 +10541,30 @@ namespace VibeDeskWindows
                 // with WS_EX_TRANSPARENT lets every click pass through it and
                 // keeps it out of WindowFromPoint (the cover check).
                 Opacity = 0.9;
+                if (!clickThrough)
+                {
+                    Cursor = Cursors.Hand;
+                }
+            }
+
+            public static Overlay StopButton(Rectangle bounds, MethodInvoker onStop)
+            {
+                Font font = new Font("Segoe UI", 9.5f, FontStyle.Bold);
+                Overlay btn = new Overlay(bounds, false, onStop);
+                btn.BackColor = Color.FromArgb(153, 27, 27);
+                btn.caption = "Stop";
+                btn.captionFont = font;
+                btn.captionColor = Color.White;
+                return btn;
+            }
+
+            protected override void OnMouseDown(MouseEventArgs e)
+            {
+                base.OnMouseDown(e);
+                if (!clickThrough && e.Button == MouseButtons.Left && onClick != null)
+                {
+                    onClick();
+                }
             }
 
             public static Overlay Bar(Rectangle bounds)
@@ -7266,7 +10651,11 @@ namespace VibeDeskWindows
                 get
                 {
                     CreateParams cp = base.CreateParams;
-                    cp.ExStyle |= WS_EX_TOPMOST | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
+                    cp.ExStyle |= WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
+                    if (clickThrough)
+                    {
+                        cp.ExStyle |= WS_EX_TRANSPARENT;
+                    }
                     return cp;
                 }
             }

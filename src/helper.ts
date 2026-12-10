@@ -34,7 +34,10 @@ import { fileURLToPath } from "node:url";
 
 import {
   type DeskErrorCode,
+  type DeskProviderRecordInput,
   isDeskErrorCode,
+  parseDeskProviderRecordInput,
+  resolveDeskFieldSecret,
 } from "@vibecontrols/plugin-sdk/desk";
 
 /**
@@ -85,8 +88,10 @@ export type HelperReply = Record<string, unknown>;
 export type HelperEvent =
   | {
       event: "kill";
-      /** The kill hotkey, or "Stop Steward" in the tray menu. */
-      source: "hotkey" | "tray";
+      /** The kill hotkey, "Stop Steward" in the tray menu, or the recording banner Stop button. */
+      source: "hotkey" | "tray" | "indicator";
+      /** Monotonic helper kill epoch bumped on local EmergencyStop (BOFF-19528). */
+      epoch?: number;
     }
   | {
       /** Something the person should know, for example a taken kill hotkey. */
@@ -100,6 +105,16 @@ export type HelperEvent =
        */
       event: "input";
       kind: "pointer" | "keyboard";
+    }
+  | {
+      /**
+       * Detailed local user input while `record_start` is active (BOFF-19528).
+       * Validated with `parseDeskProviderRecordInput`; malformed frames are
+       * dropped fail-closed and non-plain text is redacted at the IPC boundary.
+       */
+      event: "record_input";
+      input: DeskProviderRecordInput;
+      generation: number;
     };
 
 /** The event in a protocol line, or null when the line is not one. */
@@ -107,9 +122,24 @@ export function parseHelperEvent(
   line: Record<string, unknown>,
 ): HelperEvent | null {
   if (line["event"] === "kill") {
+    const source =
+      line["source"] === "tray"
+        ? "tray"
+        : line["source"] === "indicator"
+          ? "indicator"
+          : "hotkey";
+    const rawEpoch = line["epoch"];
+    const epoch =
+      typeof rawEpoch === "number" &&
+      Number.isInteger(rawEpoch) &&
+      rawEpoch >= 0 &&
+      rawEpoch <= 0x7fffffff
+        ? rawEpoch
+        : undefined;
     return {
       event: "kill",
-      source: line["source"] === "tray" ? "tray" : "hotkey",
+      source,
+      ...(epoch !== undefined ? { epoch } : {}),
     };
   }
   if (line["event"] === "notice" && typeof line["message"] === "string") {
@@ -120,6 +150,29 @@ export function parseHelperEvent(
     (line["kind"] === "pointer" || line["kind"] === "keyboard")
   ) {
     return { event: "input", kind: line["kind"] };
+  }
+  if (line["event"] === "record_input") {
+    const rawGen = line["generation"];
+    if (
+      typeof rawGen !== "number" ||
+      !Number.isInteger(rawGen) ||
+      rawGen <= 0 ||
+      rawGen > 0x7fffffff
+    ) {
+      return null;
+    }
+    const parsed = parseDeskProviderRecordInput(line["input"]);
+    if (!parsed.ok) return null;
+    let input = parsed.value;
+    if (input.kind === "text" && resolveDeskFieldSecret(input) !== "plain") {
+      // DR10 defense-in-depth: never forward raw secret or unclassified text.
+      input = { ...input, text: "*" };
+    }
+    return {
+      event: "record_input",
+      input,
+      generation: rawGen,
+    };
   }
   return null;
 }
@@ -162,6 +215,10 @@ export const HELPER_LIMITS = {
   maxStderr: 2_000,
   /** Longest reply line accepted (a 4K screenshot is about 12 MB of base64). */
   maxLineBytes: 64 * 1024 * 1024,
+  /** Longest outbound request line sent to the helper over stdin. */
+  maxRequestBytes: 8 * 1024 * 1024,
+  /** Maximum concurrent in-flight requests queued on the helper pipe. */
+  maxPendingRequests: 128,
 } as const;
 
 const HELPER_FILES = {
@@ -198,6 +255,7 @@ export class WindowsHelper {
   private stderr = "";
   private exited = false;
   private infoValue: HelperInfo | null = null;
+  private monoOffsetMsValue: number | undefined = undefined;
   private onReady: ((line: Record<string, unknown>) => void) | null = null;
 
   private constructor(private readonly options: HelperOptions) {}
@@ -212,6 +270,11 @@ export class WindowsHelper {
   get info(): HelperInfo {
     if (!this.infoValue) throw new Error("the helper has not started");
     return this.infoValue;
+  }
+
+  /** Monotonic offset (`helperMonoMs - performance.now()`), if reported at ready. */
+  get monoOffsetMs(): number | undefined {
+    return this.monoOffsetMsValue;
   }
 
   /** False once the process exited or was stopped. */
@@ -263,6 +326,13 @@ export class WindowsHelper {
           );
           return;
         }
+        const rawMono = line["monoNowMs"];
+        this.monoOffsetMsValue =
+          typeof rawMono === "number" &&
+          Number.isFinite(rawMono) &&
+          rawMono >= 0
+            ? rawMono - performance.now()
+            : undefined;
         this.infoValue = {
           width: Number(line["width"]),
           height: Number(line["height"]),
@@ -336,6 +406,14 @@ export class WindowsHelper {
     let start = 0;
     let newline = chunk.indexOf(10);
     while (newline !== -1) {
+      const segLen = newline - start;
+      if (this.bufferedBytes + segLen > HELPER_LIMITS.maxLineBytes) {
+        this.buffered = [];
+        this.bufferedBytes = 0;
+        this.failAll("the Windows desk helper sent an oversized reply");
+        this.kill();
+        return;
+      }
       this.buffered.push(chunk.subarray(start, newline));
       const line = Buffer.concat(this.buffered).toString("utf8");
       this.buffered = [];
@@ -430,7 +508,24 @@ export class WindowsHelper {
         new HelperError("DESK_OFFLINE", "the action was aborted"),
       );
     }
+    if (this.pending.size >= HELPER_LIMITS.maxPendingRequests) {
+      return Promise.reject(
+        new HelperError(
+          "DESK_OFFLINE",
+          "the Windows desk helper request queue is full",
+        ),
+      );
+    }
     const id = this.nextId++;
+    const payload = `${JSON.stringify({ ...args, op, id })}\n`;
+    if (Buffer.byteLength(payload, "utf8") > HELPER_LIMITS.maxRequestBytes) {
+      return Promise.reject(
+        new HelperError(
+          "DESK_OFFLINE",
+          "the Windows desk helper request exceeded the maximum frame size",
+        ),
+      );
+    }
     return new Promise<HelperReply>((resolve, reject) => {
       let onAbort: (() => void) | undefined;
       const detach = () => {
@@ -476,7 +571,7 @@ export class WindowsHelper {
         };
         signal.addEventListener("abort", onAbort, { once: true });
       }
-      child.stdin?.write(`${JSON.stringify({ ...args, op, id })}\n`);
+      child.stdin?.write(payload);
     });
   }
 

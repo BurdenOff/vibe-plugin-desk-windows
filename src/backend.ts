@@ -69,20 +69,34 @@
  * version 2 request gets exactly what it got before, so the Stewards desk
  * traffic of today is unchanged whatever guard version the desk meta runs.
  */
+import { randomBytes } from "node:crypto";
+
 import {
-  type ConfinedPaths,
+  type DeskActContext,
   type DeskAction,
   type DeskActionType,
   type DeskBackend,
   type DeskBackendResult,
   type DeskErrorCode,
+  type DeskIndicatorMode,
+  type DeskPickPointOptions,
+  type DeskPickPointResult,
   type DeskProviderCapabilities,
+  type DeskProviderRecordInput,
+  type DeskRecordingState,
   type DeskSelectorPlatform,
   type DeskSession,
   type DeskTarget,
   type DeskTargetKind,
   type DeskV3ActionType,
+  type DeskWindowBinding,
+  DESK_INDICATOR_MODES,
+  DESK_V3_LIMITS,
   parseDeskAction,
+  parseDeskPickPointResult,
+  parseDeskProviderRecordInput,
+  parseDeskRecordingState,
+  parseDeskWindowBinding,
 } from "@vibecontrols/plugin-sdk/desk";
 
 import {
@@ -263,6 +277,92 @@ export interface WindowsIndicatorState {
    * whole label, "FluidGrids workflow Invoices".
    */
   holderKind?: "workflow";
+  /** Optional indicator mode (BOFF-19528); defaults to `"control"`. */
+  mode?: DeskIndicatorMode;
+}
+
+/** What the desk meta asks the recording indicator to show; null hides it (BOFF-19528). */
+export type WindowsRecordingState = DeskRecordingState;
+
+const INDICATOR_MODES: ReadonlySet<DeskIndicatorMode> = new Set(
+  DESK_INDICATOR_MODES,
+);
+
+function sanitizeIndicator(
+  state: WindowsIndicatorState,
+): WindowsIndicatorState {
+  const mode =
+    state.mode !== undefined && INDICATOR_MODES.has(state.mode)
+      ? state.mode
+      : undefined;
+  return {
+    stewardId: state.stewardId,
+    stewardName: state.stewardName,
+    since: state.since,
+    ...(state.holderKind ? { holderKind: state.holderKind } : {}),
+    ...(mode ? { mode } : {}),
+  };
+}
+
+function sameWindowBinding(
+  a: DeskWindowBinding,
+  b: DeskWindowBinding,
+): boolean {
+  return (
+    a.app === b.app &&
+    a.processName === b.processName &&
+    a.windowTitle === b.windowTitle
+  );
+}
+
+function resolveExpectedWindow(
+  action: DeskAction,
+  context: DeskActContext,
+):
+  | { ok: true; value: DeskWindowBinding | undefined }
+  | { ok: false; code: DeskErrorCode; message: string } {
+  if (action.type !== "type") return { ok: true, value: undefined };
+  const rawAction = action.expectedWindow;
+  const rawContext = context.expectedWindow;
+  if (rawAction === undefined && rawContext === undefined) {
+    return { ok: true, value: undefined };
+  }
+  let actionBinding: DeskWindowBinding | undefined;
+  if (rawAction !== undefined) {
+    const parsed = parseDeskWindowBinding(rawAction);
+    if (!parsed.ok) {
+      return {
+        ok: false,
+        code: "UNEXPECTED_WINDOW",
+        message: `invalid expectedWindow: ${parsed.error}`,
+      };
+    }
+    actionBinding = parsed.value;
+  }
+  let contextBinding: DeskWindowBinding | undefined;
+  if (rawContext !== undefined) {
+    const parsed = parseDeskWindowBinding(rawContext);
+    if (!parsed.ok) {
+      return {
+        ok: false,
+        code: "UNEXPECTED_WINDOW",
+        message: `invalid expectedWindow: ${parsed.error}`,
+      };
+    }
+    contextBinding = parsed.value;
+  }
+  if (
+    actionBinding !== undefined &&
+    contextBinding !== undefined &&
+    !sameWindowBinding(actionBinding, contextBinding)
+  ) {
+    return {
+      ok: false,
+      code: "UNEXPECTED_WINDOW",
+      message: "conflicting expectedWindow bindings on action and context",
+    };
+  }
+  return { ok: true, value: actionBinding ?? contextBinding };
 }
 
 /** Holder kind of a live-view viewer (S-16552a, BOFF-19327). */
@@ -431,6 +531,8 @@ export class WindowsDeskBackend implements DeskBackend {
   private indicator: WindowsIndicatorState | null = null;
   /** The live-view state the meta last asked for; a restarted helper shows it again. */
   private viewing: WindowsViewingState | null = null;
+  /** The recording indicator state (BOFF-19528); independent of control and viewing. */
+  private recording: DeskRecordingState | null = null;
   private helperStarts = 0;
   /** When a helper was last restarted by {@link onHelperExit}. */
   private lastRestart = 0;
@@ -440,18 +542,53 @@ export class WindowsDeskBackend implements DeskBackend {
   private readonly inputListeners = new Set<
     (input: WindowsUserInput) => void
   >();
+  /** The desk meta's `onRecordInput` listeners (BOFF-19528). */
+  private readonly recordListeners = new Set<
+    (event: DeskProviderRecordInput) => void
+  >();
+  /** Monotonic recording session generation; revokes stale events across stop/start. */
+  private recordGeneration = 0;
+  /** Currently active recording generation, or null when not recording. */
+  private recordActiveGeneration: number | null = null;
+  /** In-flight `record_stop` acknowledgement promise so `close()` always enforces bounded disarm. */
+  private pendingRecordStop: Promise<boolean> | null = null;
+  /** Monotonic token for single-flight, token-scoped `pickPoint` cancellation. */
+  private nextPickToken = 0;
+  private currentPickToken = 0;
+  /** Latest kill epoch observed from the current helper instance (resets to 0 on restart). */
+  private helperKillEpoch = 0;
+  /** Monotonic helper launch IDs fencing stale events/exits from older helper instances. */
+  private nextHelperId = 0;
+  private activeHelperId = 0;
+  private pendingHelperId = 0;
+  /** Per-target session tags verifying ownership on idempotent `cred_delete` retries. */
+  private readonly stagedCredTags = new Map<string, string>();
+  /** Cancels the currently active `pickPoint` call, if any (BOFF-19528). */
+  private activePickCancel: (() => void) | null = null;
 
   constructor(private readonly options: WindowsDeskOptions = {}) {
     this.env = deskEnv(options.env ?? process.env);
+    const boundedSignal = (
+      callerSignal: AbortSignal | undefined,
+      timeoutMs: number,
+    ): AbortSignal => {
+      const limit = AbortSignal.timeout(timeoutMs);
+      return callerSignal ? AbortSignal.any([callerSignal, limit]) : limit;
+    };
     const helperCredentials: CredentialStager = {
       stage: async (target, username, password, opts) => {
         const helper = await this.ensureHelper();
+        const sessionTag = opts?.sessionTag ?? randomBytes(12).toString("hex");
+        // Record sessionTag before cred_write so an interrupted write still
+        // carries ownership verification into cleanup.
+        this.stagedCredTags.set(target, sessionTag);
         const reply = await helper.request(
           "cred_write",
-          { target, username, password },
+          { target, username, password, sessionTag },
           opts?.signal,
         );
         if (reply["exists"] === true) {
+          this.stagedCredTags.delete(target);
           throw Object.assign(
             new Error(
               "a Windows Credential Manager entry already exists for this target",
@@ -461,13 +598,71 @@ export class WindowsDeskBackend implements DeskBackend {
         }
       },
       delete: async (target, opts) => {
-        // Allow credential cleanup to reuse an already-live helper while
-        // `close()` is draining in-flight RDP sessions (before helper teardown).
-        const helper = this.helper?.alive
-          ? this.helper
-          : await this.ensureHelper();
-        await helper.request("cred_delete", { target }, opts?.signal);
-        return true;
+        const sessionTag = opts?.sessionTag ?? this.stagedCredTags.get(target);
+        if (!sessionTag && opts?.legacyMarker !== true) {
+          // M7: Never issue an untagged delete unless explicitly sweeping a legacy
+          // pre-sessionTag marker (the helper still checks the VibeControls comment prefix).
+          return false;
+        }
+        const deleteArgs = {
+          target,
+          ...(sessionTag ? { sessionTag } : {}),
+        };
+        const deleteTimeoutMs = 3_000;
+        const applyDeleteReply = (reply: HelperReply): boolean => {
+          const confirmed =
+            reply["skippedForeign"] !== true &&
+            (reply["deleted"] === true || reply["notFound"] === true);
+          if (confirmed) this.stagedCredTags.delete(target);
+          return confirmed;
+        };
+        // Prefer the already-live helper with a hard request bound; if it dies,
+        // hangs, or is forcibly terminated mid-request during `close()`, retry
+        // safely with session-tag ownership check on an isolated one-shot helper.
+        if (this.helper?.alive) {
+          try {
+            const reply = await this.helper.request(
+              "cred_delete",
+              deleteArgs,
+              boundedSignal(opts?.signal, deleteTimeoutMs),
+            );
+            return applyDeleteReply(reply);
+          } catch (err) {
+            if (!this.closed) throw err;
+            if (this.helper?.alive) this.helper.kill();
+          }
+        }
+        if (this.closed) {
+          const start = this.options.start ?? WindowsHelper.start;
+          const cleanupHelper = await start({
+            command: this.helperCommand,
+            env: this.env,
+            startTimeoutMs: Math.min(
+              this.options.startTimeoutMs ?? 30_000,
+              5_000,
+            ),
+            ...(this.options.abortGraceMs !== undefined
+              ? { abortGraceMs: this.options.abortGraceMs }
+              : {}),
+          });
+          try {
+            const reply = await cleanupHelper.request(
+              "cred_delete",
+              deleteArgs,
+              boundedSignal(opts?.signal, deleteTimeoutMs),
+            );
+            return applyDeleteReply(reply);
+          } finally {
+            cleanupHelper.kill();
+          }
+        }
+        const helper = await this.ensureHelper();
+        const reply = await helper.request(
+          "cred_delete",
+          deleteArgs,
+          boundedSignal(opts?.signal, deleteTimeoutMs),
+        );
+        return applyDeleteReply(reply);
       },
     };
     const hasExplicitStager =
@@ -512,13 +707,31 @@ export class WindowsDeskBackend implements DeskBackend {
         actions: [...WINDOWS_V2_ACTIONS, ...NO_UIA_V3_ACTIONS],
         targetKinds: ["point", "window"],
         selectorPlatforms: [],
+        nativeRecordInput: true,
+        nativePickPoint: true,
+        recordingIndicator: true,
+        enforcesExpectedWindow: true,
       };
     }
     return {
       actions: [...WINDOWS_ACTIONS],
       targetKinds: [...WINDOWS_TARGET_KINDS],
       selectorPlatforms: [...WINDOWS_SELECTOR_PLATFORMS],
+      nativeRecordInput: true,
+      nativePickPoint: true,
+      recordingIndicator: true,
+      enforcesExpectedWindow: true,
     };
+  }
+
+  /** Currently active unified indicator state, or null when hidden. */
+  get activeIndicator(): WindowsIndicatorState | null {
+    return this.indicator ? { ...this.indicator } : null;
+  }
+
+  /** Currently active recording indicator state, or null when hidden. */
+  get recordingIndicator(): DeskRecordingState | null {
+    return this.recording ? { ...this.recording } : null;
   }
 
   /**
@@ -536,10 +749,16 @@ export class WindowsDeskBackend implements DeskBackend {
 
   async act(
     action: DeskAction,
-    context: { deskId: string; signal: AbortSignal; paths: ConfinedPaths },
+    context: DeskActContext,
   ): Promise<DeskBackendResult> {
     if (this.closed) return fail("DESK_OFFLINE", "the Windows desk is stopped");
-    const v3 = isV3Request(action);
+    const expectedWindow = resolveExpectedWindow(action, context);
+    if (!expectedWindow.ok) {
+      return fail(expectedWindow.code, expectedWindow.message);
+    }
+    const v3 =
+      isV3Request(action) ||
+      (action.type === "type" && context.expectedWindow !== undefined);
     if (v3) {
       // The desk meta checks requests on the wire; v3 shapes are checked
       // again here with the SDK's parser, so the helper only sees valid ones.
@@ -572,7 +791,12 @@ export class WindowsDeskBackend implements DeskBackend {
             );
           }
           return v3
-            ? await this.v3Action(action, context.signal, scope)
+            ? await this.v3Action(
+                action,
+                context.signal,
+                scope,
+                expectedWindow.value,
+              )
             : await this.screenAction(action, context.signal, scope);
         }
       }
@@ -625,7 +849,7 @@ export class WindowsDeskBackend implements DeskBackend {
    * sees who is in control before the first action.
    */
   showIndicator(state: WindowsIndicatorState | null): void {
-    this.indicator = state;
+    this.indicator = state ? sanitizeIndicator(state) : null;
     if (this.closed) return;
     void this.sendIndicator().catch(() => {
       /* the helper is down; a restarted one shows the indicator again */
@@ -634,15 +858,211 @@ export class WindowsDeskBackend implements DeskBackend {
 
   /**
    * Show the "being viewed" live-view state, or hide it with null
-   * (BOFF-19327, DR12). Independent of `showIndicator`: while both are active
-   * the overlay shows both states, and hiding one leaves the other visible.
-   * Does not wait for the helper, and starts it if needed.
+   * (BOFF-19327, DR12). Independent of `showIndicator` and `showRecording`:
+   * while multiple indicators are active the overlay shows them without
+   * clobbering one another. Does not wait for the helper, and starts it if
+   * needed.
    */
   showViewing(state: WindowsViewingState | null): void {
     this.viewing = state ? sanitizeViewing(state) : null;
     if (this.closed) return;
     void this.sendViewing().catch(() => {
       /* the helper is down; a restarted one shows the viewing state again */
+    });
+  }
+
+  /**
+   * Show the "being recorded" indicator (e.g. "FluidGrids recording — Stop"),
+   * or hide it with null (BOFF-19528). Independent of `showIndicator` and
+   * `showViewing`. Does not wait for the helper, and starts it if needed.
+   */
+  showRecording(state: DeskRecordingState | null): void {
+    if (state === null) {
+      this.recording = null;
+    } else {
+      const parsed = parseDeskRecordingState(state);
+      if (!parsed.ok) return;
+      this.recording = parsed.value;
+    }
+    if (this.closed) return;
+    void this.sendRecording().catch(() => {
+      /* the helper is down; a restarted one shows the recording state again */
+    });
+  }
+
+  /**
+   * Subscribe to detailed local user input for recording (BOFF-19528):
+   * pointer clicks, logical keys/shortcuts, typed text with authoritative
+   * UIA password-field classification, and foreground window changes.
+   * Synthetic/injected events are filtered out inside the helper. Returns an
+   * idempotent unsubscribe function that stops helper recording when the last
+   * listener leaves.
+   */
+  onRecordInput(
+    listener: (event: DeskProviderRecordInput) => void,
+  ): () => void {
+    if (this.closed) return () => {};
+    const first = this.recordListeners.size === 0;
+    this.recordListeners.add(listener);
+    if (first) {
+      this.recordGeneration += 1;
+      this.recordActiveGeneration = this.recordGeneration;
+      this.sendRecordStart(this.recordActiveGeneration);
+    }
+    return () => {
+      if (!this.recordListeners.delete(listener)) return;
+      if (this.recordListeners.size === 0) {
+        const gen = this.recordActiveGeneration;
+        this.recordActiveGeneration = null;
+        this.sendRecordStop(gen);
+      }
+    };
+  }
+
+  /**
+   * Intercept and swallow the person's next mouse click so the target
+   * Windows app never receives it, returning screen coordinates and button,
+   * or null on cancel (Escape), abort signal, timeout, or helper failure
+   * (BOFF-19528).
+   */
+  async pickPoint(
+    options: DeskPickPointOptions,
+  ): Promise<DeskPickPointResult | null> {
+    if (this.closed || options.signal?.aborted) return null;
+    if (
+      typeof options.timeoutMs !== "number" ||
+      !Number.isFinite(options.timeoutMs) ||
+      options.timeoutMs <= 0
+    ) {
+      return null;
+    }
+    const timeoutMs = Math.min(
+      Math.ceil(options.timeoutMs),
+      DESK_V3_LIMITS.pickTimeoutMaxMs,
+    );
+    const deadlineMono = performance.now() + timeoutMs;
+    const pickToken = ++this.nextPickToken;
+    this.currentPickToken = pickToken;
+    // Cancel any prior in-flight pick before starting a new one.
+    this.activePickCancel?.();
+
+    // Enforce the hard monotonic deadline, abort signal, and local kill across helper startup too.
+    const helper = await new Promise<WindowsHelper | null>((resolve) => {
+      let done = false;
+      const finishStart = (value: WindowsHelper | null) => {
+        if (done) return;
+        done = true;
+        clearTimeout(startTimer);
+        options.signal?.removeEventListener("abort", onStartAbort);
+        if (this.activePickCancel === cancelDuringStart) {
+          this.activePickCancel = null;
+        }
+        resolve(value);
+      };
+      const onStartAbort = () => finishStart(null);
+      const cancelDuringStart = () => finishStart(null);
+      this.activePickCancel = cancelDuringStart;
+      const startTimer = setTimeout(
+        () => finishStart(null),
+        Math.max(1, Math.ceil(deadlineMono - performance.now())),
+      );
+      startTimer.unref?.();
+      options.signal?.addEventListener("abort", onStartAbort, { once: true });
+      this.ensureHelper().then(
+        (h) => finishStart(h),
+        () => finishStart(null),
+      );
+    });
+    const remainingMs = Math.floor(deadlineMono - performance.now());
+    if (
+      !helper ||
+      remainingMs <= 0 ||
+      this.closed ||
+      options.signal?.aborted ||
+      !helper.alive ||
+      this.currentPickToken !== pickToken
+    ) {
+      return null;
+    }
+
+    const activeHelper = helper;
+    if (activeHelper.monoOffsetMs === undefined) {
+      return null;
+    }
+    const deadlineMonoMs = Math.max(
+      1,
+      Math.floor(deadlineMono + activeHelper.monoOffsetMs),
+    );
+    return await new Promise<DeskPickPointResult | null>((resolve) => {
+      let settled = false;
+      const sendCancel = () => {
+        if (!activeHelper.alive) return;
+        const cancelAc = new AbortController();
+        const guardTimer = setTimeout(() => {
+          cancelAc.abort();
+          if (activeHelper.alive) activeHelper.kill();
+        }, 500);
+        guardTimer.unref?.();
+        void activeHelper
+          .request("pick_cancel", { pickToken }, cancelAc.signal)
+          .catch(() => {
+            if (activeHelper.alive) activeHelper.kill();
+          })
+          .finally(() => clearTimeout(guardTimer));
+      };
+      const finish = (
+        result: DeskPickPointResult | null,
+        cancelHelper: boolean,
+      ) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        if (options.signal) {
+          options.signal.removeEventListener("abort", onAbort);
+        }
+        if (this.activePickCancel === cancel) {
+          this.activePickCancel = null;
+        }
+        if (cancelHelper) sendCancel();
+        resolve(result);
+      };
+      const cancel = () => finish(null, true);
+      const onAbort = () => finish(null, true);
+      this.activePickCancel = cancel;
+      const timer = setTimeout(
+        () => finish(null, true),
+        Math.max(1, Math.ceil(deadlineMono - performance.now())),
+      );
+      timer.unref?.();
+      if (options.signal) {
+        options.signal.addEventListener("abort", onAbort, { once: true });
+      }
+      activeHelper
+        .request("pick_point", {
+          timeoutMs: remainingMs,
+          deadlineMonoMs,
+          pickToken,
+          expectedKillEpoch: this.helperKillEpoch,
+        })
+        .then(
+          (reply) => {
+            if (
+              performance.now() >= deadlineMono ||
+              this.currentPickToken !== pickToken
+            ) {
+              finish(null, false);
+              return;
+            }
+            const raw = reply["point"];
+            if (raw === null || raw === undefined) {
+              finish(null, false);
+              return;
+            }
+            const parsed = parseDeskPickPointResult(raw);
+            finish(parsed.ok ? parsed.value : null, false);
+          },
+          () => finish(null, false),
+        );
     });
   }
 
@@ -683,18 +1103,126 @@ export class WindowsDeskBackend implements DeskBackend {
       });
   }
 
+  /** Start helper recording hooks for `generation`; if already unsubscribed before start finishes, stop immediately. */
+  private sendRecordStart(generation: number): void {
+    if (this.closed) return;
+    void this.ensureHelper()
+      .then(async (helper) => {
+        if (this.closed || this.recordActiveGeneration !== generation) {
+          await this.ackRecordStop(helper, generation);
+          return;
+        }
+        await helper.request("record_start", {
+          generation,
+          expectedKillEpoch: this.helperKillEpoch,
+        });
+      })
+      .catch((err: unknown) => {
+        if (this.recordActiveGeneration === generation && !this.closed) {
+          this.recordActiveGeneration = null;
+          this.recordListeners.clear();
+          this.options.onEvent?.({
+            event: "notice",
+            message:
+              `native recording hooks could not start: ${err instanceof Error ? err.message : String(err)}`.slice(
+                0,
+                500,
+              ),
+          });
+        }
+      });
+  }
+
+  /** Request bounded `record_stop` acknowledgement requiring positive `recording === false`; terminates helper on failure. */
+  private ackRecordStop(
+    helper: WindowsHelper,
+    generation: number | null,
+  ): Promise<boolean> {
+    if (!helper.alive) return Promise.resolve(true);
+    const ac = new AbortController();
+    const timer = setTimeout(() => {
+      ac.abort();
+      if (helper.alive) helper.kill();
+    }, 500);
+    timer.unref?.();
+    const pending = helper
+      .request(
+        "record_stop",
+        generation !== null ? { generation } : {},
+        ac.signal,
+      )
+      .then(
+        (reply) => {
+          const disarmed = reply["recording"] === false;
+          if (
+            !disarmed &&
+            helper.alive &&
+            this.recordActiveGeneration === null
+          ) {
+            helper.kill();
+          }
+          return disarmed;
+        },
+        () => {
+          if (helper.alive) helper.kill();
+          return false;
+        },
+      )
+      .finally(() => {
+        clearTimeout(timer);
+        if (this.pendingRecordStop === pending) {
+          this.pendingRecordStop = null;
+        }
+      });
+    this.pendingRecordStop = pending;
+    return pending;
+  }
+
+  /** Stop helper recording hooks when no listeners remain. */
+  private sendRecordStop(generation: number | null): void {
+    const helper = this.helper;
+    if (!helper?.alive) return;
+    void this.ackRecordStop(helper, generation);
+  }
+
   /**
    * A helper that ran exited (stopped after an aborted input action, or it
    * crashed). While the indicator is up or someone watches the person's
    * input, start a new one now: the indicator, the kill hotkey and the input
-   * watch live in the helper and must not wait for the next action. At most
-   * one restart per {@link RESTART_EVERY_MS}, so a helper that keeps dying
-   * cannot spin.
+   * watch live in the helper and must not wait for the next action. Native
+   * recording is disarmed on crash (requiring explicit re-subscribe) so hooks
+   * never silently re-arm after a failure. At most one restart per
+   * {@link RESTART_EVERY_MS}, so a helper that keeps dying cannot spin.
    */
-  private onHelperExit(): void {
+  private onHelperExit(helperId: number): void {
+    // Fence by helper instance so a late exit from a superseded helper cannot
+    // clear a replacement helper's active recording subscription or pick, and
+    // clear activeHelperId immediately so delayed frames from this dead helper
+    // are dropped even before the next ensureHelper().
+    if (helperId !== this.activeHelperId) return;
+    this.activeHelperId = 0;
+    this.helper = null;
+    this.activePickCancel?.();
+    if (this.recordListeners.size > 0 || this.recordActiveGeneration !== null) {
+      this.recordActiveGeneration = null;
+      this.recordListeners.clear();
+      if (!this.closed) {
+        this.options.onEvent?.({
+          event: "notice",
+          message:
+            "native recording stopped because the Windows desk helper exited; re-subscribe to resume",
+        });
+      }
+    }
     if (this.closed) return;
-    if (!this.indicator && !this.viewing && this.inputListeners.size === 0)
+    if (
+      !this.indicator &&
+      !this.viewing &&
+      !this.recording &&
+      this.inputListeners.size === 0
+    ) {
       return;
+    }
     const now = Date.now();
     if (now - this.lastRestart < RESTART_EVERY_MS) return;
     this.lastRestart = now;
@@ -703,7 +1231,11 @@ export class WindowsDeskBackend implements DeskBackend {
     });
   }
 
-  private onHelperEvent(event: HelperEvent): void {
+  private onHelperEvent(helperId: number, event: HelperEvent): void {
+    // Ignore stale events from a superseded helper instance.
+    if (helperId !== this.activeHelperId && helperId !== this.pendingHelperId) {
+      return;
+    }
     if (event.event === "input") {
       for (const listener of [...this.inputListeners]) {
         try {
@@ -713,6 +1245,42 @@ export class WindowsDeskBackend implements DeskBackend {
         }
       }
       return;
+    }
+    if (event.event === "record_input") {
+      if (
+        this.closed ||
+        this.recordActiveGeneration === null ||
+        this.recordListeners.size === 0 ||
+        event.generation !== this.recordActiveGeneration
+      ) {
+        return;
+      }
+      const parsed = parseDeskProviderRecordInput(event.input);
+      if (!parsed.ok) return;
+      for (const listener of [...this.recordListeners]) {
+        try {
+          listener(parsed.value);
+        } catch {
+          // One listener's failure must not drop events for other listeners.
+        }
+      }
+      return;
+    }
+    if (event.event === "kill") {
+      if (event.epoch !== undefined && event.epoch > this.helperKillEpoch) {
+        this.helperKillEpoch = event.epoch;
+      }
+      // Local interlock: disarm native recording and picking immediately on kill.
+      this.activePickCancel?.();
+      if (
+        this.recordListeners.size > 0 ||
+        this.recordActiveGeneration !== null
+      ) {
+        const gen = this.recordActiveGeneration;
+        this.recordActiveGeneration = null;
+        this.recordListeners.clear();
+        this.sendRecordStop(gen);
+      }
     }
     this.options.onEvent?.(event);
   }
@@ -727,10 +1295,20 @@ export class WindowsDeskBackend implements DeskBackend {
     await helper.request("viewing", { state: this.viewingState() });
   }
 
+  private async sendRecording(): Promise<void> {
+    const helper = await this.ensureHelper();
+    await helper.request("recording", { state: this.recordingPayload() });
+  }
+
   private indicatorState(): Omit<WindowsIndicatorState, "stewardId"> | null {
     if (!this.indicator) return null;
-    const { stewardName, since, holderKind } = this.indicator;
-    return { stewardName, since, ...(holderKind ? { holderKind } : {}) };
+    const { stewardName, since, holderKind, mode } = this.indicator;
+    return {
+      stewardName,
+      since,
+      ...(holderKind ? { holderKind } : {}),
+      ...(mode ? { mode } : {}),
+    };
   }
 
   private viewingState(): {
@@ -741,12 +1319,81 @@ export class WindowsDeskBackend implements DeskBackend {
     return sanitizeViewing(this.viewing);
   }
 
-  /** Stop active RDP sessions first (allowing live helper `cred_delete`), then stop the helper. Safe to call twice; later actions are refused. */
+  private recordingPayload(): {
+    label: string;
+    since: string;
+    holderKind: "workflow" | "steward";
+  } | null {
+    if (!this.recording) return null;
+    const { label, since, holderKind } = this.recording;
+    return { label, since, holderKind };
+  }
+
+  /** Stop native capture first, then active RDP sessions (allowing live helper `cred_delete`), then stop the helper. Safe to call twice; later actions are refused. */
   async close(): Promise<void> {
+    const hadRecordGen = this.recordActiveGeneration;
+    const hadRecord = this.recordListeners.size > 0 || hadRecordGen !== null;
+    const inFlightStop = this.pendingRecordStop;
+    const hadRecording = this.recording !== null;
     this.closed = true;
+    this.recordActiveGeneration = null;
+    this.recordListeners.clear();
+    this.inputListeners.clear();
+    this.indicator = null;
+    this.viewing = null;
+    this.recording = null;
+    this.currentPickToken = ++this.nextPickToken;
+    this.activePickCancel?.();
     const starting = this.starting;
     this.starting = null;
     try {
+      const live = this.helper;
+      if (live?.alive && (hadRecord || inFlightStop !== null || hadRecording)) {
+        let disarmed = !hadRecord && inFlightStop === null;
+        const cleanups: Promise<unknown>[] = [];
+        if (hadRecord) {
+          cleanups.push(
+            live
+              .request(
+                "record_stop",
+                hadRecordGen !== null ? { generation: hadRecordGen } : {},
+              )
+              .then((reply) => {
+                disarmed = reply["recording"] === false;
+              })
+              .catch(() => {
+                disarmed = false;
+              }),
+          );
+        } else if (inFlightStop !== null) {
+          cleanups.push(
+            inFlightStop
+              .then((ok) => {
+                disarmed = ok;
+              })
+              .catch(() => {
+                disarmed = false;
+              }),
+          );
+        }
+        if (hadRecording) {
+          cleanups.push(
+            live.request("recording", { state: null }).catch(() => undefined),
+          );
+        }
+        await Promise.race([
+          Promise.all(cleanups),
+          new Promise<void>((resolve) => {
+            const t = setTimeout(resolve, 250);
+            t.unref?.();
+          }),
+        ]);
+        // Hard bound on native disarm: require positive `recording === false`
+        // acknowledgement within 250ms, else terminate helper before RDP cleanup.
+        if ((hadRecord || inFlightStop !== null) && !disarmed && live.alive) {
+          live.kill();
+        }
+      }
       await this.rdp.close();
     } finally {
       this.helper?.kill();
@@ -771,8 +1418,14 @@ export class WindowsDeskBackend implements DeskBackend {
     }
     if (this.helper?.alive) return Promise.resolve(this.helper);
     this.helper = null;
+    this.activeHelperId = 0;
     if (!this.starting) {
       const start = this.options.start ?? WindowsHelper.start;
+      const helperId = ++this.nextHelperId;
+      this.pendingHelperId = helperId;
+      // Reset kill epoch before launching the new helper so any kill event
+      // delivered while this instance is still pending preserves its epoch.
+      this.helperKillEpoch = 0;
       this.starting = start({
         command: this.helperCommand,
         env: this.env,
@@ -782,15 +1435,17 @@ export class WindowsDeskBackend implements DeskBackend {
         ...(this.options.abortGraceMs !== undefined
           ? { abortGraceMs: this.options.abortGraceMs }
           : {}),
-        onEvent: (event) => this.onHelperEvent(event),
-        onExit: () => this.onHelperExit(),
+        onEvent: (event) => this.onHelperEvent(helperId, event),
+        onExit: () => this.onHelperExit(helperId),
       })
         .then((helper) => {
+          if (this.pendingHelperId === helperId) this.pendingHelperId = 0;
           if (this.closed) {
             helper.kill();
             throw new WindowsUnavailableError("the Windows desk is stopped");
           }
           this.helper = helper;
+          this.activeHelperId = helperId;
           this.helperStarts += 1;
           this.lastUia = helper.info.uia;
           // A helper that restarted (it died, or hung behind an application)
@@ -810,6 +1465,13 @@ export class WindowsDeskBackend implements DeskBackend {
                 /* reported by the next action */
               });
           }
+          if (this.helperStarts > 1 && this.recording) {
+            void helper
+              .request("recording", { state: this.recordingPayload() })
+              .catch(() => {
+                /* reported by the next action */
+              });
+          }
           // Likewise the input watch, so a pause on input still works.
           if (this.helperStarts > 1 && this.inputListeners.size > 0) {
             void helper.request("watch_input", { on: true }).catch(() => {
@@ -819,6 +1481,7 @@ export class WindowsDeskBackend implements DeskBackend {
           return helper;
         })
         .finally(() => {
+          if (this.pendingHelperId === helperId) this.pendingHelperId = 0;
           this.starting = null;
         });
     }
@@ -830,6 +1493,7 @@ export class WindowsDeskBackend implements DeskBackend {
     action: Exclude<DeskAction, { type: "read_file" | "write_file" | "shell" }>,
     signal: AbortSignal,
     scope: HelperScope | undefined,
+    expectedWindow?: DeskWindowBinding,
   ): Promise<DeskBackendResult> {
     for (const target of targetsOf(action)) {
       const refused = unresolvable(target);
@@ -898,6 +1562,7 @@ export class WindowsDeskBackend implements DeskBackend {
         await call("type", {
           text,
           ...(action.target ? { target: targetArg(action.target) } : {}),
+          ...(expectedWindow ? { expectedWindow } : {}),
         });
         return { ok: true };
 
