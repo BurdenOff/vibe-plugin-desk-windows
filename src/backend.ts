@@ -69,6 +69,8 @@
  * version 2 request gets exactly what it got before, so the Stewards desk
  * traffic of today is unchanged whatever guard version the desk meta runs.
  */
+import { randomBytes } from "node:crypto";
+
 import {
   type DeskActContext,
   type DeskAction,
@@ -555,17 +557,31 @@ export class WindowsDeskBackend implements DeskBackend {
   private currentPickToken = 0;
   /** Latest kill epoch observed from the current helper instance (resets to 0 on restart). */
   private helperKillEpoch = 0;
+  /** Monotonic helper launch IDs fencing stale events/exits from older helper instances. */
+  private nextHelperId = 0;
+  private activeHelperId = 0;
+  private pendingHelperId = 0;
+  /** Per-target session tags verifying ownership on idempotent `cred_delete` retries. */
+  private readonly stagedCredTags = new Map<string, string>();
   /** Cancels the currently active `pickPoint` call, if any (BOFF-19528). */
   private activePickCancel: (() => void) | null = null;
 
   constructor(private readonly options: WindowsDeskOptions = {}) {
     this.env = deskEnv(options.env ?? process.env);
+    const boundedSignal = (
+      callerSignal: AbortSignal | undefined,
+      timeoutMs: number,
+    ): AbortSignal => {
+      const limit = AbortSignal.timeout(timeoutMs);
+      return callerSignal ? AbortSignal.any([callerSignal, limit]) : limit;
+    };
     const helperCredentials: CredentialStager = {
       stage: async (target, username, password, opts) => {
         const helper = await this.ensureHelper();
+        const sessionTag = randomBytes(12).toString("hex");
         const reply = await helper.request(
           "cred_write",
-          { target, username, password },
+          { target, username, password, sessionTag },
           opts?.signal,
         );
         if (reply["exists"] === true) {
@@ -576,17 +592,30 @@ export class WindowsDeskBackend implements DeskBackend {
             { code: "CREDENTIAL_EXISTS" },
           );
         }
+        this.stagedCredTags.set(target, sessionTag);
       },
       delete: async (target, opts) => {
-        // Prefer the already-live helper; if it dies or is forcibly terminated
-        // mid-request during `close()`, retry idempotently on an isolated
-        // one-shot cleanup helper that only deletes the credential and exits.
+        const sessionTag = this.stagedCredTags.get(target);
+        const deleteArgs = {
+          target,
+          ...(sessionTag ? { sessionTag } : {}),
+        };
+        const deleteTimeoutMs = 3_000;
+        // Prefer the already-live helper with a hard request bound; if it dies,
+        // hangs, or is forcibly terminated mid-request during `close()`, retry
+        // safely with session-tag ownership check on an isolated one-shot helper.
         if (this.helper?.alive) {
           try {
-            await this.helper.request("cred_delete", { target }, opts?.signal);
+            await this.helper.request(
+              "cred_delete",
+              deleteArgs,
+              boundedSignal(opts?.signal, deleteTimeoutMs),
+            );
+            this.stagedCredTags.delete(target);
             return true;
           } catch (err) {
             if (!this.closed) throw err;
+            if (this.helper?.alive) this.helper.kill();
           }
         }
         if (this.closed) {
@@ -605,16 +634,22 @@ export class WindowsDeskBackend implements DeskBackend {
           try {
             await cleanupHelper.request(
               "cred_delete",
-              { target },
-              opts?.signal,
+              deleteArgs,
+              boundedSignal(opts?.signal, deleteTimeoutMs),
             );
+            this.stagedCredTags.delete(target);
           } finally {
             cleanupHelper.kill();
           }
           return true;
         }
         const helper = await this.ensureHelper();
-        await helper.request("cred_delete", { target }, opts?.signal);
+        await helper.request(
+          "cred_delete",
+          deleteArgs,
+          boundedSignal(opts?.signal, deleteTimeoutMs),
+        );
+        this.stagedCredTags.delete(target);
         return true;
       },
     };
@@ -705,6 +740,10 @@ export class WindowsDeskBackend implements DeskBackend {
     context: DeskActContext,
   ): Promise<DeskBackendResult> {
     if (this.closed) return fail("DESK_OFFLINE", "the Windows desk is stopped");
+    const expectedWindow = resolveExpectedWindow(action, context);
+    if (!expectedWindow.ok) {
+      return fail(expectedWindow.code, expectedWindow.message);
+    }
     const v3 =
       isV3Request(action) ||
       (action.type === "type" && context.expectedWindow !== undefined);
@@ -715,10 +754,6 @@ export class WindowsDeskBackend implements DeskBackend {
       if (!parsed.ok) {
         return fail("UNSUPPORTED_ON_DESK", `invalid action: ${parsed.error}`);
       }
-    }
-    const expectedWindow = resolveExpectedWindow(action, context);
-    if (!expectedWindow.ok) {
-      return fail(expectedWindow.code, expectedWindow.message);
     }
     try {
       switch (action.type) {
@@ -894,13 +929,12 @@ export class WindowsDeskBackend implements DeskBackend {
       DESK_V3_LIMITS.pickTimeoutMaxMs,
     );
     const deadlineMono = performance.now() + timeoutMs;
-    const deadlineUnixMs = Date.now() + timeoutMs;
     const pickToken = ++this.nextPickToken;
     this.currentPickToken = pickToken;
     // Cancel any prior in-flight pick before starting a new one.
     this.activePickCancel?.();
 
-    // Enforce the hard monotonic deadline and abort signal across helper startup too.
+    // Enforce the hard monotonic deadline, abort signal, and local kill across helper startup too.
     const helper = await new Promise<WindowsHelper | null>((resolve) => {
       let done = false;
       const finishStart = (value: WindowsHelper | null) => {
@@ -908,9 +942,14 @@ export class WindowsDeskBackend implements DeskBackend {
         done = true;
         clearTimeout(startTimer);
         options.signal?.removeEventListener("abort", onStartAbort);
+        if (this.activePickCancel === cancelDuringStart) {
+          this.activePickCancel = null;
+        }
         resolve(value);
       };
       const onStartAbort = () => finishStart(null);
+      const cancelDuringStart = () => finishStart(null);
+      this.activePickCancel = cancelDuringStart;
       const startTimer = setTimeout(
         () => finishStart(null),
         Math.max(1, Math.ceil(deadlineMono - performance.now())),
@@ -979,10 +1018,17 @@ export class WindowsDeskBackend implements DeskBackend {
       if (options.signal) {
         options.signal.addEventListener("abort", onAbort, { once: true });
       }
+      const deadlineMonoMs =
+        activeHelper.info.monoOffsetMs !== undefined
+          ? Math.max(
+              1,
+              Math.floor(deadlineMono + activeHelper.info.monoOffsetMs),
+            )
+          : undefined;
       activeHelper
         .request("pick_point", {
           timeoutMs: remainingMs,
-          deadlineUnixMs,
+          ...(deadlineMonoMs !== undefined ? { deadlineMonoMs } : {}),
           pickToken,
           expectedKillEpoch: this.helperKillEpoch,
         })
@@ -1136,7 +1182,10 @@ export class WindowsDeskBackend implements DeskBackend {
    * never silently re-arm after a failure. At most one restart per
    * {@link RESTART_EVERY_MS}, so a helper that keeps dying cannot spin.
    */
-  private onHelperExit(): void {
+  private onHelperExit(helperId: number): void {
+    // Fence by helper instance so a late exit from a superseded helper cannot
+    // clear a replacement helper's active recording subscription or pick.
+    if (helperId !== this.activeHelperId) return;
     this.activePickCancel?.();
     if (this.recordListeners.size > 0 || this.recordActiveGeneration !== null) {
       this.recordActiveGeneration = null;
@@ -1166,7 +1215,11 @@ export class WindowsDeskBackend implements DeskBackend {
     });
   }
 
-  private onHelperEvent(event: HelperEvent): void {
+  private onHelperEvent(helperId: number, event: HelperEvent): void {
+    // Ignore stale events from a superseded helper instance.
+    if (helperId !== this.activeHelperId && helperId !== this.pendingHelperId) {
+      return;
+    }
     if (event.event === "input") {
       for (const listener of [...this.inputListeners]) {
         try {
@@ -1349,8 +1402,11 @@ export class WindowsDeskBackend implements DeskBackend {
     }
     if (this.helper?.alive) return Promise.resolve(this.helper);
     this.helper = null;
+    this.activeHelperId = 0;
     if (!this.starting) {
       const start = this.options.start ?? WindowsHelper.start;
+      const helperId = ++this.nextHelperId;
+      this.pendingHelperId = helperId;
       this.starting = start({
         command: this.helperCommand,
         env: this.env,
@@ -1360,15 +1416,17 @@ export class WindowsDeskBackend implements DeskBackend {
         ...(this.options.abortGraceMs !== undefined
           ? { abortGraceMs: this.options.abortGraceMs }
           : {}),
-        onEvent: (event) => this.onHelperEvent(event),
-        onExit: () => this.onHelperExit(),
+        onEvent: (event) => this.onHelperEvent(helperId, event),
+        onExit: () => this.onHelperExit(helperId),
       })
         .then((helper) => {
+          if (this.pendingHelperId === helperId) this.pendingHelperId = 0;
           if (this.closed) {
             helper.kill();
             throw new WindowsUnavailableError("the Windows desk is stopped");
           }
           this.helper = helper;
+          this.activeHelperId = helperId;
           this.helperStarts += 1;
           this.helperKillEpoch = 0;
           this.lastUia = helper.info.uia;
@@ -1405,6 +1463,7 @@ export class WindowsDeskBackend implements DeskBackend {
           return helper;
         })
         .finally(() => {
+          if (this.pendingHelperId === helperId) this.pendingHelperId = 0;
           this.starting = null;
         });
     }

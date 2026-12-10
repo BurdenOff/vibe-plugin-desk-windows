@@ -80,6 +80,8 @@ export interface HelperInfo {
   uia: boolean;
   /** Why UI Automation is unavailable, when it is. */
   uiaError?: string;
+  /** Offset (`helperMonoMs - performance.now()`) for end-to-end monotonic deadlines (BOFF-19528). */
+  monoOffsetMs?: number;
 }
 
 export type HelperReply = Record<string, unknown>;
@@ -132,7 +134,8 @@ export function parseHelperEvent(
     const epoch =
       typeof rawEpoch === "number" &&
       Number.isInteger(rawEpoch) &&
-      rawEpoch >= 0
+      rawEpoch >= 0 &&
+      rawEpoch <= 0x7fffffff
         ? rawEpoch
         : undefined;
     return {
@@ -155,7 +158,8 @@ export function parseHelperEvent(
     if (
       typeof rawGen !== "number" ||
       !Number.isInteger(rawGen) ||
-      rawGen <= 0
+      rawGen <= 0 ||
+      rawGen > 0x7fffffff
     ) {
       return null;
     }
@@ -213,6 +217,10 @@ export const HELPER_LIMITS = {
   maxStderr: 2_000,
   /** Longest reply line accepted (a 4K screenshot is about 12 MB of base64). */
   maxLineBytes: 64 * 1024 * 1024,
+  /** Longest outbound request line sent to the helper over stdin. */
+  maxRequestBytes: 8 * 1024 * 1024,
+  /** Maximum concurrent in-flight requests queued on the helper pipe. */
+  maxPendingRequests: 128,
 } as const;
 
 const HELPER_FILES = {
@@ -314,6 +322,13 @@ export class WindowsHelper {
           );
           return;
         }
+        const rawMono = line["monoNowMs"];
+        const monoOffsetMs =
+          typeof rawMono === "number" &&
+          Number.isFinite(rawMono) &&
+          rawMono >= 0
+            ? rawMono - performance.now()
+            : undefined;
         this.infoValue = {
           width: Number(line["width"]),
           height: Number(line["height"]),
@@ -323,6 +338,7 @@ export class WindowsHelper {
           ...(typeof line["uiaError"] === "string"
             ? { uiaError: line["uiaError"] }
             : {}),
+          ...(monoOffsetMs !== undefined ? { monoOffsetMs } : {}),
         };
         finish();
       };
@@ -489,7 +505,24 @@ export class WindowsHelper {
         new HelperError("DESK_OFFLINE", "the action was aborted"),
       );
     }
+    if (this.pending.size >= HELPER_LIMITS.maxPendingRequests) {
+      return Promise.reject(
+        new HelperError(
+          "DESK_OFFLINE",
+          "the Windows desk helper request queue is full",
+        ),
+      );
+    }
     const id = this.nextId++;
+    const payload = `${JSON.stringify({ ...args, op, id })}\n`;
+    if (Buffer.byteLength(payload, "utf8") > HELPER_LIMITS.maxRequestBytes) {
+      return Promise.reject(
+        new HelperError(
+          "DESK_OFFLINE",
+          "the Windows desk helper request exceeded the maximum frame size",
+        ),
+      );
+    }
     return new Promise<HelperReply>((resolve, reject) => {
       let onAbort: (() => void) | undefined;
       const detach = () => {
@@ -535,7 +568,7 @@ export class WindowsHelper {
         };
         signal.addEventListener("abort", onAbort, { once: true });
       }
-      child.stdin?.write(`${JSON.stringify({ ...args, op, id })}\n`);
+      child.stdin?.write(payload);
     });
   }
 

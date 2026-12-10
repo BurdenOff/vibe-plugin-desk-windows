@@ -785,4 +785,106 @@ describe("DeskMatch.window and atomic expectedWindow (BOFF-19528)", () => {
     expect(uacRes.error?.code).toBe("UNEXPECTED_WINDOW");
     await uacDesk.close();
   });
+
+  test("malformed expectedWindow on either action or context consistently returns UNEXPECTED_WINDOW (L2)", async () => {
+    const desk = new WindowsDeskBackend({ start: fakeStarter(), env: {} });
+    const badAction = await desk.act(
+      {
+        type: "type",
+        text: "secret",
+        expectedWindow: { app: "", processName: "notepad" },
+      },
+      ctx(),
+    );
+    expect(badAction.ok).toBe(false);
+    expect(badAction.error?.code).toBe("UNEXPECTED_WINDOW");
+
+    const badCtx = await desk.act(
+      { type: "type", text: "secret" },
+      ctx({ expectedWindow: { app: "", processName: "notepad" } }),
+    );
+    expect(badCtx.ok).toBe(false);
+    expect(badCtx.error?.code).toBe("UNEXPECTED_WINDOW");
+    await desk.close();
+  });
+
+  test("enforces Int32 IPC bounds, outbound request size cap, monotonic pick deadline, and helper-instance event fencing", async () => {
+    // M8: out-of-range Int32 kill epoch and recording generation are rejected.
+    expect(
+      parseHelperEvent({
+        event: "kill",
+        source: "indicator",
+        epoch: 0x80000000,
+      }),
+    ).toEqual({ event: "kill", source: "indicator" });
+    expect(
+      parseHelperEvent({
+        event: "record_input",
+        generation: 0x80000000,
+        input: { kind: "pointer", x: 1, y: 2, button: "left", count: 1 },
+      }),
+    ).toBeNull();
+
+    // M9: oversized outbound request rejected before writing to helper stdin.
+    const desk = new WindowsDeskBackend({ start: fakeStarter(), env: {} });
+    const helper = await getHelper(desk);
+    await expect(
+      helper.request("type", { text: "a".repeat(8 * 1024 * 1024 + 64) }),
+    ).rejects.toThrow(/maximum frame size/);
+    await desk.close();
+
+    // M5 + M6: late exit/event from a superseded helper cannot clear a replacement helper's recording,
+    // and pick_point sends monotonic deadlineMonoMs (never wall-clock deadlineUnixMs).
+    let capturedOnExit1: (() => void) | undefined;
+    let capturedOnEvent1: ((e: HelperEvent) => void) | undefined;
+    let startCount = 0;
+    const pickArgs: Record<string, unknown>[] = [];
+    const start: HelperStarter = async (options) => {
+      startCount += 1;
+      if (startCount === 1) {
+        capturedOnExit1 = options.onExit;
+        capturedOnEvent1 = options.onEvent;
+      }
+      const h = await fakeStarter()(options);
+      Object.defineProperty(h, "info", {
+        value: { ...h.info, monoOffsetMs: 500_000 },
+      });
+      const orig = h.request.bind(h);
+      h.request = (op, args, signal) => {
+        if (op === "pick_point" && args) pickArgs.push(args);
+        return orig(op, args, signal);
+      };
+      return h;
+    };
+    const fencedDesk = new WindowsDeskBackend({ start, env: {} });
+    const h1 = await getHelper(fencedDesk);
+    h1.kill();
+    // Start helper #2 and subscribe to recording.
+    const events: DeskProviderRecordInput[] = [];
+    const unsub = fencedDesk.onRecordInput((e) => events.push(e));
+    await Bun.sleep(100);
+    const h2 = await getHelper(fencedDesk);
+    expect(startCount).toBe(2);
+
+    // Late exit/kill from superseded helper #1 must be ignored.
+    capturedOnExit1?.();
+    capturedOnEvent1?.({ event: "kill", source: "indicator", epoch: 99 });
+    await h2.request("emit_record_input", {
+      input: { kind: "pointer", x: 5, y: 6, button: "left", count: 1 },
+    });
+    await Bun.sleep(30);
+    expect(events).toHaveLength(1);
+    unsub();
+
+    // Monotonic deadlineMonoMs sent on pick_point (no wall-clock deadlineUnixMs).
+    const ac = new AbortController();
+    const p = fencedDesk.pickPoint({ timeoutMs: 2_000, signal: ac.signal });
+    await Bun.sleep(50);
+    expect(pickArgs.length).toBe(1);
+    expect(typeof pickArgs[0]?.["deadlineMonoMs"]).toBe("number");
+    expect(pickArgs[0]?.["deadlineUnixMs"]).toBeUndefined();
+    ac.abort();
+    expect(await p).toBeNull();
+    await fencedDesk.close();
+  });
 });
