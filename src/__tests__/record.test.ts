@@ -846,9 +846,6 @@ describe("DeskMatch.window and atomic expectedWindow (BOFF-19528)", () => {
         capturedOnEvent1 = options.onEvent;
       }
       const h = await fakeStarter()(options);
-      Object.defineProperty(h, "info", {
-        value: { ...h.info, monoOffsetMs: 500_000 },
-      });
       const orig = h.request.bind(h);
       h.request = (op, args, signal) => {
         if (op === "pick_point" && args) pickArgs.push(args);

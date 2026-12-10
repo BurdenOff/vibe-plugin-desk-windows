@@ -61,6 +61,7 @@ if (mode === "ready" || mode === "no-uia") {
     left: -1920,
     top: 0,
     uia: mode === "ready",
+    monoNowMs: Math.max(1, Math.floor(performance.now())),
     ...(mode === "no-uia"
       ? { uiaError: "UI Automation is not registered" }
       : {}),

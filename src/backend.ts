@@ -578,13 +578,17 @@ export class WindowsDeskBackend implements DeskBackend {
     const helperCredentials: CredentialStager = {
       stage: async (target, username, password, opts) => {
         const helper = await this.ensureHelper();
-        const sessionTag = randomBytes(12).toString("hex");
+        const sessionTag = opts?.sessionTag ?? randomBytes(12).toString("hex");
+        // Record sessionTag before cred_write so an interrupted write still
+        // carries ownership verification into cleanup.
+        this.stagedCredTags.set(target, sessionTag);
         const reply = await helper.request(
           "cred_write",
           { target, username, password, sessionTag },
           opts?.signal,
         );
         if (reply["exists"] === true) {
+          this.stagedCredTags.delete(target);
           throw Object.assign(
             new Error(
               "a Windows Credential Manager entry already exists for this target",
@@ -592,14 +596,14 @@ export class WindowsDeskBackend implements DeskBackend {
             { code: "CREDENTIAL_EXISTS" },
           );
         }
-        this.stagedCredTags.set(target, sessionTag);
       },
       delete: async (target, opts) => {
-        const sessionTag = this.stagedCredTags.get(target);
-        const deleteArgs = {
-          target,
-          ...(sessionTag ? { sessionTag } : {}),
-        };
+        const sessionTag = opts?.sessionTag ?? this.stagedCredTags.get(target);
+        if (!sessionTag) {
+          // M7: Never issue an untagged delete that could remove a foreign credential.
+          return false;
+        }
+        const deleteArgs = { target, sessionTag };
         const deleteTimeoutMs = 3_000;
         // Prefer the already-live helper with a hard request bound; if it dies,
         // hangs, or is forcibly terminated mid-request during `close()`, retry
@@ -974,6 +978,13 @@ export class WindowsDeskBackend implements DeskBackend {
     }
 
     const activeHelper = helper;
+    if (activeHelper.monoOffsetMs === undefined) {
+      return null;
+    }
+    const deadlineMonoMs = Math.max(
+      1,
+      Math.floor(deadlineMono + activeHelper.monoOffsetMs),
+    );
     return await new Promise<DeskPickPointResult | null>((resolve) => {
       let settled = false;
       const sendCancel = () => {
@@ -1018,17 +1029,10 @@ export class WindowsDeskBackend implements DeskBackend {
       if (options.signal) {
         options.signal.addEventListener("abort", onAbort, { once: true });
       }
-      const deadlineMonoMs =
-        activeHelper.info.monoOffsetMs !== undefined
-          ? Math.max(
-              1,
-              Math.floor(deadlineMono + activeHelper.info.monoOffsetMs),
-            )
-          : undefined;
       activeHelper
         .request("pick_point", {
           timeoutMs: remainingMs,
-          ...(deadlineMonoMs !== undefined ? { deadlineMonoMs } : {}),
+          deadlineMonoMs,
           pickToken,
           expectedKillEpoch: this.helperKillEpoch,
         })
@@ -1184,8 +1188,12 @@ export class WindowsDeskBackend implements DeskBackend {
    */
   private onHelperExit(helperId: number): void {
     // Fence by helper instance so a late exit from a superseded helper cannot
-    // clear a replacement helper's active recording subscription or pick.
+    // clear a replacement helper's active recording subscription or pick, and
+    // clear activeHelperId immediately so delayed frames from this dead helper
+    // are dropped even before the next ensureHelper().
     if (helperId !== this.activeHelperId) return;
+    this.activeHelperId = 0;
+    this.helper = null;
     this.activePickCancel?.();
     if (this.recordListeners.size > 0 || this.recordActiveGeneration !== null) {
       this.recordActiveGeneration = null;
@@ -1407,6 +1415,9 @@ export class WindowsDeskBackend implements DeskBackend {
       const start = this.options.start ?? WindowsHelper.start;
       const helperId = ++this.nextHelperId;
       this.pendingHelperId = helperId;
+      // Reset kill epoch before launching the new helper so any kill event
+      // delivered while this instance is still pending preserves its epoch.
+      this.helperKillEpoch = 0;
       this.starting = start({
         command: this.helperCommand,
         env: this.env,
@@ -1428,7 +1439,6 @@ export class WindowsDeskBackend implements DeskBackend {
           this.helper = helper;
           this.activeHelperId = helperId;
           this.helperStarts += 1;
-          this.helperKillEpoch = 0;
           this.lastUia = helper.info.uia;
           // A helper that restarted (it died, or hung behind an application)
           // shows the indicator again before any action, so the person never

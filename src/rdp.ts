@@ -657,6 +657,7 @@ export class RdpSessionManager {
                 qualifiedUser,
                 password,
                 linked.signal,
+                sessionId,
               );
             } catch (err) {
               // If the target already had a pre-existing credential, we do not
@@ -760,7 +761,7 @@ export class RdpSessionManager {
           let credentialDeleted = true;
           if (credentialOwned) {
             credentialDeleted = await this.withTargetLock(cmdkeyTarget, () =>
-              this.deleteCredentialTarget(cmdkeyTarget, secrets),
+              this.deleteCredentialTarget(cmdkeyTarget, secrets, sessionId),
             );
           }
 
@@ -1010,9 +1011,15 @@ export class RdpSessionManager {
       if (rawMarker !== null) {
         try {
           const parsed = JSON.parse(rawMarker) as {
+            sessionId?: unknown;
             target?: unknown;
             hasCredential?: unknown;
           };
+          const markerSessionTag =
+            typeof parsed.sessionId === "string" &&
+            /^[A-Za-z0-9_-]{1,64}$/.test(parsed.sessionId)
+              ? parsed.sessionId
+              : undefined;
           if (
             parsed.hasCredential === true &&
             isSafeCmdkeyTarget(parsed.target)
@@ -1035,6 +1042,7 @@ export class RdpSessionManager {
                 const deleted = await this.deleteCredentialTarget(
                   canonicalTarget,
                   [],
+                  markerSessionTag,
                 );
                 if (deleted) {
                   result.deletedTargets += 1;
@@ -1333,6 +1341,7 @@ export class RdpSessionManager {
     qualifiedUser: string,
     password: string,
     signal?: AbortSignal,
+    sessionTag?: string,
   ): Promise<void> {
     const stager = this.credentialStager;
     if (!stager) {
@@ -1342,12 +1351,14 @@ export class RdpSessionManager {
       );
     }
     try {
-      await stager.stage(
-        cmdkeyTarget,
-        qualifiedUser,
-        password,
-        signal ? { signal } : undefined,
-      );
+      const opts =
+        signal || sessionTag
+          ? {
+              ...(signal ? { signal } : {}),
+              ...(sessionTag ? { sessionTag } : {}),
+            }
+          : undefined;
+      await stager.stage(cmdkeyTarget, qualifiedUser, password, opts);
     } catch (err) {
       if (errorCodeOf(err) === "CREDENTIAL_EXISTS") {
         throw err;
@@ -1367,10 +1378,14 @@ export class RdpSessionManager {
   private async deleteCredentialTarget(
     cmdkeyTarget: string,
     secrets: readonly string[],
+    sessionTag?: string,
   ): Promise<boolean> {
     if (this.credentialStager) {
       try {
-        const ok = await this.credentialStager.delete(cmdkeyTarget);
+        const ok = await this.credentialStager.delete(
+          cmdkeyTarget,
+          sessionTag ? { sessionTag } : undefined,
+        );
         if (!ok) {
           this.log.warn(
             `credential stager delete for ${cmdkeyTarget} returned false`,

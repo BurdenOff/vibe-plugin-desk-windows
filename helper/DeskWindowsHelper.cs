@@ -478,6 +478,7 @@ namespace VibeDeskWindows
         public const int WTSConnectState = 8;
         public const int WTSSessionInfoEx = 25;
         public const int WTS_SESSIONSTATE_LOCK = 0;
+        public const int WTS_SESSIONSTATE_UNLOCK = 1;
         public const int WTSActive = 0;
 
         [DllImport("user32.dll", CharSet = CharSet.Unicode)]
@@ -2837,8 +2838,20 @@ namespace VibeDeskWindows
                 {
                     return false;
                 }
-                locked = Marshal.ReadInt32(buffer, 16) == Native.WTS_SESSIONSTATE_LOCK;
-                return true;
+                int flags = Marshal.ReadInt32(buffer, 16);
+                // M2: Accept only explicit LOCK (0) or UNLOCK (1); treat WTS_SESSIONSTATE_UNKNOWN
+                // and any other value as unverifiable so bound input fails closed.
+                if (flags == Native.WTS_SESSIONSTATE_LOCK)
+                {
+                    locked = true;
+                    return true;
+                }
+                if (flags == Native.WTS_SESSIONSTATE_UNLOCK)
+                {
+                    locked = false;
+                    return true;
+                }
+                return false;
             }
             finally
             {
@@ -2922,10 +2935,11 @@ namespace VibeDeskWindows
             return !TryQueryConsentRunning(out running) || running;
         }
 
-        /// <summary>Tri-state check for a visible UAC consent window on the user desktop; fails closed if EnumWindows fails.</summary>
+        /// <summary>Tri-state check for a visible UAC consent window on the user desktop; fails closed if EnumWindows fails or any visible window owner is unverifiable.</summary>
         private static bool TryQueryConsentWindowShown(out bool shown)
         {
             bool found = false;
+            bool unresolved = false;
             bool ok = Native.EnumWindows(delegate (IntPtr hWnd, IntPtr unused)
             {
                 if (!Native.IsWindowVisible(hWnd) || Native.IsIconic(hWnd))
@@ -2934,20 +2948,37 @@ namespace VibeDeskWindows
                 }
                 uint pid;
                 Native.GetWindowThreadProcessId(hWnd, out pid);
-                if (pid != 0)
+                if (pid == 0)
                 {
-                    string proc = ProcessNameOfPid(pid);
-                    string exe = VerifiedExeName(pid);
-                    if (string.Equals(proc, "consent", StringComparison.OrdinalIgnoreCase)
-                        || string.Equals(exe, "consent.exe", StringComparison.OrdinalIgnoreCase))
+                    if (Native.IsWindow(hWnd) && Native.IsWindowVisible(hWnd))
                     {
-                        found = true;
-                        return false;
+                        unresolved = true;
                     }
+                    return true;
+                }
+                if (pid == ownPid)
+                {
+                    return true;
+                }
+                string proc = ProcessNameOfPid(pid);
+                string exe = VerifiedExeName(pid);
+                if (proc.Length == 0 && exe == null)
+                {
+                    if (Native.IsWindow(hWnd) && Native.IsWindowVisible(hWnd))
+                    {
+                        unresolved = true;
+                    }
+                    return true;
+                }
+                if (string.Equals(proc, "consent", StringComparison.OrdinalIgnoreCase)
+                    || string.Equals(exe, "consent.exe", StringComparison.OrdinalIgnoreCase))
+                {
+                    found = true;
+                    return false;
                 }
                 return true;
             }, IntPtr.Zero);
-            if (!ok && !found)
+            if ((!ok && !found) || (unresolved && !found))
             {
                 shown = false;
                 return false;
@@ -3964,19 +3995,16 @@ namespace VibeDeskWindows
                 WriteSafe(revokedReply);
                 return;
             }
-            long effectiveMs = timeoutMs;
-            if (request.ContainsKey("deadlineMonoMs") && request["deadlineMonoMs"] != null)
+            long deadlineMonoMs;
+            if (!TryGetStrictPositiveLong(request, "deadlineMonoMs", out deadlineMonoMs))
             {
-                long deadlineMonoMs;
-                if (!TryGetStrictPositiveLong(request, "deadlineMonoMs", out deadlineMonoMs))
-                {
-                    throw new OpException("INVALID_INPUT", "pick_point deadlineMonoMs must be an exact positive integer");
-                }
-                long remainingByMono = deadlineMonoMs - (long)Native.GetTickCount64();
-                if (remainingByMono < effectiveMs)
-                {
-                    effectiveMs = remainingByMono;
-                }
+                throw new OpException("INVALID_INPUT", "pick_point requires an exact positive integer deadlineMonoMs");
+            }
+            long effectiveMs = timeoutMs;
+            long remainingByMono = deadlineMonoMs - (long)Native.GetTickCount64();
+            if (remainingByMono < effectiveMs)
+            {
+                effectiveMs = remainingByMono;
             }
             if (effectiveMs <= 0)
             {
@@ -4208,43 +4236,44 @@ namespace VibeDeskWindows
         {
             string target = ValidateCredTarget(request);
             string sessionTag = ValidateOptionalSessionTag(request);
-            if (sessionTag != null)
+            // M7: Always inspect existing credential via CredReadW before deleting so
+            // retries and recovery sweeps can never delete a foreign user credential.
+            IntPtr existingPtr = IntPtr.Zero;
+            if (!Native.CredReadW(target, Native.CRED_TYPE_GENERIC, 0, out existingPtr))
             {
-                IntPtr existingPtr = IntPtr.Zero;
-                if (!Native.CredReadW(target, Native.CRED_TYPE_GENERIC, 0, out existingPtr))
+                int readErr = Marshal.GetLastWin32Error();
+                if (readErr == Native.ERROR_NOT_FOUND)
                 {
-                    int readErr = Marshal.GetLastWin32Error();
-                    if (readErr == Native.ERROR_NOT_FOUND)
-                    {
-                        Dictionary<string, object> goneReply = new Dictionary<string, object>();
-                        goneReply["deleted"] = false;
-                        goneReply["notFound"] = true;
-                        return goneReply;
-                    }
-                    throw new OpException("CREDENTIAL_FAILED", "CredReadW failed (win32 error " + readErr + ")");
+                    Dictionary<string, object> goneReply = new Dictionary<string, object>();
+                    goneReply["deleted"] = false;
+                    goneReply["notFound"] = true;
+                    return goneReply;
                 }
-                string comment = null;
-                try
+                throw new OpException("CREDENTIAL_FAILED", "CredReadW failed (win32 error " + readErr + ")");
+            }
+            string comment = null;
+            try
+            {
+                Native.CREDENTIAL existing = (Native.CREDENTIAL)Marshal.PtrToStructure(existingPtr, typeof(Native.CREDENTIAL));
+                comment = existing.Comment;
+            }
+            finally
+            {
+                if (existingPtr != IntPtr.Zero)
                 {
-                    Native.CREDENTIAL existing = (Native.CREDENTIAL)Marshal.PtrToStructure(existingPtr, typeof(Native.CREDENTIAL));
-                    comment = existing.Comment;
+                    Native.CredFree(existingPtr);
                 }
-                finally
-                {
-                    if (existingPtr != IntPtr.Zero)
-                    {
-                        Native.CredFree(existingPtr);
-                    }
-                }
-                string marker = "[" + sessionTag + "]";
-                if (string.IsNullOrEmpty(comment) || comment.IndexOf(marker, StringComparison.Ordinal) < 0)
-                {
-                    Dictionary<string, object> skipReply = new Dictionary<string, object>();
-                    skipReply["deleted"] = false;
-                    skipReply["notFound"] = false;
-                    skipReply["skippedForeign"] = true;
-                    return skipReply;
-                }
+            }
+            bool owned = !string.IsNullOrEmpty(comment)
+                && comment.StartsWith("Temporary VibeControls RDP session credential", StringComparison.Ordinal)
+                && (sessionTag == null || comment.IndexOf("[" + sessionTag + "]", StringComparison.Ordinal) >= 0);
+            if (!owned)
+            {
+                Dictionary<string, object> skipReply = new Dictionary<string, object>();
+                skipReply["deleted"] = false;
+                skipReply["notFound"] = false;
+                skipReply["skippedForeign"] = true;
+                return skipReply;
             }
             bool deleted = Native.CredDeleteW(target, Native.CRED_TYPE_GENERIC, 0);
             bool notFound = false;
@@ -4895,19 +4924,8 @@ namespace VibeDeskWindows
                 failReason = "out_of_scope";
                 return false;
             }
-            bool appOk;
-            if (binding.App.IndexOf('\\') >= 0 || binding.App.IndexOf('/') >= 0)
-            {
-                // H2: When caller supplies a full executable path, require an exact kernel image path match.
-                string expectedFull = binding.App;
-                try { expectedFull = Path.GetFullPath(binding.App); } catch (Exception) { }
-                appOk = string.Equals(exeFullPath, expectedFull, StringComparison.OrdinalIgnoreCase);
-            }
-            else
-            {
-                appOk = string.Equals(exeName, binding.App, StringComparison.OrdinalIgnoreCase)
-                    || (binding.App.IndexOf('.') < 0 && string.Equals(procName, binding.App, StringComparison.OrdinalIgnoreCase));
-            }
+            bool appOk = string.Equals(exeName, binding.App, StringComparison.OrdinalIgnoreCase)
+                || (binding.App.IndexOf('.') < 0 && string.Equals(procName, binding.App, StringComparison.OrdinalIgnoreCase));
             bool procOk = string.Equals(procName, binding.ProcessName, StringComparison.OrdinalIgnoreCase)
                 || string.Equals(AppName(procName), AppName(binding.ProcessName), StringComparison.OrdinalIgnoreCase);
             bool titleOk = binding.WindowTitle == null || string.Equals(title, binding.WindowTitle, StringComparison.Ordinal);
@@ -5047,7 +5065,7 @@ namespace VibeDeskWindows
         private static Dictionary<string, object> OpType(Dictionary<string, object> request)
         {
             string text = GetString(request, "text") ?? "";
-            if (request.ContainsKey("target") && request["target"] != null && !(request["target"] is Dictionary<string, object>))
+            if (request.ContainsKey("target") && !(request["target"] is Dictionary<string, object>))
             {
                 throw new OpException("INVALID_INPUT", "type target must be an object");
             }
@@ -5272,6 +5290,12 @@ namespace VibeDeskWindows
                                 "foreground window changed while typing; stopped",
                                 Detail("expectedApp", expectedBinding.Value.App));
                         }
+                        if (targetedElement != null && !FocusedElementMatchesTarget(targetedElement, boundWin.Pid))
+                        {
+                            throw new OpException("UNEXPECTED_WINDOW",
+                                "focused control changed while typing; stopped",
+                                Detail("reason", "focused_element_mismatch"));
+                        }
                     }
                     RequireNoHeldModifier();
                     Send(inputs, expectedBinding.HasValue);
@@ -5292,6 +5316,12 @@ namespace VibeDeskWindows
                     throw new OpException("UNEXPECTED_WINDOW",
                         "foreground window changed before typing completed; stopped",
                         Detail("expectedApp", expectedBinding.Value.App));
+                }
+                if (targetedElement != null && !FocusedElementMatchesTarget(targetedElement, boundWin.Pid))
+                {
+                    throw new OpException("UNEXPECTED_WINDOW",
+                        "focused control changed before typing completed; stopped",
+                        Detail("reason", "focused_element_mismatch"));
                 }
             }
             RequireNoHeldModifier();
@@ -8343,10 +8373,13 @@ namespace VibeDeskWindows
             }
             finally
             {
-                // M4: Never allow native recording or picking to outlive the controls/Stop UI pump.
-                if (VibeDeskWindows.RecordInput.IsRecordingActive || PickPoint.IsActive)
+                // M4: Unconditionally mark controls exited and bump revocation epoch BEFORE
+                // teardown so an in-flight record_start can never arm after the Stop UI pump exits.
+                controlsExited = true;
+                bool hadActive = VibeDeskWindows.RecordInput.IsRecordingActive || PickPoint.IsActive;
+                int stopEpoch = InputHooks.EmergencyStop();
+                if (hadActive)
                 {
-                    int stopEpoch = InputHooks.EmergencyStop();
                     ThreadPool.QueueUserWorkItem(delegate
                     {
                         Dictionary<string, object> msg = new Dictionary<string, object>();
@@ -8697,7 +8730,7 @@ namespace VibeDeskWindows
             }
             lock (stateLock)
             {
-                if (shutdown || InputHooks.RevocationEpoch != expectedEpoch
+                if (shutdown || !StewardControls.IsRunning || InputHooks.RevocationEpoch != expectedEpoch
                     || currentGeneration != generation || generation <= killedGeneration)
                 {
                     StopOnHookThread(0, out unusedDisarmed);
@@ -9317,6 +9350,7 @@ namespace VibeDeskWindows
         private static System.Windows.Forms.Timer timer;
         private static object pendingId;
         private static int currentPickToken;
+        private static int armedEpoch;
         private static long activeDeadlineTick;
         private static volatile bool active;
         private static volatile bool settled = true;
@@ -9430,6 +9464,7 @@ namespace VibeDeskWindows
                         // Atomic activation under pickLock: assign pendingId only once armed.
                         pendingId = requestId;
                         currentPickToken = pickToken;
+                        armedEpoch = expectedEpoch;
                         activeDeadlineTick = deadlineTick;
                         pickedButton = null;
                         settled = false;
@@ -9625,7 +9660,8 @@ namespace VibeDeskWindows
                         Dictionary<string, object> settledPoint = null;
                         lock (pickLock)
                         {
-                            if (active && !settled && ownerToken != 0 && ownerToken == currentPickToken)
+                            if (active && !settled && InputHooks.RevocationEpoch == armedEpoch
+                                && ownerToken != 0 && ownerToken == currentPickToken)
                             {
                                 settled = true;
                                 settledId = pendingId;
@@ -9670,7 +9706,7 @@ namespace VibeDeskWindows
                         bool swallow = false;
                         lock (pickLock)
                         {
-                            if (!active || settled)
+                            if (!active || settled || InputHooks.RevocationEpoch != armedEpoch)
                             {
                                 return Native.CallNextHookEx(IntPtr.Zero, code, wParam, lParam);
                             }
@@ -9735,7 +9771,7 @@ namespace VibeDeskWindows
                         bool shouldCancel = false;
                         lock (pickLock)
                         {
-                            if (!active || settled)
+                            if (!active || settled || InputHooks.RevocationEpoch != armedEpoch)
                             {
                                 return Native.CallNextHookEx(IntPtr.Zero, code, wParam, lParam);
                             }
@@ -9776,11 +9812,22 @@ namespace VibeDeskWindows
 
         private static Thread thread;
         private static ControlWindow window;
+        private static volatile bool controlsExited;
         private static readonly ManualResetEvent started = new ManualResetEvent(false);
         private static readonly ManualResetEvent stopped = new ManualResetEvent(false);
 
+        public static bool IsRunning
+        {
+            get
+            {
+                ControlWindow current = window;
+                return !controlsExited && current != null && current.IsHandleCreated && !current.IsDisposed;
+            }
+        }
+
         public static void Start()
         {
+            controlsExited = false;
             thread = new Thread(Loop);
             thread.IsBackground = true;
             thread.Name = "steward-controls";
@@ -10062,10 +10109,13 @@ namespace VibeDeskWindows
             }
             finally
             {
-                // M4: Never allow native recording or picking to outlive the controls/Stop UI pump.
-                if (VibeDeskWindows.RecordInput.IsRecordingActive || PickPoint.IsActive)
+                // M4: Unconditionally mark controls exited and bump revocation epoch BEFORE
+                // teardown so an in-flight record_start can never arm after the Stop UI pump exits.
+                controlsExited = true;
+                bool hadActive = VibeDeskWindows.RecordInput.IsRecordingActive || PickPoint.IsActive;
+                int stopEpoch = InputHooks.EmergencyStop();
+                if (hadActive)
                 {
-                    int stopEpoch = InputHooks.EmergencyStop();
                     ThreadPool.QueueUserWorkItem(delegate
                     {
                         Dictionary<string, object> msg = new Dictionary<string, object>();
@@ -10385,25 +10435,31 @@ namespace VibeDeskWindows
                 }
                 catch (Exception ex)
                 {
-                    DisposeSurface(newOverlays, newTray, newTrayMenu);
-                    DestroyIndicator();
-                    if (inputRecordingGeneration != 0)
+                    // M4: Revoke capture BEFORE removing the last visible Stop surface.
+                    int stopEpoch = -1;
+                    bool hadInputRec = inputRecordingGeneration != 0;
+                    if (hadInputRec)
                     {
-                        // Fail closed: never leave native capture armed without visible banner + Stop button.
                         inputRecordingGeneration = 0;
                         if (emergencyStopOnFailure)
                         {
-                            int stopEpoch = InputHooks.EmergencyStop();
-                            ThreadPool.QueueUserWorkItem(delegate
-                            {
-                                Helper.Emit("notice", "message", "recording stopped because the recording banner failed to render: " + ex.Message);
-                                Dictionary<string, object> msg = new Dictionary<string, object>();
-                                msg["event"] = "kill";
-                                msg["source"] = "indicator";
-                                msg["epoch"] = stopEpoch;
-                                Helper.WriteSafe(msg);
-                            });
+                            stopEpoch = InputHooks.EmergencyStop();
                         }
+                    }
+                    DisposeSurface(newOverlays, newTray, newTrayMenu);
+                    DestroyIndicator();
+                    if (hadInputRec && emergencyStopOnFailure && stopEpoch >= 0)
+                    {
+                        int publishedEpoch = stopEpoch;
+                        ThreadPool.QueueUserWorkItem(delegate
+                        {
+                            Helper.Emit("notice", "message", "recording stopped because the recording banner failed to render: " + ex.Message);
+                            Dictionary<string, object> msg = new Dictionary<string, object>();
+                            msg["event"] = "kill";
+                            msg["source"] = "indicator";
+                            msg["epoch"] = publishedEpoch;
+                            Helper.WriteSafe(msg);
+                        });
                     }
                 }
             }

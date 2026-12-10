@@ -80,8 +80,6 @@ export interface HelperInfo {
   uia: boolean;
   /** Why UI Automation is unavailable, when it is. */
   uiaError?: string;
-  /** Offset (`helperMonoMs - performance.now()`) for end-to-end monotonic deadlines (BOFF-19528). */
-  monoOffsetMs?: number;
 }
 
 export type HelperReply = Record<string, unknown>;
@@ -257,6 +255,7 @@ export class WindowsHelper {
   private stderr = "";
   private exited = false;
   private infoValue: HelperInfo | null = null;
+  private monoOffsetMsValue: number | undefined = undefined;
   private onReady: ((line: Record<string, unknown>) => void) | null = null;
 
   private constructor(private readonly options: HelperOptions) {}
@@ -271,6 +270,11 @@ export class WindowsHelper {
   get info(): HelperInfo {
     if (!this.infoValue) throw new Error("the helper has not started");
     return this.infoValue;
+  }
+
+  /** Monotonic offset (`helperMonoMs - performance.now()`), if reported at ready. */
+  get monoOffsetMs(): number | undefined {
+    return this.monoOffsetMsValue;
   }
 
   /** False once the process exited or was stopped. */
@@ -323,7 +327,7 @@ export class WindowsHelper {
           return;
         }
         const rawMono = line["monoNowMs"];
-        const monoOffsetMs =
+        this.monoOffsetMsValue =
           typeof rawMono === "number" &&
           Number.isFinite(rawMono) &&
           rawMono >= 0
@@ -338,7 +342,6 @@ export class WindowsHelper {
           ...(typeof line["uiaError"] === "string"
             ? { uiaError: line["uiaError"] }
             : {}),
-          ...(monoOffsetMs !== undefined ? { monoOffsetMs } : {}),
         };
         finish();
       };

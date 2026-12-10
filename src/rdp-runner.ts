@@ -40,10 +40,13 @@ export interface CredentialStager {
     target: string,
     username: string,
     password: string,
-    options?: { signal?: AbortSignal },
+    options?: { signal?: AbortSignal; sessionTag?: string },
   ): Promise<void>;
 
-  delete(target: string, options?: { signal?: AbortSignal }): Promise<boolean>;
+  delete(
+    target: string,
+    options?: { signal?: AbortSignal; sessionTag?: string },
+  ): Promise<boolean>;
 }
 
 /** Result of running a short-lived command via argv array. */
