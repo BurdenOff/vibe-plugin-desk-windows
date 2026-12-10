@@ -599,11 +599,15 @@ export class WindowsDeskBackend implements DeskBackend {
       },
       delete: async (target, opts) => {
         const sessionTag = opts?.sessionTag ?? this.stagedCredTags.get(target);
-        if (!sessionTag) {
-          // M7: Never issue an untagged delete that could remove a foreign credential.
+        if (!sessionTag && opts?.legacyMarker !== true) {
+          // M7: Never issue an untagged delete unless explicitly sweeping a legacy
+          // pre-sessionTag marker (the helper still checks the VibeControls comment prefix).
           return false;
         }
-        const deleteArgs = { target, sessionTag };
+        const deleteArgs = {
+          target,
+          ...(sessionTag ? { sessionTag } : {}),
+        };
         const deleteTimeoutMs = 3_000;
         const applyDeleteReply = (reply: HelperReply): boolean => {
           const confirmed =

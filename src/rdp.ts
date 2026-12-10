@@ -652,13 +652,14 @@ export class RdpSessionManager {
 
             // M7: Persist the session-tagged crash-recovery marker BEFORE staging
             // so a crash immediately after CredWriteW still leaves the target and
-            // sessionId tag on disk for startup recovery. Ownership is verified via
-            // sessionId before deletion, so a pre-existing foreign credential is
-            // never deleted even if staging reports CREDENTIAL_EXISTS.
+            // sessionId tag on disk for startup recovery. Best-effort ownership
+            // verification via sessionId runs before deletion (CredDeleteW is
+            // non-atomic), avoiding deletion of pre-existing entries on CREDENTIAL_EXISTS.
             const markerPayload = JSON.stringify({
               sessionId,
               target: cmdkeyTarget,
               hasCredential: true,
+              sessionTagged: true,
               createdAt: this.now().toISOString(),
             });
             await this.fs.writeFileExclusive(markerPath, markerPayload);
@@ -1016,8 +1017,11 @@ export class RdpSessionManager {
             sessionId?: unknown;
             target?: unknown;
             hasCredential?: unknown;
+            sessionTagged?: unknown;
           };
+          const isSessionTagged = parsed.sessionTagged === true;
           const markerSessionTag =
+            isSessionTagged &&
             typeof parsed.sessionId === "string" &&
             /^[A-Za-z0-9_-]{1,64}$/.test(parsed.sessionId)
               ? parsed.sessionId
@@ -1032,6 +1036,17 @@ export class RdpSessionManager {
               this.inFlightTargets.has(canonicalTarget)
             ) {
               skippedActiveTarget = true;
+            } else if (
+              isSessionTagged &&
+              (!this.credentialStager || !markerSessionTag)
+            ) {
+              // M7: A session-tagged pre-stage marker cannot be deleted via
+              // untagged cmdkey /delete; retain the marker until a stager-backed
+              // manager can verify ownership by sessionTag.
+              credentialDeleted = false;
+              result.errors.push(
+                `cannot verify session-tagged credential ownership for ${canonicalTarget} in ${entry} without native credential stager; retaining ${CLEANUP_MARKER_NAME}`,
+              );
             } else {
               await this.withTargetLock(canonicalTarget, async () => {
                 if (
@@ -1045,6 +1060,7 @@ export class RdpSessionManager {
                   canonicalTarget,
                   [],
                   markerSessionTag,
+                  !isSessionTagged,
                 );
                 if (deleted) {
                   result.deletedTargets += 1;
@@ -1381,13 +1397,18 @@ export class RdpSessionManager {
     cmdkeyTarget: string,
     secrets: readonly string[],
     sessionTag?: string,
+    legacyMarker = false,
   ): Promise<boolean> {
     if (this.credentialStager) {
       try {
-        const ok = await this.credentialStager.delete(
-          cmdkeyTarget,
-          sessionTag ? { sessionTag } : undefined,
-        );
+        const opts =
+          sessionTag || legacyMarker
+            ? {
+                ...(sessionTag ? { sessionTag } : {}),
+                ...(legacyMarker ? { legacyMarker: true } : {}),
+              }
+            : undefined;
+        const ok = await this.credentialStager.delete(cmdkeyTarget, opts);
         if (!ok) {
           this.log.warn(
             `credential stager delete for ${cmdkeyTarget} returned false`,
@@ -1402,6 +1423,13 @@ export class RdpSessionManager {
         this.log.warn(`credential delete for ${cmdkeyTarget} failed: ${msg}`);
         return false;
       }
+    }
+    if (sessionTag) {
+      // Never fall back to untagged cmdkey /delete for a session-tagged marker.
+      this.log.warn(
+        `refusing untagged cmdkey /delete for session-tagged target ${cmdkeyTarget}`,
+      );
+      return false;
     }
     // Non-secret fallback only (never passes any password on argv).
     try {

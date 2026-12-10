@@ -4237,8 +4237,8 @@ namespace VibeDeskWindows
         {
             string target = ValidateCredTarget(request);
             string sessionTag = ValidateOptionalSessionTag(request);
-            // M7: Always inspect existing credential via CredReadW before deleting so
-            // retries and recovery sweeps can never delete a foreign user credential.
+            // M7: Best-effort ownership check via CredReadW before CredDeleteW so retries
+            // and recovery sweeps avoid deleting foreign user entries (CredDeleteW is non-atomic).
             IntPtr existingPtr = IntPtr.Zero;
             if (!Native.CredReadW(target, Native.CRED_TYPE_GENERIC, 0, out existingPtr))
             {

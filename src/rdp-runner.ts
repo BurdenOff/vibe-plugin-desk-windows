@@ -45,7 +45,11 @@ export interface CredentialStager {
 
   delete(
     target: string,
-    options?: { signal?: AbortSignal; sessionTag?: string },
+    options?: {
+      signal?: AbortSignal;
+      sessionTag?: string;
+      legacyMarker?: boolean;
+    },
   ): Promise<boolean>;
 }
 
