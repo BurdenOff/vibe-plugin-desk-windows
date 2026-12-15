@@ -100,7 +100,14 @@ $tree.Size = New-Size 300 150
 $folder = $tree.Nodes.Add('Folder')
 [void] $folder.Nodes.Add('Child')
 
-$form.Controls.AddRange(@($label, $press, $twinA, $twinB, $later, $name, $secret, $agree, $size, $tree))
+$notes = New-Object System.Windows.Forms.TextBox
+$notes.Name = 'notesBox'
+$notes.AccessibleName = 'Notes'
+$notes.MaxLength = 32767
+$notes.Location = New-Point 335 90
+$notes.Size = New-Size 195 28
+
+$form.Controls.AddRange(@($label, $press, $twinA, $twinB, $later, $name, $secret, $agree, $size, $tree, $notes))
 $form.Add_Shown({
     $form.Activate()
     $bounds = $form.Bounds

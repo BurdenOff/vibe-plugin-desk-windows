@@ -538,6 +538,32 @@ function handleV3(req: Fields & { op: string }): Fields {
           );
         }
       }
+      if (process.env.FAKE_TYPE_SHORT_SEND === "1") {
+        if (isFields(expected)) {
+          throw new Refusal(
+            "UNEXPECTED_WINDOW",
+            "Windows blocked bound keystroke delivery (UIPI or secure desktop transition; inserted 1 of 2, error 5)",
+            { reason: "input_blocked" },
+          );
+        }
+        throw new Refusal(
+          "DESK_OFFLINE",
+          "Windows accepted only 12 of 32 input events (error 0): the target runs as administrator, the secure desktop is showing, or the input queue is full",
+        );
+      }
+      if (process.env.FAKE_TYPE_HUNG === "1") {
+        if (isFields(expected)) {
+          throw new Refusal(
+            "UNEXPECTED_WINDOW",
+            "target window stopped responding while draining typed input (timed out after 3000ms); remaining characters were not sent",
+            { reason: "target_unresponsive" },
+          );
+        }
+        throw new Refusal(
+          "DESK_OFFLINE",
+          "target window stopped responding while draining typed input (timed out after 3000ms); remaining characters were not sent",
+        );
+      }
       return { via: "uia", echo: req };
     }
     case "malformed-tree":
@@ -814,6 +840,29 @@ process.stdin.on("data", (chunk: Buffer) => {
         break;
       case "focus_window":
         write({ id: req.id, ok: true, title: `${String(req["app"])} window` });
+        break;
+      case "type":
+        if (process.env.FAKE_TYPE_SHORT_SEND === "1") {
+          write({
+            id: req.id,
+            ok: false,
+            code: "DESK_OFFLINE",
+            message:
+              "Windows accepted only 12 of 32 input events (error 0): the target runs as administrator, the secure desktop is showing, or the input queue is full",
+          });
+          break;
+        }
+        if (process.env.FAKE_TYPE_HUNG === "1") {
+          write({
+            id: req.id,
+            ok: false,
+            code: "DESK_OFFLINE",
+            message:
+              "target window stopped responding while draining typed input (timed out after 3000ms); remaining characters were not sent",
+          });
+          break;
+        }
+        write({ id: req.id, ok: true, echo: req });
         break;
       default:
         write({ id: req.id, ok: true, echo: req });

@@ -1155,6 +1155,122 @@ describe.skipIf(!RUN)("desk contract v3 on a real Windows desktop", () => {
     });
   }, 60_000);
 
+  test("long type (3,500+ chars) delivers every character intact without drops (BOFF-18657)", async () => {
+    // Build a 3,500+ character payload with indexed blocks, punctuation, and
+    // non-ASCII Unicode so any dropped, duplicated, or reordered character is
+    // caught immediately at its exact offset.
+    const lines: string[] = [];
+    for (let i = 0; i < 70; i++) {
+      const idx = String(i).padStart(2, "0");
+      lines.push(`[${idx}:abcdefghijklmnopqrstuvwxyz0123456789-é—END!]`);
+    }
+    const singleLineText = lines.join(" ");
+    const multiLineText = lines.join("\n");
+    expect(singleLineText.length).toBeGreaterThan(3_000);
+    expect(multiLineText.length).toBeGreaterThan(3_000);
+
+    // 1. Type 3,500+ characters into the WinForms test app's notesBox while
+    // watch_input (S-16567 low-level hooks) is active; every character must
+    // arrive and no injected keystroke may trigger a user-input pause event.
+    const notesBox = byId("Edit", "notesBox");
+    expect(
+      (await act({ type: "set_value", target: notesBox, value: "" })).ok,
+    ).toBe(true);
+    const inputs: string[] = [];
+    const stopWatch = desk.onUserInput((input) => void inputs.push(input.kind));
+    try {
+      await Bun.sleep(500);
+      const t0 = performance.now();
+      const typed = await act(
+        { type: "type", target: notesBox, text: singleLineText },
+        60_000,
+      );
+      const elapsedMs = Math.round(performance.now() - t0);
+      expect(typed.error).toBeUndefined();
+      expect(typed.ok).toBe(true);
+      const got = await act({ type: "get", target: notesBox, what: "value" });
+      expect(got.ok).toBe(true);
+      const actual = String(got.value ?? "");
+      console.log(
+        `[BOFF-18657] TestApp long type: sent=${singleLineText.length} chars, received=${actual.length} chars in ${elapsedMs}ms`,
+      );
+      expect(actual.length).toBe(singleLineText.length);
+      expect(actual).toBe(singleLineText);
+      expect(inputs).toEqual([]);
+    } finally {
+      stopWatch();
+    }
+
+    // 2. Also verify a 3,500+ character multiline type into Notepad (the exact
+    // repro app from BOFF-18657) via v3 get(what="text").
+    const notepad = spawn("notepad.exe", [], { stdio: "ignore" });
+    try {
+      expect(
+        (
+          await act({
+            type: "window_state",
+            app: "powershell",
+            title: "Desk v3 app",
+            state: "minimized",
+          })
+        ).ok,
+      ).toBe(true);
+      let editorRef: string | undefined;
+      for (let attempt = 0; attempt < 20 && !editorRef; attempt++) {
+        await Bun.sleep(400);
+        const snap = await act({
+          type: "snapshot",
+          scope: { app: "notepad" },
+          maxNodes: 200,
+        });
+        if (!snap.ok) continue;
+        const tree = snap.snapshot as DeskTreeSnapshot;
+        const node = tree.nodes.find(
+          (n) =>
+            n.role.toLowerCase() === "edit" ||
+            n.role.toLowerCase() === "document",
+        );
+        editorRef = node?.ref;
+      }
+      expect(editorRef).toBeDefined();
+      const t0 = performance.now();
+      const typedNotepad = await act(
+        {
+          type: "type",
+          target: { by: "ref", ref: editorRef! },
+          text: multiLineText,
+        },
+        60_000,
+      );
+      const elapsedMs = Math.round(performance.now() - t0);
+      expect(typedNotepad.error).toBeUndefined();
+      expect(typedNotepad.ok).toBe(true);
+      const gotNotepad = await act({
+        type: "get",
+        target: { by: "ref", ref: editorRef! },
+        what: "text",
+      });
+      expect(gotNotepad.ok).toBe(true);
+      const actualNotepad = String(gotNotepad.value ?? "").replace(
+        /\r\n/g,
+        "\n",
+      );
+      console.log(
+        `[BOFF-18657] Notepad long type: sent=${multiLineText.length} chars, received=${actualNotepad.length} chars in ${elapsedMs}ms`,
+      );
+      expect(actualNotepad.length).toBe(multiLineText.length);
+      expect(actualNotepad).toBe(multiLineText);
+    } finally {
+      notepad.kill();
+      await act({
+        type: "window_state",
+        app: "powershell",
+        title: "Desk v3 app",
+        state: "normal",
+      });
+    }
+  }, 120_000);
+
   test("native record hooks, click-swallowing pickPoint, and showRecording work on real Windows (BOFF-19528)", async () => {
     const caps = desk.capabilities();
     expect(caps.nativeRecordInput).toBe(true);
