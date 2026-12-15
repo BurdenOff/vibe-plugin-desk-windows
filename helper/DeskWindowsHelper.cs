@@ -5634,6 +5634,8 @@ namespace VibeDeskWindows
                     {
                         windowProbeHwnd = ActiveInputWindow(drainRoot);
                         windowHasBeforeLen = TryGetEditTextLength(windowProbeHwnd, expectedBinding.HasValue, out windowBeforeLen);
+                        // Recheck guards immediately before SendInput because SendMessageTimeoutW may block.
+                        VerifyTypingGuards(typingPid, expectedBinding, boundWin, targetedElement, startEpoch, "while typing");
                     }
                     Send(inputs, expectedBinding.HasValue);
                     sentUnitsSinceDrain += inputs.Count / 2;
@@ -5663,6 +5665,8 @@ namespace VibeDeskWindows
                 {
                     windowProbeHwnd = ActiveInputWindow(drainRoot);
                     windowHasBeforeLen = TryGetEditTextLength(windowProbeHwnd, expectedBinding.HasValue, out windowBeforeLen);
+                    // Recheck guards immediately before SendInput because SendMessageTimeoutW may block.
+                    VerifyTypingGuards(typingPid, expectedBinding, boundWin, targetedElement, startEpoch, "before typing completed");
                 }
                 Send(inputs, expectedBinding.HasValue);
                 sentUnitsSinceDrain += inputs.Count / 2;

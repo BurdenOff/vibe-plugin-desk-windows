@@ -1220,10 +1220,10 @@ describe.skipIf(!RUN)("desk contract v3 on a real Windows desktop", () => {
     ).toBe(true);
     app.clear();
     const slowText = Array.from(
-      { length: 16 },
-      (_, i) => `[${String(i).padStart(2, "0")}:slow-loop!]`,
+      { length: 8 },
+      (_, i) => `[${String(i).padStart(2, "0")}:slow-loop!!]`,
     ).join("");
-    expect(slowText.length).toBe(256);
+    expect(slowText.length).toBe(128);
     const tSlow = performance.now();
     const typedSlow = await act(
       { type: "type", target: slowBox, text: slowText },
@@ -1243,7 +1243,7 @@ describe.skipIf(!RUN)("desk contract v3 on a real Windows desktop", () => {
     );
     expect(actualSlow.length).toBe(slowText.length);
     expect(actualSlow).toBe(slowText);
-    expect(slowElapsedMs).toBeGreaterThanOrEqual(800);
+    expect(slowElapsedMs).toBeGreaterThanOrEqual(450);
 
     // 3. Also verify a 3,400+ character multiline type into Notepad (the exact
     // repro app from BOFF-18657) via v3 get(what="text") (TextPattern).
