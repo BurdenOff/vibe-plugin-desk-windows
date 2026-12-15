@@ -110,6 +110,18 @@ describe("checkTypedText", () => {
     );
     refused(() => checkTypedText("\u001b[2J"));
   });
+
+  test("preserves long mixed ASCII, Unicode, surrogate pairs and folds CRLF (BOFF-18657)", () => {
+    const blocks = Array.from(
+      { length: 120 },
+      (_, i) => `[${String(i).padStart(3, "0")}:abcXYZ0123456789-é—😀!]`,
+    );
+    const input = blocks.join("\r\n");
+    const out = checkTypedText(input);
+    expect(out.length).toBeGreaterThan(3_000);
+    expect(out).toBe(blocks.join("\n"));
+    expect(out).not.toContain("\r");
+  });
 });
 
 describe("scrollNotches", () => {

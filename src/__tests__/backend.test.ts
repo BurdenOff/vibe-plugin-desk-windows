@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { writeFileSync } from "node:fs";
+import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
 import {
@@ -830,5 +830,116 @@ describe("an aborted input action stops at once (S-16567)", () => {
     expect(starts).toBe(2);
     stop();
     await desk.close();
+  });
+});
+
+describe("reliable long typing and queue draining (BOFF-18657)", () => {
+  test("delivers 3,500+ char payloads verbatim over the helper pipe in v2 and v3", async () => {
+    const received: string[] = [];
+    const start: HelperStarter = async (options) => {
+      const helper = await fakeStarter()(options);
+      const original = helper.request.bind(helper);
+      helper.request = (op, args = {}, signal) => {
+        if (op === "type" && typeof args["text"] === "string") {
+          received.push(args["text"]);
+        }
+        return original(op, args, signal);
+      };
+      return helper;
+    };
+    const desk = new WindowsDeskBackend({ start, env: {} });
+    const longText = Array.from(
+      { length: 70 },
+      (_, i) =>
+        `[${String(i).padStart(2, "0")}:abcdefghijklmnopqrstuvwxyz0123456789-é—END!]`,
+    ).join("\n");
+    expect(longText.length).toBeGreaterThan(3_000);
+
+    expect(await desk.act({ type: "type", text: longText }, context())).toEqual(
+      { ok: true },
+    );
+    expect(
+      await desk.act(
+        {
+          type: "type",
+          text: longText,
+          expectedWindow: { app: "notepad.exe", processName: "notepad" },
+        },
+        context(),
+      ),
+    ).toEqual({ ok: true });
+    expect(received).toEqual([longText, longText]);
+    await desk.close();
+  });
+
+  test("surfaces SendInput short counts and unresponsive drain timeouts as explicit errors", async () => {
+    const shortDesk = backend("ready", [], { FAKE_TYPE_SHORT_SEND: "1" });
+    const v2Short = await shortDesk.act(
+      { type: "type", text: "a".repeat(3_500) },
+      context(),
+    );
+    expect(v2Short.ok).toBe(false);
+    expect(v2Short.error?.code).toBe("DESK_OFFLINE");
+    expect(v2Short.error?.message).toContain("12 of 32");
+
+    const v3Short = await shortDesk.act(
+      {
+        type: "type",
+        text: "bound",
+        expectedWindow: { app: "notepad.exe", processName: "notepad" },
+      },
+      context(),
+    );
+    expect(v3Short.ok).toBe(false);
+    expect(v3Short.error?.code).toBe("UNEXPECTED_WINDOW");
+    expect(v3Short.error?.detail).toEqual({ reason: "input_blocked" });
+    await shortDesk.close();
+
+    const hungDesk = backend("ready", [], { FAKE_TYPE_HUNG: "1" });
+    const v2Hung = await hungDesk.act(
+      { type: "type", text: "a".repeat(3_500) },
+      context(),
+    );
+    expect(v2Hung.ok).toBe(false);
+    expect(v2Hung.error?.code).toBe("DESK_OFFLINE");
+    expect(v2Hung.error?.message).toContain("stopped responding");
+
+    const v3Hung = await hungDesk.act(
+      {
+        type: "type",
+        text: "bound",
+        expectedWindow: { app: "notepad.exe", processName: "notepad" },
+      },
+      context(),
+    );
+    expect(v3Hung.ok).toBe(false);
+    expect(v3Hung.error?.code).toBe("UNEXPECTED_WINDOW");
+    expect(v3Hung.error?.detail).toEqual({ reason: "target_unresponsive" });
+    await hungDesk.close();
+  });
+
+  test("DeskWindowsHelper.cs enforces conservative chunking, SendInput count check, WM_NULL drain and kill-switch guards", () => {
+    const helperCs = readFileSync(
+      join(import.meta.dir, "..", "..", "helper", "DeskWindowsHelper.cs"),
+      "utf8",
+    );
+    const chunkMatch = /private const int TypeChunk\s*=\s*(\d+);/.exec(
+      helperCs,
+    );
+    expect(chunkMatch).not.toBeNull();
+    const typeChunk = Number(chunkMatch![1]);
+    expect(typeChunk).toBeGreaterThanOrEqual(8);
+    expect(typeChunk).toBeLessThanOrEqual(32);
+
+    expect(helperCs).toContain("Native.SetLastError(0)");
+    expect(helperCs).toContain("SendMessageTimeoutW");
+    expect(helperCs).toContain("WM_NULL");
+    expect(helperCs).toContain("WM_GETTEXTLENGTH");
+    expect(helperCs).toContain("SMTO_ABORTIFHUNG");
+    expect(helperCs).toContain("IsTextEditWindow");
+    expect(helperCs).toContain("DrainTypedInputQueue");
+    expect(helperCs).toContain("if (sent != (uint)batch.Length)");
+    expect(helperCs).toContain("InputHooks.RevocationEpoch != startEpoch");
+    expect(helperCs).toContain("char.IsHighSurrogate");
   });
 });

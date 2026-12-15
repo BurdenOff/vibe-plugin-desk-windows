@@ -496,6 +496,27 @@ namespace VibeDeskWindows
         [DllImport("user32.dll", SetLastError = true)]
         public static extern bool PostMessageW(IntPtr hWnd, uint message, IntPtr wParam, IntPtr lParam);
 
+        // Foreground window message-queue drain during chunked typing (BOFF-18657).
+        public const uint WM_NULL = 0x0000;
+        public const uint WM_GETTEXTLENGTH = 0x000E;
+        public const uint SMTO_ABORTIFHUNG = 0x0002;
+        public const int ERROR_ACCESS_DENIED = 5;
+        public const int ERROR_INVALID_WINDOW_HANDLE = 1400;
+        public const int ERROR_TIMEOUT = 1460;
+
+        [DllImport("kernel32.dll")]
+        public static extern void SetLastError(uint dwErrCode);
+
+        [DllImport("user32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+        public static extern IntPtr SendMessageTimeoutW(
+            IntPtr hWnd,
+            uint msg,
+            IntPtr wParam,
+            IntPtr lParam,
+            uint flags,
+            uint timeoutMs,
+            out IntPtr result);
+
         [DllImport("wtsapi32.dll", SetLastError = true)]
         public static extern bool WTSQuerySessionInformationW(IntPtr server, int sessionId, int infoClass, out IntPtr buffer, out int bytes);
 
@@ -609,7 +630,20 @@ namespace VibeDeskWindows
         private const int MaxWindows = 50;
         /// <summary>Top-level windows walked for a snapshot, front to back. Masking walks them all.</summary>
         private const int MaxWalkedWindows = 40;
-        private const int TypeChunk = 64;
+        /// <summary>UTF-16 code units per SendInput chunk (32 INPUT events), sized below Win32/RDP queue burst limits (BOFF-18657).</summary>
+        private const int TypeChunk = 16;
+        /// <summary>Brief yield after SendInput when draining non-edit windows via WM_NULL.</summary>
+        private const int TypeChunkYieldMs = 10;
+        /// <summary>Poll slice while waiting for an Edit/RichEdit control's WM_GETTEXTLENGTH to consume a chunk.</summary>
+        private const int TypeDrainPollMs = 5;
+        /// <summary>Quiet period after a partial length change (e.g. replaced selection or MaxLength) before moving on.</summary>
+        private const int TypeDrainSettleMs = 45;
+        /// <summary>Quiet period before disabling WM_GETTEXTLENGTH probing on a control that does not advance length.</summary>
+        private const int TypeDrainNoChangeMs = 35;
+        /// <summary>Fallback bounded sleep when no foreground window is available for WM_NULL message-queue draining.</summary>
+        private const int TypeDrainFallbackMs = 15;
+        /// <summary>Maximum time (ms) to wait for the target window's message loop to answer WM_NULL/WM_GETTEXTLENGTH between chunks.</summary>
+        private const uint TypeDrainTimeoutMs = 3000;
         private const int MaxNotches = 100;
 
         private static readonly Regex SecretName = new Regex(
@@ -4336,16 +4370,20 @@ namespace VibeDeskWindows
             }
             Native.INPUT[] batch = inputs.ToArray();
             uint sent = Native.SendInput((uint)batch.Length, batch, Marshal.SizeOf(typeof(Native.INPUT)));
-            if (sent != batch.Length)
+            if (sent != (uint)batch.Length)
             {
+                int err = Marshal.GetLastWin32Error();
                 if (unexpectedWindowOnBlock)
                 {
                     throw new OpException("UNEXPECTED_WINDOW",
-                        "Windows blocked bound keystroke delivery (UIPI or secure desktop transition)",
+                        "Windows blocked bound keystroke delivery (UIPI or secure desktop transition; inserted "
+                        + sent + " of " + batch.Length + ", error " + err + ")",
                         Detail("reason", "input_blocked"));
                 }
                 throw new OpException("DESK_OFFLINE",
-                    "Windows blocked the input: the target runs as administrator, or the secure desktop is showing");
+                    "Windows accepted only " + sent + " of " + batch.Length
+                    + " input events (error " + err
+                    + "): the target runs as administrator, the secure desktop is showing, or the input queue is full");
             }
         }
 
@@ -5063,6 +5101,290 @@ namespace VibeDeskWindows
             }
         }
 
+        /// <summary>
+        /// Returns the focused child window of the foreground thread when available,
+        /// otherwise the foreground window itself (or preferredRoot if valid).
+        /// </summary>
+        private static IntPtr ActiveInputWindow(IntPtr preferredRoot)
+        {
+            IntPtr fg = Native.GetForegroundWindow();
+            if (fg == IntPtr.Zero)
+            {
+                return preferredRoot != IntPtr.Zero && Native.IsWindow(preferredRoot) ? preferredRoot : IntPtr.Zero;
+            }
+            uint unusedPid;
+            uint fgThread = Native.GetWindowThreadProcessId(fg, out unusedPid);
+            if (fgThread != 0)
+            {
+                Native.GUITHREADINFO info = new Native.GUITHREADINFO();
+                info.cbSize = Marshal.SizeOf(typeof(Native.GUITHREADINFO));
+                if (Native.GetGUIThreadInfo(fgThread, ref info)
+                    && info.hwndFocus != IntPtr.Zero
+                    && Native.IsWindow(info.hwndFocus))
+                {
+                    return info.hwndFocus;
+                }
+            }
+            return Native.IsWindow(fg) ? fg : IntPtr.Zero;
+        }
+
+        /// <summary>
+        /// True when hwnd is a non-password child Win32 Edit or RichEdit control
+        /// whose WM_GETTEXTLENGTH reflects consumed characters.
+        /// </summary>
+        private static bool IsTextEditWindow(IntPtr hwnd)
+        {
+            if (hwnd == IntPtr.Zero || !Native.IsWindow(hwnd))
+            {
+                return false;
+            }
+            long style = Native.Style(hwnd);
+            if ((style & Native.WS_CHILD) == 0 || (style & Native.ES_PASSWORD) != 0)
+            {
+                return false;
+            }
+            StringBuilder cls = new StringBuilder(128);
+            int len = Native.GetClassNameW(hwnd, cls, cls.Capacity);
+            if (len <= 0)
+            {
+                return false;
+            }
+            string name = cls.ToString();
+            return string.Equals(name, "Edit", StringComparison.OrdinalIgnoreCase)
+                || name.IndexOf("RichEdit", StringComparison.OrdinalIgnoreCase) >= 0
+                || name.IndexOf(".EDIT.", StringComparison.OrdinalIgnoreCase) >= 0;
+        }
+
+        /// <summary>
+        /// Sends a synchronous Win32 message with SMTO_ABORTIFHUNG after clearing
+        /// the thread last-error value so unspecified timeouts never inherit stale
+        /// Win32 errors. Returns true on delivery, false when the window handle is
+        /// unavailable or on the current thread, and throws on UIPI denial or timeout.
+        /// </summary>
+        private static bool SendWindowMessageTimeout(
+            IntPtr hwnd,
+            uint msg,
+            bool unexpectedWindowOnBlock,
+            out IntPtr result)
+        {
+            result = IntPtr.Zero;
+            if (hwnd == IntPtr.Zero || !Native.IsWindow(hwnd))
+            {
+                return false;
+            }
+            uint unusedPid;
+            uint targetThread = Native.GetWindowThreadProcessId(hwnd, out unusedPid);
+            if (targetThread == 0 || targetThread == Native.GetCurrentThreadId())
+            {
+                return false;
+            }
+            // SendMessageTimeoutW does not always set last error on timeout/failure;
+            // clear it immediately beforehand so stale errors cannot bypass timeout handling.
+            Native.SetLastError(0);
+            IntPtr ok = Native.SendMessageTimeoutW(
+                hwnd,
+                msg,
+                IntPtr.Zero,
+                IntPtr.Zero,
+                Native.SMTO_ABORTIFHUNG,
+                TypeDrainTimeoutMs,
+                out result);
+            if (ok != IntPtr.Zero)
+            {
+                return true;
+            }
+            int err = Marshal.GetLastWin32Error();
+            if (err == Native.ERROR_ACCESS_DENIED)
+            {
+                if (unexpectedWindowOnBlock)
+                {
+                    throw new OpException("UNEXPECTED_WINDOW",
+                        "target window rejected message-queue sync while typing (UIPI / elevated window)",
+                        Detail("reason", "input_blocked"));
+                }
+                throw new OpException("DESK_OFFLINE",
+                    "Windows blocked message-queue synchronization while typing: the target window may run as administrator");
+            }
+            if (err == Native.ERROR_INVALID_WINDOW_HANDLE || !Native.IsWindow(hwnd))
+            {
+                return false;
+            }
+            if (err == Native.ERROR_TIMEOUT || err == 0)
+            {
+                if (unexpectedWindowOnBlock)
+                {
+                    throw new OpException("UNEXPECTED_WINDOW",
+                        "target window stopped responding while draining typed input (timed out after "
+                        + TypeDrainTimeoutMs + "ms); remaining characters were not sent",
+                        Detail("reason", "target_unresponsive"));
+                }
+                throw new OpException("DESK_OFFLINE",
+                    "target window stopped responding while draining typed input (timed out after "
+                    + TypeDrainTimeoutMs + "ms); remaining characters were not sent");
+            }
+            return false;
+        }
+
+        private static bool SyncWindowQueue(IntPtr hwnd, bool unexpectedWindowOnBlock)
+        {
+            IntPtr unused;
+            return SendWindowMessageTimeout(hwnd, Native.WM_NULL, unexpectedWindowOnBlock, out unused);
+        }
+
+        private static bool TryGetEditTextLength(IntPtr hwnd, bool unexpectedWindowOnBlock, out int length)
+        {
+            length = -1;
+            if (!IsTextEditWindow(hwnd))
+            {
+                return false;
+            }
+            IntPtr result;
+            if (!SendWindowMessageTimeout(hwnd, Native.WM_GETTEXTLENGTH, unexpectedWindowOnBlock, out result))
+            {
+                return false;
+            }
+            long len64 = result.ToInt64();
+            if (len64 < 0 || len64 > int.MaxValue)
+            {
+                return false;
+            }
+            length = (int)len64;
+            return true;
+        }
+
+        /// <summary>
+        /// Waits for the foreground target window to consume the just-submitted
+        /// SendInput chunk so Win32/RDP input queues do not overflow and silently
+        /// drop KEYEVENTF_UNICODE events (BOFF-18657). For Edit/RichEdit controls,
+        /// observes WM_GETTEXTLENGTH as an explicit input-consumption barrier;
+        /// otherwise synchronizes via WM_NULL with SMTO_ABORTIFHUNG and falls back
+        /// to a bounded sleep when no foreground window is available.
+        /// </summary>
+        private static void DrainTypedInputQueue(
+            IntPtr preferredRoot,
+            IntPtr probeHwnd,
+            bool hasBeforeLen,
+            int beforeLen,
+            int sentChars,
+            ref bool lengthProbeSupported,
+            bool unexpectedWindowOnBlock,
+            int startEpoch)
+        {
+            if (hasBeforeLen && sentChars > 0 && probeHwnd != IntPtr.Zero)
+            {
+                int expectedMinLen = beforeLen <= int.MaxValue - sentChars ? beforeLen + sentChars : int.MaxValue;
+                int lastLen = beforeLen;
+                bool sawChange = false;
+                Stopwatch clock = Stopwatch.StartNew();
+                long lastProgressMs = 0;
+                long hardCapMs = (long)TypeDrainTimeoutMs * 3;
+                for (;;)
+                {
+                    if (InputHooks.RevocationEpoch != startEpoch)
+                    {
+                        throw new OpException("DESK_OFFLINE", "typing stopped: the kill switch was triggered");
+                    }
+                    Thread.Sleep(TypeDrainPollMs);
+                    int curLen;
+                    if (!TryGetEditTextLength(probeHwnd, unexpectedWindowOnBlock, out curLen))
+                    {
+                        break;
+                    }
+                    long elapsedMs = clock.ElapsedMilliseconds;
+                    if (curLen >= expectedMinLen)
+                    {
+                        SyncWindowQueue(probeHwnd, unexpectedWindowOnBlock);
+                        return;
+                    }
+                    if (curLen != lastLen)
+                    {
+                        lastLen = curLen;
+                        sawChange = true;
+                        lastProgressMs = elapsedMs;
+                    }
+                    else if (sawChange && elapsedMs - lastProgressMs >= TypeDrainSettleMs)
+                    {
+                        // Text length changed (e.g. replaced a selection, hit MaxLength, or
+                        // single-line edit ignored newline) and has stabilized.
+                        SyncWindowQueue(probeHwnd, unexpectedWindowOnBlock);
+                        return;
+                    }
+                    else if (!sawChange && elapsedMs >= TypeDrainNoChangeMs)
+                    {
+                        // Control did not advance WM_GETTEXTLENGTH (read-only, custom control,
+                        // or identical-length replacement); stop polling length for this op.
+                        lengthProbeSupported = false;
+                        break;
+                    }
+                    if (elapsedMs - lastProgressMs >= TypeDrainTimeoutMs || elapsedMs >= hardCapMs)
+                    {
+                        if (unexpectedWindowOnBlock)
+                        {
+                            throw new OpException("UNEXPECTED_WINDOW",
+                                "target window stopped consuming typed input (timed out after "
+                                + TypeDrainTimeoutMs + "ms); remaining characters were not sent",
+                                Detail("reason", "target_unresponsive"));
+                        }
+                        throw new OpException("DESK_OFFLINE",
+                            "target window stopped consuming typed input (timed out after "
+                            + TypeDrainTimeoutMs + "ms); remaining characters were not sent");
+                    }
+                }
+            }
+
+            IntPtr targetHwnd = ActiveInputWindow(preferredRoot);
+            if (targetHwnd == IntPtr.Zero)
+            {
+                Thread.Sleep(TypeDrainFallbackMs);
+                return;
+            }
+            bool syncedBefore = SyncWindowQueue(targetHwnd, unexpectedWindowOnBlock);
+            Thread.Sleep(TypeChunkYieldMs);
+            IntPtr postHwnd = ActiveInputWindow(preferredRoot);
+            bool syncedAfter = postHwnd != IntPtr.Zero && SyncWindowQueue(postHwnd, unexpectedWindowOnBlock);
+            if (!syncedBefore && !syncedAfter)
+            {
+                Thread.Sleep(TypeDrainFallbackMs);
+            }
+        }
+
+        private static void VerifyTypingGuards(
+            uint typingPid,
+            ExpectedWindowBinding? expectedBinding,
+            VerifiedBoundWindow boundWin,
+            AutomationElement targetedElement,
+            int startEpoch,
+            string phase)
+        {
+            if (InputHooks.RevocationEpoch != startEpoch)
+            {
+                throw new OpException("DESK_OFFLINE", "typing stopped: the kill switch was triggered");
+            }
+            RequireSameFront(typingPid);
+            if (expectedBinding.HasValue)
+            {
+                VerifiedBoundWindow live = RequireExpectedWindow(
+                    expectedBinding.Value, ForegroundRoot(), true, boundWin.CreationTime, "foreground");
+                if (live.Root != boundWin.Root || live.Pid != boundWin.Pid)
+                {
+                    throw new OpException("UNEXPECTED_WINDOW",
+                        "foreground window changed " + phase + "; stopped",
+                        Detail("expectedApp", expectedBinding.Value.App));
+                }
+                if (targetedElement != null && !FocusedElementMatchesTarget(targetedElement, boundWin.Pid))
+                {
+                    throw new OpException("UNEXPECTED_WINDOW",
+                        "focused control changed " + phase + "; stopped",
+                        Detail("reason", "focused_element_mismatch"));
+                }
+            }
+            else
+            {
+                RequireDrivable(Native.GetForegroundWindow());
+            }
+            RequireNoHeldModifier();
+        }
+
         private static Dictionary<string, object> OpType(Dictionary<string, object> request)
         {
             string text = GetString(request, "text") ?? "";
@@ -5256,13 +5578,37 @@ namespace VibeDeskWindows
                 }
             }
             RequireNoHeldModifier();
+            int startEpoch = InputHooks.RevocationEpoch;
+            // Never probe WM_GETTEXTLENGTH on password/secret controls.
+            bool allowLengthProbe = true;
+            if (targetedElement != null)
+            {
+                try
+                {
+                    if (targetedElement.Current.IsPassword || SecretName.IsMatch(targetedElement.Current.Name ?? ""))
+                    {
+                        allowLengthProbe = false;
+                    }
+                }
+                catch (Exception)
+                {
+                    allowLengthProbe = false;
+                }
+            }
+            bool lengthProbeSupported = allowLengthProbe;
             // For bound typing, verify foreground + focus + process identity before every single keystroke.
             int chunk = expectedBinding.HasValue ? 1 : (appScope != null ? ScopedTypeChunk : TypeChunk);
             // The keystrokes go to the window in front, whatever was focused.
             RequireDrivable(Native.GetForegroundWindow());
+            IntPtr drainRoot = expectedBinding.HasValue ? boundWin.Root : targetRoot;
             List<Native.INPUT> inputs = new List<Native.INPUT>();
-            foreach (char unit in text)
+            int sentUnitsSinceDrain = 0;
+            IntPtr windowProbeHwnd = IntPtr.Zero;
+            int windowBeforeLen = -1;
+            bool windowHasBeforeLen = false;
+            for (int i = 0; i < text.Length; i++)
             {
+                char unit = text[i];
                 if (unit == '\n')
                 {
                     inputs.Add(Key(0x0D, false, false));
@@ -5278,55 +5624,66 @@ namespace VibeDeskWindows
                     inputs.Add(Unicode(unit, false));
                     inputs.Add(Unicode(unit, true));
                 }
-                if (inputs.Count >= chunk * 2)
+                bool splitSurrogate = char.IsHighSurrogate(unit)
+                    && i + 1 < text.Length
+                    && char.IsLowSurrogate(text[i + 1]);
+                if (inputs.Count >= chunk * 2 && !splitSurrogate)
                 {
-                    RequireSameFront(typingPid);
-                    if (expectedBinding.HasValue)
+                    VerifyTypingGuards(typingPid, expectedBinding, boundWin, targetedElement, startEpoch, "while typing");
+                    if (sentUnitsSinceDrain == 0 && lengthProbeSupported)
                     {
-                        VerifiedBoundWindow live = RequireExpectedWindow(
-                            expectedBinding.Value, ForegroundRoot(), true, boundWin.CreationTime, "foreground");
-                        if (live.Root != boundWin.Root || live.Pid != boundWin.Pid)
-                        {
-                            throw new OpException("UNEXPECTED_WINDOW",
-                                "foreground window changed while typing; stopped",
-                                Detail("expectedApp", expectedBinding.Value.App));
-                        }
-                        if (targetedElement != null && !FocusedElementMatchesTarget(targetedElement, boundWin.Pid))
-                        {
-                            throw new OpException("UNEXPECTED_WINDOW",
-                                "focused control changed while typing; stopped",
-                                Detail("reason", "focused_element_mismatch"));
-                        }
+                        windowProbeHwnd = ActiveInputWindow(drainRoot);
+                        windowHasBeforeLen = TryGetEditTextLength(windowProbeHwnd, expectedBinding.HasValue, out windowBeforeLen);
+                        // Recheck guards immediately before SendInput because SendMessageTimeoutW may block.
+                        VerifyTypingGuards(typingPid, expectedBinding, boundWin, targetedElement, startEpoch, "while typing");
                     }
-                    RequireNoHeldModifier();
                     Send(inputs, expectedBinding.HasValue);
+                    sentUnitsSinceDrain += inputs.Count / 2;
                     inputs.Clear();
-                    if (!expectedBinding.HasValue)
+                    if (!expectedBinding.HasValue || sentUnitsSinceDrain >= TypeChunk)
                     {
-                        Thread.Sleep(5); // let the application drain its queue
+                        DrainTypedInputQueue(
+                            drainRoot,
+                            windowProbeHwnd,
+                            windowHasBeforeLen,
+                            windowBeforeLen,
+                            sentUnitsSinceDrain,
+                            ref lengthProbeSupported,
+                            expectedBinding.HasValue,
+                            startEpoch);
+                        sentUnitsSinceDrain = 0;
+                        windowProbeHwnd = IntPtr.Zero;
+                        windowBeforeLen = -1;
+                        windowHasBeforeLen = false;
                     }
                 }
             }
-            RequireSameFront(typingPid);
-            if (expectedBinding.HasValue)
+            if (inputs.Count > 0)
             {
-                VerifiedBoundWindow live = RequireExpectedWindow(
-                    expectedBinding.Value, ForegroundRoot(), true, boundWin.CreationTime, "foreground");
-                if (live.Root != boundWin.Root || live.Pid != boundWin.Pid)
+                VerifyTypingGuards(typingPid, expectedBinding, boundWin, targetedElement, startEpoch, "before typing completed");
+                if (sentUnitsSinceDrain == 0 && lengthProbeSupported)
                 {
-                    throw new OpException("UNEXPECTED_WINDOW",
-                        "foreground window changed before typing completed; stopped",
-                        Detail("expectedApp", expectedBinding.Value.App));
+                    windowProbeHwnd = ActiveInputWindow(drainRoot);
+                    windowHasBeforeLen = TryGetEditTextLength(windowProbeHwnd, expectedBinding.HasValue, out windowBeforeLen);
+                    // Recheck guards immediately before SendInput because SendMessageTimeoutW may block.
+                    VerifyTypingGuards(typingPid, expectedBinding, boundWin, targetedElement, startEpoch, "before typing completed");
                 }
-                if (targetedElement != null && !FocusedElementMatchesTarget(targetedElement, boundWin.Pid))
-                {
-                    throw new OpException("UNEXPECTED_WINDOW",
-                        "focused control changed before typing completed; stopped",
-                        Detail("reason", "focused_element_mismatch"));
-                }
+                Send(inputs, expectedBinding.HasValue);
+                sentUnitsSinceDrain += inputs.Count / 2;
+                inputs.Clear();
             }
-            RequireNoHeldModifier();
-            Send(inputs, expectedBinding.HasValue);
+            if (sentUnitsSinceDrain > 0)
+            {
+                DrainTypedInputQueue(
+                    drainRoot,
+                    windowProbeHwnd,
+                    windowHasBeforeLen,
+                    windowBeforeLen,
+                    sentUnitsSinceDrain,
+                    ref lengthProbeSupported,
+                    expectedBinding.HasValue,
+                    startEpoch);
+            }
             return new Dictionary<string, object>();
         }
 

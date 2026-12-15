@@ -100,7 +100,36 @@ $tree.Size = New-Size 300 150
 $folder = $tree.Nodes.Add('Folder')
 [void] $folder.Nodes.Add('Child')
 
-$form.Controls.AddRange(@($label, $press, $twinA, $twinB, $later, $name, $secret, $agree, $size, $tree))
+$notes = New-Object System.Windows.Forms.TextBox
+$notes.Name = 'notesBox'
+$notes.AccessibleName = 'Notes'
+$notes.MaxLength = 32767
+$notes.Location = New-Point 335 90
+$notes.Size = New-Size 195 28
+
+$readNotes = New-Object System.Windows.Forms.Button
+$readNotes.Name = 'readNotesButton'
+$readNotes.Text = 'Read notes'
+$readNotes.Location = New-Point 335 125
+$readNotes.Size = New-Size 110 28
+$readNotes.Add_Click({ Send-Event @{ event = 'notes'; text = $notes.Text; length = $notes.Text.Length } })
+
+$slow = New-Object System.Windows.Forms.TextBox
+$slow.Name = 'slowBox'
+$slow.AccessibleName = 'Slow'
+$slow.MaxLength = 32767
+$slow.Location = New-Point 335 165
+$slow.Size = New-Size 195 28
+$slow.Add_KeyPress({ [System.Threading.Thread]::Sleep(4) })
+
+$readSlow = New-Object System.Windows.Forms.Button
+$readSlow.Name = 'readSlowButton'
+$readSlow.Text = 'Read slow'
+$readSlow.Location = New-Point 335 200
+$readSlow.Size = New-Size 110 28
+$readSlow.Add_Click({ Send-Event @{ event = 'slow'; text = $slow.Text; length = $slow.Text.Length } })
+
+$form.Controls.AddRange(@($label, $press, $twinA, $twinB, $later, $name, $secret, $agree, $size, $tree, $notes, $readNotes, $slow, $readSlow))
 $form.Add_Shown({
     $form.Activate()
     $bounds = $form.Bounds
