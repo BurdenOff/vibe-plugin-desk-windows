@@ -1169,13 +1169,16 @@ describe.skipIf(!RUN)("desk contract v3 on a real Windows desktop", () => {
     expect(singleLineText.length).toBeGreaterThan(3_000);
     expect(multiLineText.length).toBeGreaterThan(3_000);
 
-    // 1. Type 3,500+ characters into the WinForms test app's notesBox while
+    // 1. Type 3,400+ characters into the WinForms test app's notesBox while
     // watch_input (S-16567 low-level hooks) is active; every character must
     // arrive and no injected keystroke may trigger a user-input pause event.
+    // Read back via readNotesButton (in-process TextBox.Text) because Win32
+    // UIA ValuePattern caps single-line Edit values at 2,000 characters.
     const notesBox = byId("Edit", "notesBox");
     expect(
       (await act({ type: "set_value", target: notesBox, value: "" })).ok,
     ).toBe(true);
+    app.clear();
     const inputs: string[] = [];
     const stopWatch = desk.onUserInput((input) => void inputs.push(input.kind));
     try {
@@ -1188,9 +1191,16 @@ describe.skipIf(!RUN)("desk contract v3 on a real Windows desktop", () => {
       const elapsedMs = Math.round(performance.now() - t0);
       expect(typed.error).toBeUndefined();
       expect(typed.ok).toBe(true);
-      const got = await act({ type: "get", target: notesBox, what: "value" });
-      expect(got.ok).toBe(true);
-      const actual = String(got.value ?? "");
+      expect(
+        (
+          await act({
+            type: "invoke",
+            target: byId("Button", "readNotesButton"),
+          })
+        ).ok,
+      ).toBe(true);
+      const ev = await app.waitFor((e) => e.event === "notes");
+      const actual = String(ev["text"] ?? "");
       console.log(
         `[BOFF-18657] TestApp long type: sent=${singleLineText.length} chars, received=${actual.length} chars in ${elapsedMs}ms`,
       );
@@ -1201,8 +1211,42 @@ describe.skipIf(!RUN)("desk contract v3 on a real Windows desktop", () => {
       stopWatch();
     }
 
-    // 2. Also verify a 3,500+ character multiline type into Notepad (the exact
-    // repro app from BOFF-18657) via v3 get(what="text").
+    // 2. Deliberately slow message loop (4ms sleep per WM_CHAR -> 64ms per
+    // 16-char chunk): verify the consumption barrier waits for all characters
+    // to be processed before returning, with zero drops and zero post-type sleep.
+    const slowBox = byId("Edit", "slowBox");
+    expect(
+      (await act({ type: "set_value", target: slowBox, value: "" })).ok,
+    ).toBe(true);
+    app.clear();
+    const slowText = Array.from(
+      { length: 16 },
+      (_, i) => `[${String(i).padStart(2, "0")}:slow-loop!]`,
+    ).join("");
+    expect(slowText.length).toBe(256);
+    const tSlow = performance.now();
+    const typedSlow = await act(
+      { type: "type", target: slowBox, text: slowText },
+      60_000,
+    );
+    const slowElapsedMs = Math.round(performance.now() - tSlow);
+    expect(typedSlow.error).toBeUndefined();
+    expect(typedSlow.ok).toBe(true);
+    expect(
+      (await act({ type: "invoke", target: byId("Button", "readSlowButton") }))
+        .ok,
+    ).toBe(true);
+    const slowEv = await app.waitFor((e) => e.event === "slow");
+    const actualSlow = String(slowEv["text"] ?? "");
+    console.log(
+      `[BOFF-18657] Slow message loop type: sent=${slowText.length} chars, received=${actualSlow.length} chars in ${slowElapsedMs}ms`,
+    );
+    expect(actualSlow.length).toBe(slowText.length);
+    expect(actualSlow).toBe(slowText);
+    expect(slowElapsedMs).toBeGreaterThanOrEqual(800);
+
+    // 3. Also verify a 3,400+ character multiline type into Notepad (the exact
+    // repro app from BOFF-18657) via v3 get(what="text") (TextPattern).
     const notepad = spawn("notepad.exe", [], { stdio: "ignore" });
     try {
       expect(

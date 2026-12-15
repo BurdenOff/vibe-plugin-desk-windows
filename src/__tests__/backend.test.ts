@@ -931,9 +931,12 @@ describe("reliable long typing and queue draining (BOFF-18657)", () => {
     expect(typeChunk).toBeGreaterThanOrEqual(8);
     expect(typeChunk).toBeLessThanOrEqual(32);
 
+    expect(helperCs).toContain("Native.SetLastError(0)");
     expect(helperCs).toContain("SendMessageTimeoutW");
     expect(helperCs).toContain("WM_NULL");
+    expect(helperCs).toContain("WM_GETTEXTLENGTH");
     expect(helperCs).toContain("SMTO_ABORTIFHUNG");
+    expect(helperCs).toContain("IsTextEditWindow");
     expect(helperCs).toContain("DrainTypedInputQueue");
     expect(helperCs).toContain("if (sent != (uint)batch.Length)");
     expect(helperCs).toContain("InputHooks.RevocationEpoch != startEpoch");
