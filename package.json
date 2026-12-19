@@ -65,12 +65,12 @@
   ],
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/Algoshred/vibe-plugin-desk-windows.git"
+    "url": "git+https://github.com/BurdenOff/vibe-plugin-desk-windows.git"
   },
   "bugs": {
-    "url": "https://github.com/Algoshred/vibe-plugin-desk-windows/issues"
+    "url": "https://github.com/BurdenOff/vibe-plugin-desk-windows/issues"
   },
-  "homepage": "https://github.com/Algoshred/vibe-plugin-desk-windows#readme",
+  "homepage": "https://github.com/BurdenOff/vibe-plugin-desk-windows#readme",
   "publishConfig": {
     "access": "public",
     "registry": "https://registry.npmjs.org/"
