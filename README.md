@@ -1,6 +1,6 @@
 # @vibecontrols/vibe-plugin-desk-windows
 
-The Windows provider for BotManor Stewards desks. It lets a Steward use a person's own Windows PC through the VibeControls agent, behind the common desk API of [`@vibecontrols/vibe-plugin-desk`](https://github.com/Algoshred/vibe-plugin-desk). Actions reach the PC over the agent's command channel, so no public tunnel is needed.
+The Windows provider for BotManor Stewards desks. It lets a Steward use a person's own Windows PC through the VibeControls agent, behind the common desk API of [`@vibecontrols/vibe-plugin-desk`](https://github.com/BurdenOff/vibe-plugin-desk). Actions reach the PC over the agent's command channel, so no public tunnel is needed.
 
 Install it next to the desk meta plugin. The meta routes actions here and enforces fencing, idempotency, timeouts, the workspace folder, local consent and the kill switch. This plugin drives the desktop.
 
