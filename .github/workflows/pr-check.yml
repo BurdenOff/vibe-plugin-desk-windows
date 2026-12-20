@@ -37,11 +37,15 @@ jobs:
     permissions:
       contents: read
       checks: write
+    with:
+      runs-on: ${{ vars.LINUX_RUNNER || 'ubuntu-latest' }}
 
   security:
     uses: ./.github/workflows/ci-workflows--common-security-scan.yml
     permissions:
       contents: read
+    with:
+      runs-on: ${{ vars.LINUX_RUNNER || 'ubuntu-latest' }}
 
   # Repository specific: the common desk API against the real helper
   # (Windows PowerShell running UI Automation) on a real Windows desktop.
@@ -72,7 +76,7 @@ jobs:
     name: PR Gate
     if: always()
     needs: [checks, security, windows]
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.LINUX_RUNNER || 'ubuntu-latest' }}
     timeout-minutes: 5
     permissions: {}
     steps:
