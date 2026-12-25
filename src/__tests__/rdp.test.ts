@@ -2591,8 +2591,15 @@ describe("desk-windows plugin RDP wiring (P5-19e)", () => {
     // Close the desk backend while connect() is still in waitLaunchGrace.
     // `close()` must drain `this.rdp.close()` BEFORE killing `this.helper` so
     // `cred_delete` succeeds over the live helper and cleans up sessionDir.
+    // Attach the rejection handler before `close()` awaits confirmed helper
+    // process exit so Bun does not treat the expected STOPPED rejection as
+    // unhandled during teardown.
+    const connectOutcome = connectPromise.then(
+      () => null,
+      (err: unknown) => err,
+    );
     await desk.close();
-    await expect(connectPromise).rejects.toMatchObject({ code: "STOPPED" });
+    expect(await connectOutcome).toMatchObject({ code: "STOPPED" });
 
     expect(helperOps).toContainEqual({
       op: "cred_write",
