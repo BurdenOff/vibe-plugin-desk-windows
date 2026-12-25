@@ -40,6 +40,8 @@ import {
   resolveDeskFieldSecret,
 } from "@vibecontrols/plugin-sdk/desk";
 
+import { defaultTaskkill } from "./env.js";
+
 /**
  * Error codes the helper may answer with: any desk contract code. A
  * version 2 request only ever gets TARGET_NOT_FOUND or DESK_OFFLINE from the
@@ -254,6 +256,7 @@ export class WindowsHelper {
   private bufferedBytes = 0;
   private stderr = "";
   private exited = false;
+  private exitWaiters: Array<() => void> = [];
   private infoValue: HelperInfo | null = null;
   private monoOffsetMsValue: number | undefined = undefined;
   private onReady: ((line: Record<string, unknown>) => void) | null = null;
@@ -280,6 +283,20 @@ export class WindowsHelper {
   /** False once the process exited or was stopped. */
   get alive(): boolean {
     return !this.exited;
+  }
+
+  /** OS process id of the spawned helper, if started. */
+  get pid(): number | undefined {
+    return this.child?.pid;
+  }
+
+  /** True once the underlying OS process is confirmed exited. */
+  hasExited(): boolean {
+    return (
+      this.child === null ||
+      this.child.exitCode !== null ||
+      this.child.signalCode !== null
+    );
   }
 
   private launch(): Promise<void> {
@@ -373,6 +390,7 @@ export class WindowsHelper {
       });
       child.on("error", (err) => {
         this.exited = true;
+        this.notifyExitWaiters();
         finish(
           new WindowsUnavailableError(
             `cannot start the Windows desk helper (${command}): ${err.message}`,
@@ -382,6 +400,7 @@ export class WindowsHelper {
       });
       child.on("exit", (code, signal) => {
         this.exited = true;
+        this.notifyExitWaiters();
         const reason = this.stderr.trim().split("\n").pop()?.trim();
         finish(
           new WindowsUnavailableError(
@@ -575,6 +594,37 @@ export class WindowsHelper {
     });
   }
 
+  private notifyExitWaiters(): void {
+    for (const resolve of this.exitWaiters.splice(0)) resolve();
+  }
+
+  private terminateProcessTree(pid: number): void {
+    if (
+      process.platform !== "win32" ||
+      !Number.isSafeInteger(pid) ||
+      pid <= 0
+    ) {
+      return;
+    }
+    try {
+      const killer = spawn(
+        defaultTaskkill(this.options.env),
+        ["/F", "/T", "/PID", String(pid)],
+        {
+          env: this.options.env,
+          stdio: "ignore",
+          windowsHide: true,
+        },
+      );
+      killer.on("error", () => {
+        /* fallback kill signals remain armed */
+      });
+      killer.unref?.();
+    } catch {
+      /* fallback kill signals remain armed */
+    }
+  }
+
   /** Stop the helper. Pending requests fail with DESK_OFFLINE. */
   kill(): void {
     this.exited = true;
@@ -584,12 +634,68 @@ export class WindowsHelper {
       child.stdin?.end();
       // On Windows any signal terminates the process (TerminateProcess).
       child.kill("SIGTERM");
+      if (child.pid !== undefined) {
+        this.terminateProcessTree(child.pid);
+      }
       const timer = setTimeout(() => {
         if (child.exitCode === null && child.signalCode === null) {
           child.kill("SIGKILL");
         }
       }, 1_000);
       timer.unref?.();
+    } else {
+      this.notifyExitWaiters();
     }
+  }
+
+  /**
+   * Stop the helper cleanly and wait up to `timeoutMs` for confirmed OS process
+   * exit so Windows releases the `Ctrl+Alt+Shift+K` hotkey before any new
+   * helper starts (BOFF-33917). Closes stdin first so the helper exits its loop
+   * and calls `UnregisterHotKey`, then escalates to SIGTERM/taskkill and SIGKILL.
+   */
+  async killAndWait(timeoutMs = 2_000): Promise<boolean> {
+    this.exited = true;
+    this.failAll("the Windows desk helper was stopped");
+    const child = this.child;
+    if (!child || child.exitCode !== null || child.signalCode !== null) {
+      this.notifyExitWaiters();
+      return true;
+    }
+    const isRunning = () =>
+      child.exitCode === null && child.signalCode === null;
+    child.stdin?.end();
+    const graceMs = Math.max(50, Math.min(350, Math.floor(timeoutMs / 3)));
+    const hardMs = Math.max(
+      graceMs + 50,
+      Math.min(1_000, Math.floor((timeoutMs * 2) / 3)),
+    );
+    const termTimer = setTimeout(() => {
+      if (isRunning()) {
+        child.kill("SIGTERM");
+        if (child.pid !== undefined) {
+          this.terminateProcessTree(child.pid);
+        }
+      }
+    }, graceMs);
+    termTimer.unref?.();
+    const killTimer = setTimeout(() => {
+      if (isRunning()) {
+        child.kill("SIGKILL");
+      }
+    }, hardMs);
+    killTimer.unref?.();
+
+    return new Promise<boolean>((resolve) => {
+      const done = () => {
+        clearTimeout(timer);
+        clearTimeout(termTimer);
+        clearTimeout(killTimer);
+        resolve(!isRunning());
+      };
+      const timer = setTimeout(done, timeoutMs);
+      timer.unref?.();
+      this.exitWaiters.push(done);
+    });
   }
 }

@@ -128,6 +128,7 @@ import {
 } from "./keys.js";
 import { RdpSessionManager, type RdpSessionManagerOptions } from "./rdp.js";
 import type { CredentialStager } from "./rdp-runner.js";
+import { reapExistingHelpers, type ReapHelpersResult } from "./reap.js";
 import {
   asGetValue,
   asMatches,
@@ -244,6 +245,10 @@ export interface WindowsDeskOptions {
   shell?: ShellLauncher;
   /** Kill hotkey, tray "Stop Steward" and notices from the helper. */
   onEvent?: (event: HelperEvent) => void;
+  /** Replaces `process.platform` for stale helper sweeping. Tests only. */
+  platform?: NodeJS.Platform;
+  /** Replaces stale `desk_windows_helper.ps1` sweeping. Tests only. */
+  reapHelpers?: (excludePids?: readonly number[]) => Promise<ReapHelpersResult>;
   /**
    * The machine's local `desk-windows.open-apps` list (lower case, no
    * `.exe`). Non-empty: `open_app` opens only these apps, and only these
@@ -1396,15 +1401,51 @@ export class WindowsDeskBackend implements DeskBackend {
       }
       await this.rdp.close();
     } finally {
-      this.helper?.kill();
+      const helper = this.helper;
       this.helper = null;
+      if (helper) {
+        if (typeof helper.killAndWait === "function") {
+          await helper.killAndWait();
+        } else {
+          helper.kill();
+        }
+      }
       if (starting) {
         try {
-          (await starting).kill();
+          const started = await starting;
+          if (typeof started.killAndWait === "function") {
+            await started.killAndWait();
+          } else {
+            started.kill();
+          }
         } catch {
           /* it never started */
         }
       }
+      await this.reapStaleHelpers();
+    }
+  }
+
+  private async reapStaleHelpers(
+    excludePids?: readonly number[],
+  ): Promise<ReapHelpersResult> {
+    try {
+      if (this.options.reapHelpers) {
+        return await this.options.reapHelpers(excludePids);
+      }
+      // In unit tests with a custom fake starter, skip spawning real OS tools
+      // unless a reaper was explicitly injected.
+      if (this.options.start) {
+        return { killedPids: [], errors: [] };
+      }
+      return await reapExistingHelpers({
+        platform: this.options.platform,
+        powershell: this.options.powershell,
+        env: this.env,
+        excludePids,
+      });
+    } catch {
+      return { killedPids: [], errors: [] };
     }
   }
 
@@ -1426,18 +1467,27 @@ export class WindowsDeskBackend implements DeskBackend {
       // Reset kill epoch before launching the new helper so any kill event
       // delivered while this instance is still pending preserves its epoch.
       this.helperKillEpoch = 0;
-      this.starting = start({
-        command: this.helperCommand,
-        env: this.env,
-        ...(this.options.startTimeoutMs !== undefined
-          ? { startTimeoutMs: this.options.startTimeoutMs }
-          : {}),
-        ...(this.options.abortGraceMs !== undefined
-          ? { abortGraceMs: this.options.abortGraceMs }
-          : {}),
-        onEvent: (event) => this.onHelperEvent(helperId, event),
-        onExit: () => this.onHelperExit(helperId),
-      })
+      // Reap any lingering desk_windows_helper.ps1 processes from prior crashes
+      // or reloads BEFORE spawning a new helper so hotkey Ctrl+Alt+Shift+K is
+      // never blocked by Win32 error 1409 (BOFF-33917).
+      this.starting = this.reapStaleHelpers()
+        .then(() => {
+          if (this.closed) {
+            throw new WindowsUnavailableError("the Windows desk is stopped");
+          }
+          return start({
+            command: this.helperCommand,
+            env: this.env,
+            ...(this.options.startTimeoutMs !== undefined
+              ? { startTimeoutMs: this.options.startTimeoutMs }
+              : {}),
+            ...(this.options.abortGraceMs !== undefined
+              ? { abortGraceMs: this.options.abortGraceMs }
+              : {}),
+            onEvent: (event) => this.onHelperEvent(helperId, event),
+            onExit: () => this.onHelperExit(helperId),
+          });
+        })
         .then((helper) => {
           if (this.pendingHelperId === helperId) this.pendingHelperId = 0;
           if (this.closed) {

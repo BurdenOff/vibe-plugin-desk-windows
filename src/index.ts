@@ -63,6 +63,7 @@ import type {
   RdpSweepResult,
 } from "./rdp.js";
 import { ownerRdpHostCheck } from "./rdp-validate.js";
+import { reapExistingHelpers, type ReapHelpersResult } from "./reap.js";
 import { parseOpenApps } from "./v3.js";
 
 const PLUGIN_NAME = "desk-windows";
@@ -141,6 +142,8 @@ export interface DeskWindowsPluginOptions {
   platform?: NodeJS.Platform;
   /** Overrides for the Remote Desktop (`mstsc`) application pack. Tests only. */
   rdp?: RdpSessionManagerOptions;
+  /** Replaces stale `desk_windows_helper.ps1` sweeping. Tests only. */
+  reapHelpers?: (excludePids?: readonly number[]) => Promise<ReapHelpersResult>;
 }
 
 function describeScreen(info: HelperInfo): string {
@@ -196,6 +199,33 @@ export function createDeskWindowsPlugin(
   return (ctx: ProfileContext): VibePlugin => {
     const log = new BoundLogger(ctx.logger, PLUGIN_NAME);
     let backend: WindowsDeskBackend | null = null;
+    let configuredPowerShell: string | undefined;
+
+    const runReap = async (
+      excludePids?: readonly number[],
+    ): Promise<ReapHelpersResult> => {
+      if (options.reapHelpers) {
+        return options.reapHelpers(excludePids);
+      }
+      if (options.start) {
+        return { killedPids: [], errors: [] };
+      }
+      const platform = options.platform ?? process.platform;
+      const result = await reapExistingHelpers({
+        platform,
+        powershell: configuredPowerShell,
+        excludePids,
+      });
+      if (result.killedPids.length > 0) {
+        log.info(
+          `stopped ${result.killedPids.length} existing desk_windows_helper.ps1 process(es): ${result.killedPids.join(", ")}`,
+        );
+      }
+      for (const err of result.errors) {
+        log.warn(err);
+      }
+      return result;
+    };
 
     const lifecycle = createLifecycleHooks({
       name: PLUGIN_NAME,
@@ -207,10 +237,17 @@ export function createDeskWindowsPlugin(
           log.error(err.message);
           throw err;
         }
+        // Close any previously tracked backend before spawning a fresh one.
+        if (backend) {
+          const previous = backend;
+          backend = null;
+          await previous.close();
+        }
         const configured = (
           await host.getConfig?.(DESK_WINDOWS_CONFIG.powershell)
         )?.trim();
         const powershell = parsePowerShell(configured);
+        configuredPowerShell = powershell;
         if (configured && !powershell) {
           log.warn(
             `${DESK_WINDOWS_CONFIG.powershell} is not an absolute path to powershell.exe; using the default`,
@@ -257,6 +294,8 @@ export function createDeskWindowsPlugin(
         };
         candidate = new WindowsDeskBackend({
           onEvent,
+          platform,
+          reapHelpers: runReap,
           ...(openApps.length ? { openApps } : {}),
           ...(powershell ? { powershell } : {}),
           ...(options.env ? { env: options.env } : {}),
@@ -315,8 +354,25 @@ export function createDeskWindowsPlugin(
       onShutdown: async (context?: PluginStopContext) => {
         const current = backend;
         backend = null;
-        await current?.close();
+        if (current) {
+          await current.close();
+        } else {
+          await runReap();
+        }
         log.info(`Windows desk stopped (${context?.reason ?? "shutdown"})`);
+      },
+      onNuke: async (_hostServices, nukeCtx) => {
+        if (nukeCtx.dryRun) {
+          return { reaped: ["Windows desk helper process(es)"] };
+        }
+        const current = backend;
+        backend = null;
+        if (current) {
+          await current.close();
+        } else {
+          await runReap();
+        }
+        return { reaped: ["Windows desk helper process(es)"] };
       },
     });
 
@@ -331,6 +387,7 @@ export function createDeskWindowsPlugin(
       },
       onServerStart: lifecycle.onServerStart,
       onServerStop: lifecycle.onServerStop,
+      onNuke: lifecycle.onNuke,
     };
   };
 }
@@ -435,3 +492,12 @@ export {
   validateRdpUsername,
 } from "./rdp-validate.js";
 export { isV3Request, parseOpenApps } from "./v3.js";
+export {
+  parseHelperPids,
+  REAP_HELPER_LIST_SCRIPT,
+  reapExistingHelpers,
+  type ReapCommandResult,
+  type ReapCommandRunner,
+  type ReapHelpersOptions,
+  type ReapHelpersResult,
+} from "./reap.js";
