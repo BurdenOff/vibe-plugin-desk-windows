@@ -23,7 +23,7 @@ Desk plugins are never trusted by default, so each install asks for confirmation
 
 **Turn remote control on.** It stays off after the install. The person at the PC turns it on with `vibe config --set desk.remote-control=on`, and can stop everything at any time with `vibe desk kill`, the kill hotkey **Ctrl+Alt+Shift+K**, or **Stop Steward** in the tray icon's menu.
 
-**Status.** Published, signed and offered opt-in: the agent's plugin catalog lists it as untrusted (install asks) and not a default, pinned to a signed release's integrity, and the desk meta lists it in `DESK_PROVIDERS` without `defaultOn`. Nothing installs it for anyone; the person installs it on purpose. It was checked on a real Windows Server 2025 desktop through the desk meta (BOFF-16566, algoshred/audit `products/botmanor/BOFF-16566/`).
+**Status.** Published, signed and offered opt-in: the agent's plugin catalog lists it as untrusted (install asks) and not a default, pinned to a signed release's integrity, and the desk meta lists it in `DESK_PROVIDERS` without `defaultOn`. Nothing installs it for anyone; the person installs it on purpose. It was checked on a real Windows Server 2025 desktop through the desk meta (BOFF-16566).
 
 ## While a Steward is in control
 
@@ -39,13 +39,13 @@ Desk plugins are never trusted by default, so each install asks for confirmation
 This plugin hands a person's own machine to a Steward, so every release is signed (BOFF-16561, BotManor spec 10 §8 T7).
 
 - Every push to `main` runs `.github/workflows/release.yml`. It stamps the next free CalVer version, runs `boff sanity --force`, builds, signs the package with the `VIBE_PLUGIN_SIGNING_KEY` secret under the key id in the `VIBE_PLUGIN_SIGNING_KEY_ID` variable (`vc-plugins-2026-11`), checks the packed tarball the way the agent does, and publishes it to npm under `latest` through npm trusted publishing (GitHub Actions OIDC, no npm token).
-- npm trusts the calling file: the trusted publisher of `@vibecontrols/vibe-plugin-desk-windows` is `Algoshred/vibe-plugin-desk-windows` with `release.yml`. Renaming the file, or publishing from another workflow, breaks the publish until the registration on npmjs.com is changed.
+- npm trusts the calling file: the trusted publisher of `@vibecontrols/vibe-plugin-desk-windows` is `BurdenOff/vibe-plugin-desk-windows` with `release.yml`. Renaming the file, or publishing from another workflow, breaks the publish until the registration on npmjs.com is changed.
 - Never clear the `VIBE_PLUGIN_SIGNING_KEY_ID` variable to get a release through: an unsigned desk plugin does not load.
 - Unpublish and deprecate are not trusted-publishing operations. A maintainer runs them from their own npm session with 2FA (`npm-unpublish.yml` documents the commands). To withdraw a bad release, deprecate it (`npm deprecate @vibecontrols/vibe-plugin-desk-windows@<version> "<reason>"`); a catalog pin keeps agents on the release it names.
 
 The one-time bootstrap is done: the signing key is a repository secret, `2026.1202.1` was published by hand with the npm token, and `2026.1202.2` was the first release published through OIDC (BOFF-16566).
 
-**Check a published release** the way the agent does, with the agent's verifier and trust root (a clone of `Algoshred/vibecontrols-agent` next to this one):
+**Check a published release.** The VibeControls agent checks the signature itself every time it installs the plugin and refuses a package that does not match. Maintainers can run the same check by hand with the agent's verifier and trust root. The agent's source is not public, so this needs a maintainer's checkout of it next to this repository:
 
 ```bash
 mkdir -p ../desk-windows-check && cd ../desk-windows-check
