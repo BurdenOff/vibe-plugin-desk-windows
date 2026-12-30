@@ -34,7 +34,7 @@
     "@vibecontrols/plugin-sdk": "2026.1209.1"
   },
   "devDependencies": {
-    "@burdenoff/toolchain": "2026.1226.3",
+    "@burdenoff/toolchain": "2026.1230.1",
     "@types/bun": "^1.5.0",
     "knip": "^6.49.0",
     "rimraf": "^6.1.4",
